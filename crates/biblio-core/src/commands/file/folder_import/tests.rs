@@ -55,6 +55,8 @@ async fn scan_mixed_sources_by_schema() {
         .schema;
     let comic = custom_schema(&app, "illustrated", "comic", &["cbz", "txt"]).await;
     let galgame = custom_schema(&app, "games_collection", "galgame", &["zip"]).await;
+    assert_eq!(comic.import_file_extensions().unwrap(), ["cbz"]);
+    assert_eq!(galgame.import_file_extensions().unwrap(), ["zip"]);
 
     let managed = volume.path().join("library");
     let inside = managed.join("Already.TXT");

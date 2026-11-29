@@ -76,7 +76,7 @@ pub(crate) async fn scan_for_target(
         legacy_directory: false,
         template: FileKind::for_template(&schema.pipeline_template),
         extensions: Some(
-            serde_json::from_str(&schema.accepted_extensions)
+            schema.import_file_extensions()
                 .map_err(|e| format!("Invalid schema extensions: {e}"))?,
         ),
         mode,
@@ -178,7 +178,7 @@ struct ScanPolicy {
     legacy_directory: bool,
     template: FileKind,
     // Legacy callers filter extensions after expanding.
-    extensions: Option<Vec<String>>,
+    extensions: Option<Vec<&'static str>>,
     mode: ImportMode,
 }
 
@@ -187,16 +187,11 @@ impl ScanPolicy {
         let Some(extensions) = &self.extensions else {
             return true;
         };
-        self.template.accepts_input(path, false)
-            && (extensions.is_empty()
-                || path
-                    .extension()
-                    .and_then(|ext| ext.to_str())
-                    .is_some_and(|ext| {
-                        extensions
-                            .iter()
-                            .any(|allowed| allowed.eq_ignore_ascii_case(ext))
-                    }))
+        path.extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| {
+                extensions.iter().any(|allowed| allowed.eq_ignore_ascii_case(ext))
+            })
     }
 }
 

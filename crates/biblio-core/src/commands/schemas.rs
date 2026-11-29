@@ -17,8 +17,7 @@ pub struct SchemaRow {
     pub name: String,
     pub icon: Option<String>,
     pub description: Option<String>,
-    /// JSON array of lowercased extensions (no dot). Parsed by the
-    /// frontend; kept opaque here.
+    /// JSON array of lowercased extensions (no dot).
     pub accepted_extensions: String,
     /// Which built-in node composition (`novel` / `comic` / `galgame`)
     /// the import pipeline runs for files under this schema.
@@ -27,6 +26,23 @@ pub struct SchemaRow {
     pub sort_order: i64,
     pub created_at: String,
     pub updated_at: String,
+}
+
+impl SchemaRow {
+    /// A schema can narrow its template's formats. An empty list uses all of them.
+    pub fn import_file_extensions(&self) -> Result<Vec<&'static str>, serde_json::Error> {
+        let configured: Vec<String> = serde_json::from_str(&self.accepted_extensions)?;
+        let template = crate::pipeline::nodes::FileKind::for_template(&self.pipeline_template);
+        Ok(template
+            .file_extensions()
+            .iter()
+            .copied()
+            .filter(|ext| {
+                configured.is_empty()
+                    || configured.iter().any(|allowed| allowed.eq_ignore_ascii_case(ext))
+            })
+            .collect())
+    }
 }
 
 #[derive(Debug, Serialize, FromRow, Clone)]

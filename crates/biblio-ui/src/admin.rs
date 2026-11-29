@@ -256,8 +256,13 @@ fn category_form(
     for s in schemas {
         let id = s.schema.id.clone();
         let key = stored(id.clone());
+        let formats = match s.schema.import_file_extensions() {
+            Ok(exts) if exts.is_empty() => "no supported file extensions".to_owned(),
+            Ok(exts) => format!(".{}", exts.join(", .")),
+            Err(_) => "invalid extension list".to_owned(),
+        };
         options = options.child(choice(
-            s.schema.name.clone(),
+            format!("{} ({formats})", s.schema.name),
             move || key.with(|k| slug.with(|v| v == k)),
             move || slug.set(id.clone()),
         ));

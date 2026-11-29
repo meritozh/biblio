@@ -132,6 +132,8 @@ fn setup_and_source_entry_points() -> Result<(), String> {
     app.wait_for(storage.to_str().unwrap())?;
     app.press("label:New category")?;
     app.wait_for("label:Category name")?;
+    app.wait_for("label:Novel (.txt)")?;
+    app.wait_for("label:Comic (.cbz, .zip, .cbr, .rar)")?;
     app.type_text("label:Category name", "Novels")?;
     app.press("label:Create category")?;
     app.wait_for("This category is empty")?;

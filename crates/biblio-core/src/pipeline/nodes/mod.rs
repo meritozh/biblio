@@ -75,6 +75,14 @@ impl FileKind {
         }
     }
 
+    pub(crate) fn file_extensions(self) -> &'static [&'static str] {
+        match self {
+            FileKind::Novel => NOVEL_EXTS,
+            FileKind::Comic => COMIC_EXTS,
+            FileKind::Galgame => GALGAME_EXTS,
+        }
+    }
+
     /// Whether `path` is a valid input shape for this pipeline kind. Used by
     /// category-first import as a validator. Unlike `kind_for_path` (which
     /// returns one answer), this resolves the comic/galgame `.zip`+folder
@@ -85,14 +93,10 @@ impl FileKind {
     }
 
     pub(crate) fn accepts_input(self, path: &Path, is_dir: bool) -> bool {
-        match self {
-            // Novels are single text files, never directories.
-            FileKind::Novel => !is_dir && has_ext(path, NOVEL_EXTS),
-            // Comics + galgames accept a directory (zipped on commit) or an
-            // archive in their respective extension sets.
-            FileKind::Comic => is_dir || has_ext(path, COMIC_EXTS),
-            FileKind::Galgame => is_dir || has_ext(path, GALGAME_EXTS),
+        if is_dir {
+            return matches!(self, Self::Comic | Self::Galgame);
         }
+        has_ext(path, self.file_extensions())
     }
 }
 
