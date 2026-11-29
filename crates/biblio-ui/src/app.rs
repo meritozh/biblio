@@ -233,12 +233,17 @@ pub fn start_with_import_options(
     stored(reader::writes::WindowWriter(writes.clone()));
     let writes = stored(writes);
     let (tx, mut rx) = mpsc::unbounded_channel();
+    #[cfg(feature = "native-import-acceptance")]
+    let acceptance = options.acceptance.clone();
     let open = run_service(async move {
         use biblio_core::commands::settings::settings_get;
-        let db = Library::open(dir, move |name, data| {
+        let events = move |name, data| {
             let _ = tx.send((name, data));
-        })
-        .await?;
+        };
+        #[cfg(feature = "native-import-acceptance")]
+        let db = Library::open_with_import_acceptance(dir, events, acceptance).await?;
+        #[cfg(not(feature = "native-import-acceptance"))]
+        let db = Library::open(dir, events).await?;
         let scheme = settings_get(db.clone(), "theme".into())
             .await?
             .unwrap_or_default();

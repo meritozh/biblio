@@ -44,6 +44,8 @@ async fn run(app: Services, mut rx: UnboundedReceiver<DeleteJob>) {
 
 async fn process_one(app: &Services, job: DeleteJob) {
     let DeleteJob { file_id } = job;
+    #[cfg(feature = "native-import-acceptance")]
+    crate::imports::acceptance::wait(app, "bulk-delete", std::path::Path::new(&file_id.to_string())).await;
     let _book = app.book_locks.lock(file_id).await;
     let _position = app.positions.lock().await;
 

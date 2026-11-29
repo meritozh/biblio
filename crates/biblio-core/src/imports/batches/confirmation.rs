@@ -283,6 +283,8 @@ impl ImportBatches {
         for item in confirmation.items() {
             #[cfg(test)]
             super::tests::write_boundary(&self.app, item.item, false).await;
+            #[cfg(feature = "native-import-acceptance")]
+            crate::imports::acceptance::wait(&self.app, "before-claim", item.row.source.path()).await;
             let mut changes = Changes::default();
             {
                 let mut state = self.app.imports.state.lock().unwrap();
@@ -299,6 +301,8 @@ impl ImportBatches {
             self.publish(changes);
             #[cfg(test)]
             super::tests::write_boundary(&self.app, item.item, true).await;
+            #[cfg(feature = "native-import-acceptance")]
+            crate::imports::acceptance::wait(&self.app, "after-claim", item.row.source.path()).await;
             let result = self.write_item(&confirmation, item).await;
             if let Ok(receipt) = &result {
                 receipts.push(receipt.clone());

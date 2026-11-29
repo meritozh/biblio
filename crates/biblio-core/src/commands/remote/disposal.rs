@@ -531,6 +531,10 @@ pub(crate) trait RemoteDisposal: Send + Sync {
 }
 
 fn test_adapter(app: Option<&ServiceState>) -> Option<std::sync::Arc<dyn RemoteDisposal>> {
+    #[cfg(feature = "native-import-acceptance")]
+    if let Some(acceptance) = app.and_then(|app| app.import_acceptance.as_ref()) {
+        return Some(acceptance.remote.clone());
+    }
     #[cfg(test)]
     if let Some(app) = app {
         return app.test_remote_disposal.lock().unwrap().clone();

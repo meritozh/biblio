@@ -275,6 +275,8 @@ async fn write_and_catalog(
     let stored_path = publish(app, attempt, &filename, &artifact).await?;
     #[cfg(test)]
     tests::published(app, target.category_id, &stored_path).await;
+    #[cfg(feature = "native-import-acceptance")]
+    crate::imports::acceptance::wait(app, "published", &stored_path).await;
 
     let path = stored_path.clone();
     let artifact_identity = artifact.identity.clone();
@@ -367,9 +369,15 @@ async fn write_and_catalog(
     };
     #[cfg(test)]
     tests::checkpoint("recorded", app, Some(&stored_path)).await;
+    #[cfg(feature = "native-import-acceptance")]
+    crate::imports::acceptance::wait(app, "recorded", &stored_path).await;
     #[cfg(test)]
     if version.is_some() {
         tests::checkpoint("replacement-recorded", app, Some(&stored_path)).await;
+    }
+    #[cfg(feature = "native-import-acceptance")]
+    if version.is_some() {
+        crate::imports::acceptance::wait(app, "replacement-recorded", &stored_path).await;
     }
     Ok(id)
 }

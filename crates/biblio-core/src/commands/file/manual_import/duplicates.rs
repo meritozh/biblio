@@ -215,6 +215,8 @@ pub(crate) async fn dispose(app: &ServiceState, review: DuplicateReview) -> Resu
         .map_err(error)?;
     #[cfg(test)]
     super::tests::checkpoint("duplicate-isolated", app, Some(&isolation)).await;
+    #[cfg(feature = "native-import-acceptance")]
+    crate::imports::acceptance::wait(app, "duplicate-isolated", &isolation).await;
     let isolated = isolation.clone();
     #[cfg(test)]
     let fake = app.test_platform_disposal.lock().unwrap().clone();

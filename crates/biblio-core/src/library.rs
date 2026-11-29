@@ -18,6 +18,8 @@ pub struct ServiceState {
     pub(crate) positions: tokio::sync::Mutex<()>,
     pub(crate) import_writer: Writer,
     pub(crate) book_locks: BookLocks,
+    #[cfg(feature = "native-import-acceptance")]
+    pub(crate) import_acceptance: Option<crate::imports::acceptance::NativeImportAcceptance>,
     #[cfg(test)]
     pub(crate) test_platform_disposal: std::sync::Mutex<Option<Arc<TestPlatformDisposal>>>,
     #[cfg(test)]
@@ -76,6 +78,31 @@ impl Library {
         config_dir: PathBuf,
         events: impl Fn(&'static str, serde_json::Value) + Send + Sync + 'static,
     ) -> Result<Self, String> {
+        Self::open_library(
+            config_dir,
+            events,
+            #[cfg(feature = "native-import-acceptance")]
+            None,
+        )
+        .await
+    }
+
+    #[cfg(feature = "native-import-acceptance")]
+    #[doc(hidden)]
+    pub async fn open_with_import_acceptance(
+        config_dir: PathBuf,
+        events: impl Fn(&'static str, serde_json::Value) + Send + Sync + 'static,
+        acceptance: Option<crate::imports::acceptance::NativeImportAcceptance>,
+    ) -> Result<Self, String> {
+        Self::open_library(config_dir, events, acceptance).await
+    }
+
+    async fn open_library(
+        config_dir: PathBuf,
+        events: impl Fn(&'static str, serde_json::Value) + Send + Sync + 'static,
+        #[cfg(feature = "native-import-acceptance")]
+        import_acceptance: Option<crate::imports::acceptance::NativeImportAcceptance>,
+    ) -> Result<Self, String> {
         let transfer_dir = config_dir.join("transfer-work");
         std::fs::create_dir_all(&transfer_dir).map_err(|e| e.to_string())?;
         let profile_lock = std::fs::OpenOptions::new()
@@ -101,6 +128,8 @@ impl Library {
             positions: Default::default(),
             import_writer: Writer::default(),
             book_locks: BookLocks::default(),
+            #[cfg(feature = "native-import-acceptance")]
+            import_acceptance,
             #[cfg(test)]
             test_platform_disposal: Default::default(),
             #[cfg(test)]

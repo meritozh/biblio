@@ -4,6 +4,14 @@ version.workspace = true
 edition.workspace = true
 publish = false
 
+[features]
+native-import-acceptance = ["biblio-ui/native-import-acceptance"]
+
+[[test]]
+name = "native_import_acceptance"
+harness = false
+required-features = ["native-import-acceptance"]
+
 [dependencies]
 biblio-ui = { path = "crates/biblio-ui" }
 dirs = "6"

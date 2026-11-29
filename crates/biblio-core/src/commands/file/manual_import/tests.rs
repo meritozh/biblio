@@ -9,6 +9,8 @@ use super::*;
 use crate::imports::review::CatalogTitles;
 
 mod locations;
+#[cfg(feature = "native-import-acceptance")]
+mod native_fixtures;
 
 use crate::{
     commands::{

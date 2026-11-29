@@ -311,6 +311,8 @@ async fn finish_member(
         disk::sync(&workspace_dir).map_err(error)?;
         #[cfg(test)]
         super::tests::checkpoint("isolated", app, Some(&workspace.join(isolated))).await;
+        #[cfg(feature = "native-import-acceptance")]
+        crate::imports::acceptance::wait(app, "isolated", &workspace.join(isolated)).await;
     }
     sqlx::query("UPDATE manual_import_members SET cleanup_state = 'isolated' WHERE attempt = ? AND relative_path = ?")
         .bind(&attempt.attempt).bind(&worker_relative).execute(&app.pool).await.map_err(error)?;

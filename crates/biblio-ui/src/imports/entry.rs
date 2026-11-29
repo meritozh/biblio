@@ -30,6 +30,8 @@ pub struct ImportOptions {
     pub pick_sources: Option<Picker>,
     pub before_completion: Option<BeforeCompletion>,
     pub vndb_endpoint: Option<String>,
+    #[cfg(feature = "native-import-acceptance")]
+    pub acceptance: Option<biblio_core::imports::acceptance::NativeImportAcceptance>,
 }
 
 #[derive(Clone, Copy)]

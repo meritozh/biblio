@@ -5,6 +5,9 @@ edition.workspace = true
 publish = false
 description = "Biblio catalog, storage, import pipelines and background workers"
 
+[features]
+native-import-acceptance = []
+
 [dependencies]
 open = "5"
 sqlx = { version = "0.8", features = ["sqlite", "runtime-tokio"] }

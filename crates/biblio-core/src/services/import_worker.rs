@@ -75,7 +75,7 @@ pub(crate) fn spawn_batches(
     app: Services,
 ) -> UnboundedSender<crate::imports::batches::AnalysisJob> {
     const CONCURRENT_ANALYSES: usize = 4;
-    let (tx, mut rx) = unbounded_channel();
+    let (tx, mut rx) = unbounded_channel::<crate::imports::batches::AnalysisJob>();
     tokio::spawn(async move {
         let mut running = tokio::task::JoinSet::new();
         loop {
@@ -87,6 +87,8 @@ pub(crate) fn spawn_batches(
                     };
                     let app = app.clone();
                     running.spawn(async move {
+                        #[cfg(feature = "native-import-acceptance")]
+                        crate::imports::acceptance::wait(&app, "analysis", job.source.path()).await;
                         crate::commands::processing::process_batch_attempt(&app, job).await;
                     });
                 }

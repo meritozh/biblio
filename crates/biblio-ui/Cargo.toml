@@ -5,6 +5,9 @@ edition.workspace = true
 publish = false
 description = "Biblio native NSH views and controls"
 
+[features]
+native-import-acceptance = ["biblio-core/native-import-acceptance"]
+
 [dependencies]
 biblio-core = { path = "../biblio-core" }
 nsh-core = "=0.4.0"

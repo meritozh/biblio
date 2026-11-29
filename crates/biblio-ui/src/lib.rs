@@ -12,6 +12,8 @@ mod settings;
 mod ui;
 
 pub use imports::entry::ImportOptions;
+#[cfg(feature = "native-import-acceptance")]
+pub use biblio_core::imports::acceptance::NativeImportAcceptance;
 use nsh_core::{element::Root, prelude::*};
 pub use reader::writes::ReaderWrites;
 pub const APP_ID: &str = "io.augite.biblio";
@@ -49,10 +51,17 @@ pub fn root_with_import_options(
     directory: &std::path::Path,
     options: ImportOptions,
 ) -> Result<Root, &'static str> {
-    Ok(desktop_root(directory, move |dir, writes| {
+    Ok(root_with_import_options_and_reader_writes(directory, options)?.0)
+}
+
+#[doc(hidden)]
+pub fn root_with_import_options_and_reader_writes(
+    directory: &std::path::Path,
+    options: ImportOptions,
+) -> Result<(Root, ReaderWrites), &'static str> {
+    desktop_root(directory, move |dir, writes| {
         app::start_with_import_options(dir, writes, options.clone())
-    })?
-    .0)
+    })
 }
 
 fn desktop_root(
