@@ -184,6 +184,11 @@ fn setup_and_source_entry_points() -> Result<(), String> {
     app.clear("label:Title")?;
     app.type_text("label:Title", "Retitled from review")?;
     app.wait_for("Dropped.txt · Ready for review")?;
+    app.press("label:Import only Retitled from review")?;
+    app.wait_for("1 file into Novels")?;
+    app.wait_for("Retitled from review")?;
+    app.press("label:Cancel")?;
+    app.wait_for_gone("label:Confirm import", WAIT)?;
     app.press("label:Import 3 files")?;
     app.wait_for("3 files into Novels")?;
     app.wait_for("Retitled from review")?;
@@ -548,7 +553,7 @@ fn vndb_review_obeys_the_bound_rules_and_retries_cover() -> Result<(), String> {
     app.press("label:Fixture candidate")?;
     app.wait_for("Selected VNDB cover")?;
     app.wait_for("Selected source · Ready for review")?;
-    app.press("label:Import this file")?;
+    app.press("label:Import 1 file")?;
     app.wait_for("1 file into With VNDB")?;
     app.press("label:Confirm import")?;
     app.wait_for("Selected source · Needs review")?;
@@ -565,7 +570,7 @@ fn vndb_review_obeys_the_bound_rules_and_retries_cover() -> Result<(), String> {
     app.press_key("mod+i")?;
     app.press("label:Cover and metadata")?;
     app.wait_for("Selected VNDB cover")?;
-    app.press("label:Import this file")?;
+    app.press("label:Import only Curated Game")?;
     app.wait_for("1 file into With VNDB")?;
     app.press("label:Confirm import")?;
     app.wait_for("label:Selected source · Imported")?;

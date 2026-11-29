@@ -8,8 +8,8 @@ use biblio_core::{
     commands::{self as api, MetadataInput, vndb::VndbCandidate},
     imports::{
         batches::{
-            Attempt, BatchAction, BatchView, ItemView, NodeStatus, ReviewAction, SubmitScope,
-            VndbReview,
+            AnalysisState, Attempt, BatchAction, BatchView, ItemView, NodeStatus, ReviewAction,
+            SubmitScope, VndbReview,
         },
         review::{CoverSource, ReviewCover},
     },
@@ -176,12 +176,17 @@ pub(super) fn screen(
                 item.missing_fields.join(", ")
             )));
         }
-        let duplicate = item.batch_conflict || !item.catalog_conflicts.is_empty();
-        let action = if duplicate {
-            ReviewAction::KeepBoth
+        let title = name.get();
+        let title = if title.trim().is_empty() {
+            item.source
+                .path()
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
         } else {
-            ReviewAction::Create
+            title.trim().into()
         };
+        let duplicate = item.batch_conflict || !item.catalog_conflicts.is_empty();
         let submit = move |action, focus| {
             confirmation.prepare(
                 app,
@@ -190,17 +195,46 @@ pub(super) fn screen(
                 focus,
             )
         };
-        let import_focus = element_ref();
-        let mut actions = wrap()
-            .gap_2()
-            .child(
-                button("Import this file", move || submit(action, import_focus))
+        let single_ordinary = batch.items.len() == 1
+            && batch.pending_sources == 0
+            && batch.feedback.is_empty()
+            && item.state == AnalysisState::Ready;
+        let mut actions = wrap().gap_2();
+        if !single_ordinary {
+            problems = problems.child(
+                view().tooltip(hint(title.as_ref())).child(
+                    label(title.as_ref())
+                        .number_of_lines(1)
+                        .font_weight(FontWeight::MEDIUM),
+                ),
+            );
+            let (caption, accessible_name, action) = if duplicate {
+                (
+                    "Keep both",
+                    format!("Keep both · {title}"),
+                    ReviewAction::KeepBoth,
+                )
+            } else {
+                (
+                    "Import only this file",
+                    format!("Import only {title}"),
+                    ReviewAction::Create,
+                )
+            };
+            let import_focus = element_ref();
+            actions = actions.child(
+                button(caption, move || submit(action, import_focus))
+                    .accessibility_label(accessible_name)
                     .element_ref(&import_focus)
                     .disabled(batch.submitting || !item.can_submit_review()),
-            )
-            .child(button("Skip", move || {
+            );
+        }
+        actions = actions.child(
+            ghost("Skip", move || {
                 batch_action(app, attempt.batch, BatchAction::Skip(attempt.item))
-            }));
+            })
+            .accessibility_label(format!("Skip {title}")),
+        );
         if item.catalog_conflicts.len() == 1 {
             let replace_focus = element_ref();
             let conflict = &item.catalog_conflicts[0];
@@ -214,10 +248,14 @@ pub(super) fn screen(
                     button("Replace existing file", move || {
                         submit(ReviewAction::Replace(old), replace_focus)
                     })
+                    .accessibility_label(format!("Replace existing file with {title}"))
                     .element_ref(&replace_focus)
                     .disabled(batch.submitting || !item.can_submit_review()),
                 )
-                .child(trash_duplicate(app, attempt, old));
+                .child(
+                    trash_duplicate(app, attempt, old)
+                        .accessibility_label(format!("Move {title} source to Trash")),
+                );
         }
         problems.child(actions).into_element()
     });

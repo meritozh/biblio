@@ -168,17 +168,23 @@ fn import_search_favorite_edit_and_reopen() -> Result<(), String> {
         "label:Choose files",
         vec![url::Url::from_file_path(&source).unwrap().to_string()],
     )?;
-    app.wait_for("label:Import this file")?;
+    app.wait_for("label:Import 1 file")?;
+    assert!(
+        !app.screen()
+            .matches("label:Import only Autumn catalogue.txt")?
+    );
     app.press("label:Cover and metadata")?;
     app.wait_for("label:File type")?;
     assert!(!app.shows("label:mime_type"));
     app.clear("label:Title")?;
     app.type_text("label:Title", "Autumn catalogue")?;
     app.wait_for("Autumn catalogue.txt · Ready for review")?;
-    app.press("label:Import this file")?;
+    assert!(!app.screen().matches("label:Import only Autumn catalogue")?);
+    app.press("label:Import 1 file")?;
     app.wait_for("1 file into Books")?;
     app.press("label:Confirm import")?;
-    app.wait_for("label:Autumn catalogue.txt · Imported")?;
+    app.wait_for_gone("label:Choose files", WAIT)?;
+    app.wait_for("label:Autumn catalogue")?;
     assert!(source.is_file(), "copy mode retains the source");
     app.press("label:All files")?;
     app.wait_for("label:Autumn catalogue")?;

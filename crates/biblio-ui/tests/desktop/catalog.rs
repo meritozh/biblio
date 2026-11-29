@@ -98,11 +98,12 @@ fn file_menu_asks_before_deleting() -> Result<(), String> {
         "label:Choose files",
         vec![url::Url::from_file_path(&source).unwrap().to_string()],
     )?;
-    app.wait_for("label:Import this file")?;
-    app.press("label:Import this file")?;
+    app.wait_for("label:Import 1 file")?;
+    app.press("label:Import 1 file")?;
     app.wait_for("1 file into Ledgers")?;
     app.press("label:Confirm import")?;
-    app.wait_for("label:Winter ledger.txt · Imported")?;
+    app.wait_for_gone("label:Choose files", WAIT)?;
+    app.wait_for("label:Winter ledger.txt")?;
     app.press("id:navigation >> label:Ledgers")?;
     grid_details(&mut app, "label:Winter ledger.txt")?;
     app.wait_for("label:Save file")?;

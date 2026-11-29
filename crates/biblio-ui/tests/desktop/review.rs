@@ -21,7 +21,7 @@ fn existing_item_actions_remain_reachable() -> Result<(), String> {
     app.type_text("label:Title", "Existing")?;
     app.wait_for("label:Existing.txt · Possible duplicate")?;
     assert!(!app.shows("Import 1 file"));
-    app.press("label:Replace existing file")?;
+    app.press("label:Replace existing file with Existing")?;
     app.wait_for("The new book inherits the existing book's metadata. The previous book is removed after the new one is recorded.")?;
     app.press_key("escape")?;
     app.wait_for_gone("label:Confirm import", WAIT)?;
@@ -36,7 +36,7 @@ fn existing_item_actions_remain_reachable() -> Result<(), String> {
         );
         DialogAnswer::Press("Cancel".into())
     });
-    app.press("label:Move incoming source to Trash")?;
+    app.press("label:Move Existing source to Trash")?;
     app.wait_for("label:Existing.txt · Possible duplicate")?;
     assert_eq!(
         fs::read_to_string(&source).unwrap(),
@@ -46,7 +46,7 @@ fn existing_item_actions_remain_reachable() -> Result<(), String> {
     app.press("label:Cover and metadata")?;
     app.clear("label:Progress")?;
     app.type_text("label:Progress", "Fixture progress")?;
-    app.press("label:Import this file")?;
+    app.press("label:Keep both · Existing")?;
     app.wait_for("1 file into Shelf")?;
     app.press("label:Confirm import")?;
     app.wait_for("label:Existing.txt · Imported")?;
@@ -57,7 +57,7 @@ fn existing_item_actions_remain_reachable() -> Result<(), String> {
     drop_path(&mut app, "label:Choose files", &skip)?;
     app.wait_for("label:Skip this.txt · Ready for review")?;
     app.press("label:Skip this.txt · Ready for review")?;
-    app.press("label:Skip")?;
+    app.press("label:Skip Skip this.txt")?;
     app.wait_for("label:Skip this.txt · Skipped")?;
     assert_eq!(
         fs::read_to_string(&skip).unwrap(),
