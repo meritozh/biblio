@@ -117,7 +117,7 @@ pub(crate) async fn rules_for(app: &Services, category: i64) -> Result<ImportRul
     Ok(rules)
 }
 
-async fn load_rules(
+pub(crate) async fn load_rules(
     connection: &mut sqlx::SqliteConnection,
     category: i64,
 ) -> Result<ImportRules, String> {

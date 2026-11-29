@@ -123,7 +123,7 @@ pub struct ImportBatches {
 }
 
 pub(crate) struct BatchSession {
-    pub(super) id: Uuid,
+    pub(crate) id: Uuid,
     state: Mutex<State>,
 }
 

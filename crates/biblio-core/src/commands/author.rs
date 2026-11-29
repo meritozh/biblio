@@ -347,7 +347,7 @@ pub async fn author_assign(
             .map_err(|e| e.to_string())?;
     }
 
-    let _ = super::file::rename_file_to_match_metadata(&pool, file_id).await;
+    let _ = super::file::rename_file_to_match_metadata(&app, file_id).await;
 
     Ok(AuthorAssignResponse { success: true })
 }
@@ -373,7 +373,7 @@ pub async fn author_unassign(
             .map_err(|e| e.to_string())?;
     }
 
-    let _ = super::file::rename_file_to_match_metadata(&pool, file_id).await;
+    let _ = super::file::rename_file_to_match_metadata(&app, file_id).await;
 
     Ok(AuthorUnassignResponse { success: true })
 }
@@ -413,7 +413,7 @@ pub async fn author_set(
 
     tx.commit().await.map_err(|e| e.to_string())?;
 
-    let _ = super::file::rename_file_to_match_metadata(&pool, file_id).await;
+    let _ = super::file::rename_file_to_match_metadata(&app, file_id).await;
 
     Ok(AuthorSetResponse { success: true })
 }

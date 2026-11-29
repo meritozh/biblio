@@ -187,6 +187,7 @@ fn extract_open_app(view_config: Option<&str>) -> Option<String> {
 /// invariant "the file is gone" is already satisfied — the user just
 /// wants the column cleaned up).
 pub async fn cache_clear(app: Library, file_id: i64) -> Result<CacheActionResponse, String> {
+    let _position = app.positions.lock().await;
     let _write = app.cache_access.write().await;
     let pool = app.pool.clone();
 

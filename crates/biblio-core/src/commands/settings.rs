@@ -49,15 +49,11 @@ pub async fn settings_get(app: Library, key: String) -> Result<Option<String>, S
 pub async fn settings_set(app: Library, key: String, value: String) -> Result<(), String> {
     let pool = app.pool.clone();
 
-    // Special handling for storage_path: validate accessibility (the
-    // old "block change when any file exists" guard is gone — file rows
-    // now hold paths relative to `storage_path`, so changing the root
-    // is a one-line UPDATE on app_settings with no DB rewrite. The user
-    // is responsible for actually moving the folder contents to the new
-    // location off-band; biblio just resolves against whatever the
-    // setting currently says).
-    if key == "storage_path" && !value.is_empty() {
-        probe_storage_path(PathBuf::from(&value)).await?;
+    if key == "storage_path" {
+        if !value.is_empty() {
+            probe_storage_path(PathBuf::from(&value)).await?;
+        }
+        return super::file::manual_import::locations::save_root(&app, &value).await;
     }
 
     sqlx::query("INSERT OR REPLACE INTO app_settings (key, value) VALUES (?, ?)")

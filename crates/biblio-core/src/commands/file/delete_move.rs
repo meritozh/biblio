@@ -26,6 +26,7 @@ pub async fn file_delete_source(path: String) -> Result<(), String> {
 }
 
 pub async fn file_delete(app: Library, id: i64) -> Result<FileDeleteResponse, String> {
+    let _position = app.positions.lock().await;
     let pool = app.pool.clone();
 
     // Get file info before deleting. `storage_kind` tells us whether the
@@ -90,6 +91,7 @@ pub async fn file_move_category(
     id: i64,
     category_id: Option<i64>,
 ) -> Result<FileMoveCategoryResponse, String> {
+    let _position = app.positions.lock().await;
     let pool = app.pool.clone();
 
     // Get current file info

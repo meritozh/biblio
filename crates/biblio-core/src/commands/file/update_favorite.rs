@@ -11,7 +11,7 @@ pub async fn file_update(
     // If the category changed, physically move the file first so that the
     // subsequent rename_file_to_match_metadata operates on the new location.
     if let Some(new_cat) = category_id {
-        move_file_to_category_folder(&pool, id, Some(new_cat)).await?;
+        move_file_to_category_folder(&app, id, Some(new_cat)).await?;
     }
 
     match (display_name, category_id, progress) {
@@ -98,7 +98,7 @@ pub async fn file_update(
     }
 
     // Rename file on disk to match updated metadata (atomic with DB)
-    let _ = rename_file_to_match_metadata(&pool, id).await;
+    let _ = rename_file_to_match_metadata(&app, id).await;
 
     Ok(FileUpdateResponse { success: true })
 }

@@ -256,6 +256,7 @@ async fn process_one(app: &Services, job: UploadJob) {
             }
         };
 
+    let _position = app.positions.lock().await;
     if let Err(e) = commit_upload_outcome(&pool, file_id, &local_path, &outcome).await {
         // The encrypted object(s) are already uploaded but the row never flipped
         // to 'remote', so they're now orphaned. Best-effort delete them so we

@@ -1,4 +1,5 @@
 use crate::{ProcessingCancel, commands::processing::PreparedCoverCache, database, services::*};
+use crate::commands::file::manual_import::{self, RecoveryScope, Writer};
 use serde::Serialize;
 use std::{ops::Deref, path::PathBuf, sync::Arc};
 use tokio::sync::mpsc::UnboundedSender;
@@ -11,6 +12,8 @@ pub struct ServiceState {
     pub(crate) transfer_dir: PathBuf,
     _profile_lock: std::fs::File,
     pub(crate) pool: sqlx::SqlitePool,
+    pub(crate) positions: tokio::sync::Mutex<()>,
+    pub(crate) import_writer: Writer,
     pub(crate) cache_access: tokio::sync::RwLock<()>,
     pub(crate) covers: PreparedCoverCache,
     pub(crate) cancel: Arc<ProcessingCancel>,
@@ -78,12 +81,15 @@ impl Library {
                 config_dir.display()
             )
         })?;
+        let config_dir = config_dir.canonicalize().map_err(|e| e.to_string())?;
         let pool = database::open(&config_dir).await?;
         upload_worker::sweep_stale_upload_temps(&transfer_dir);
         let services = Arc::new(ServiceState {
             pool,
             imports: Default::default(),
             cache_access: Default::default(),
+            positions: Default::default(),
+            import_writer: Writer::default(),
             config_dir,
             transfer_dir,
             _profile_lock: profile_lock,
@@ -91,6 +97,9 @@ impl Library {
             covers: PreparedCoverCache::new(),
             cancel: Arc::new(ProcessingCancel::new()),
         });
+        manual_import::locations::recover_renames(&services).await?;
+        manual_import::recover_started(&services, RecoveryScope::Pending).await?;
+        manual_import::normalize_after_open(&services).await?;
         let queues = Arc::new(Queues {
             import: import_worker::spawn(services.clone()),
             batch_import: import_worker::spawn_batches(services.clone()),

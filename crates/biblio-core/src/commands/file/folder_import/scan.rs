@@ -248,6 +248,7 @@ pub(crate) async fn scan_for_target(
     expected: Option<FileIdentity>,
 ) -> Result<Vec<SourceScan>, String> {
     let policy = ScanPolicy {
+        legacy_directory: false,
         template: FileKind::for_template(&schema.pipeline_template),
         extensions: Some(
             serde_json::from_str(&schema.accepted_extensions)
@@ -303,6 +304,7 @@ pub(crate) fn directory_inventory(path: &Path) -> Result<SourceCandidate, String
 pub(super) fn expand_legacy(paths: Vec<PathBuf>, template: Option<&str>) -> Vec<SourceScan> {
     let template = template.unwrap_or_default().to_ascii_lowercase();
     let policy = ScanPolicy {
+        legacy_directory: false,
         template: if template == crate::schema::GALGAME {
             FileKind::Galgame
         } else {
@@ -314,7 +316,41 @@ pub(super) fn expand_legacy(paths: Vec<PathBuf>, template: Option<&str>) -> Vec<
     scan(paths, &policy, None)
 }
 
+pub(in crate::commands::file) fn legacy_commit_source(
+    path: PathBuf,
+    template: &str,
+    storage: &Path,
+    mode: ImportMode,
+) -> Result<SourceCandidate, String> {
+    let storage = StorageScope::open(storage).map_err(|e| e.to_string())?;
+    let policy = ScanPolicy {
+        legacy_directory: true,
+        template: if template == crate::schema::GALGAME {
+            FileKind::Galgame
+        } else {
+            FileKind::Comic
+        },
+        extensions: None,
+        mode,
+    };
+    let mut results = scan(vec![path.clone()], &policy, Some(&storage));
+    let result = results.pop().expect("one result for one selected source");
+    result
+        .candidates
+        .into_iter()
+        .find(|source| source.path() == path)
+        .ok_or_else(|| match result.skipped.first().map(|skip| &skip.reason) {
+            Some(ScanSkipReason::Missing) => "SOURCE_FILE_NOT_FOUND".into(),
+            Some(ScanSkipReason::InsideStorage | ScanSkipReason::ContainsStorage) => {
+                "SOURCE_ALREADY_IN_STORAGE".into()
+            }
+            Some(reason) => format!("Cannot import {}: {reason:?}", path.display()),
+            None => format!("Cannot import {} as one resource", path.display()),
+        })
+}
+
 struct ScanPolicy {
+    legacy_directory: bool,
     template: FileKind,
     // Legacy callers filter extensions after expanding.
     extensions: Option<Vec<String>>,
@@ -592,7 +628,9 @@ impl ScanRoot<'_> {
         let complete = skips_before == self.result.skipped.len();
         let archive = match self.policy.template {
             FileKind::Galgame => true,
-            FileKind::Comic => complete && is_image_leaf(&entries),
+            FileKind::Comic => {
+                complete && (self.policy.legacy_directory || is_image_leaf(&entries))
+            }
             FileKind::Novel => false,
         };
         if archive {
@@ -706,6 +744,14 @@ impl ScanRoot<'_> {
             let read_path = dir.read_path.join(&name);
             if is_link(&metadata) {
                 self.skip(path, ScanSkipReason::ArchiveMemberLink);
+                continue;
+            }
+            if self.policy.legacy_directory
+                && self.policy.template == FileKind::Comic
+                && metadata.is_file()
+                && !crate::pipeline::archive::is_image_filename(&name.to_string_lossy())
+            {
+                self.skip(path, ScanSkipReason::UnsupportedFormat);
                 continue;
             }
             let kind = if metadata.is_dir() {

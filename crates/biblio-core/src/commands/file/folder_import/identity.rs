@@ -5,7 +5,7 @@ use std::{
     path::{Component, Path},
 };
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct FileIdentity {
     pub volume: u64,
     pub file: u64,
@@ -13,7 +13,7 @@ pub struct FileIdentity {
 
 impl FileIdentity {
     #[cfg(unix)]
-    pub(super) fn from_metadata(metadata: &cap_fs::Metadata) -> io::Result<Self> {
+    pub(in crate::commands::file) fn from_metadata(metadata: &cap_fs::Metadata) -> io::Result<Self> {
         use cap_fs::MetadataExt;
         Ok(Self {
             volume: metadata.dev(),
@@ -22,7 +22,7 @@ impl FileIdentity {
     }
 
     #[cfg(windows)]
-    pub(super) fn from_metadata(metadata: &cap_fs::Metadata) -> io::Result<Self> {
+    pub(in crate::commands::file) fn from_metadata(metadata: &cap_fs::Metadata) -> io::Result<Self> {
         use cap_fs::_WindowsByHandle;
         let (Some(volume), Some(file)) = (metadata.volume_serial_number(), metadata.file_index())
         else {
@@ -39,7 +39,7 @@ impl FileIdentity {
     }
 }
 
-pub(super) fn is_link(metadata: &cap_fs::Metadata) -> bool {
+pub(in crate::commands::file) fn is_link(metadata: &cap_fs::Metadata) -> bool {
     #[cfg(windows)]
     {
         use cap_fs::MetadataExt;
@@ -51,7 +51,7 @@ pub(super) fn is_link(metadata: &cap_fs::Metadata) -> bool {
     metadata.is_symlink()
 }
 
-pub(super) fn checked_open(
+pub(in crate::commands::file) fn checked_open(
     parent: &File,
     name: &Path,
     identity: FileIdentity,
@@ -84,7 +84,7 @@ pub(super) fn checked_open(
 /// Reopen a canonical directory by descending one component at a time from
 /// the filesystem root. A no-follow open on a full path only protects its
 /// last component, which would let a swapped ancestor redirect that open.
-pub(super) fn open_absolute_dir(path: &Path) -> io::Result<(File, Vec<FileIdentity>)> {
+pub(in crate::commands::file) fn open_absolute_dir(path: &Path) -> io::Result<(File, Vec<FileIdentity>)> {
     if !path.is_absolute() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -112,7 +112,7 @@ pub(super) fn open_absolute_dir(path: &Path) -> io::Result<(File, Vec<FileIdenti
     Ok((dir, identities))
 }
 
-pub(super) fn reopen_directory(path: &Path, identity: FileIdentity) -> io::Result<File> {
+pub(in crate::commands::file) fn reopen_directory(path: &Path, identity: FileIdentity) -> io::Result<File> {
     let (dir, identities) = open_absolute_dir(path)?;
     if identities.last() != Some(&identity) {
         return Err(io::Error::other("Source directory changed since scanning"));

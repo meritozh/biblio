@@ -56,24 +56,31 @@ impl DatabaseRecovery {
 
     // Not wired into a command yet — see the comment on RecoveryStatus.
     #[allow(dead_code)]
-    pub fn restore_from_backup(app: &Library) -> Result<(), String> {
+    pub async fn restore_from_backup(app: &Library) -> Result<(), String> {
+        use crate::commands::file::manual_import::{authority, disk};
+
+        let _writer = app.import_writer.lock().await;
+        let _position = app.positions.lock().await;
         let db_path = Self::get_database_path(app).ok_or("Could not find database path")?;
         let backup_path = Self::get_backup_path(app).ok_or("Could not determine backup path")?;
 
-        if !backup_path.exists() {
-            return Err("Backup file does not exist".to_string());
+        let mut backup = fs::File::open(&backup_path).map_err(|e| format!("Cannot open backup: {e}"))?;
+        let mut snapshot = tempfile::NamedTempFile::new_in(&app.config_dir).map_err(|e| e.to_string())?;
+        std::io::copy(&mut backup, snapshot.as_file_mut()).map_err(|e| e.to_string())?;
+        snapshot.as_file().sync_all().map_err(|e| e.to_string())?;
+
+        // Revoke every prior authorization before installing the older catalog.
+        // Acquiring both gates and closing the pool drains live users of the
+        // catalog while this Library still holds the exclusive profile lock.
+        authority::rotate_generation(&app.config_dir).map_err(|e| e.to_string())?;
+        app.pool.close().await;
+        if db_path.try_exists().map_err(|e| e.to_string())? {
+            fs::copy(&db_path, db_path.with_extension("sqlite.corrupted"))
+                .map_err(|e| format!("Cannot preserve previous database: {e}"))?;
         }
-
-        if db_path.exists() {
-            let corrupted_path = db_path.with_extension("sqlite.corrupted");
-            fs::rename(&db_path, &corrupted_path)
-                .map_err(|e| format!("Failed to rename corrupted database: {}", e))?;
-        }
-
-        fs::copy(&backup_path, &db_path)
-            .map_err(|e| format!("Failed to restore backup: {}", e))?;
-
-        Ok(())
+        snapshot.persist(&db_path).map_err(|e| format!("Failed to restore backup: {e}"))?;
+        disk::sync(&fs::File::open(&app.config_dir).map_err(|e| e.to_string())?)
+            .map_err(|e| e.to_string())
     }
 
     pub async fn vacuum_database(pool: &sqlx::SqlitePool) -> Result<(), String> {

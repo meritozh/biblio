@@ -99,260 +99,36 @@ pub async fn file_create(
     cover_mime_type: Option<String>,
     staged_cover_path: Option<String>,
 ) -> Result<FileCreateResponse, String> {
-    let pool = app.pool.clone();
+    use super::manual_import::{self, ReviewedItem};
 
-    // Inline `cover_data` (user uploaded one in the form) wins. When absent,
-    // fall back to whichever cover the pipeline staged for this import path
-    // and keep it available for a retry until the commit succeeds.
-    let (cover_data, cover_mime_type) = if cover_data.is_some() {
-        (cover_data, cover_mime_type)
-    } else if let Some(staged_path) = staged_cover_path.as_deref() {
-        let cache = &app.covers;
-        match cache.get(staged_path) {
-            Some((bytes, mime)) => (Some(bytes), Some(mime)),
-            None => (None, cover_mime_type),
-        }
-    } else {
-        (None, cover_mime_type)
-    };
-
-    let validated_name = validate_display_name(&display_name)?;
-
-    // Check for existing file with same path
-    let existing: Option<(i64,)> = sqlx::query_as("SELECT id FROM files WHERE path = ?")
-        .bind(&path)
-        .fetch_optional(&pool)
-        .await
-        .map_err(|e| e.to_string())?;
-
-    if existing.is_some() {
-        return Err("FILE_ALREADY_EXISTS".to_string());
-    }
-
-    // Get storage_path from settings
-    let storage_path_result: Option<(String,)> =
-        sqlx::query_as("SELECT value FROM app_settings WHERE key = 'storage_path'")
-            .fetch_optional(&pool)
-            .await
-            .map_err(|e| e.to_string())?;
-
-    let storage_path = match storage_path_result {
-        Some((p,)) if !p.is_empty() => PathBuf::from(&p),
-        _ => return Err("STORAGE_PATH_NOT_CONFIGURED".to_string()),
-    };
-
-    // Verify storage path exists
-    if !storage_path.exists() {
-        return Err("STORAGE_PATH_NOT_FOUND".to_string());
-    }
-
-    // Check source file exists
-    let source_path = PathBuf::from(&path);
-    if !source_path.exists() {
-        return Err("SOURCE_FILE_NOT_FOUND".to_string());
-    }
-    // Source kind drives the move/copy vs zip-on-commit branch below.
-    let source_is_dir = source_path.is_dir();
-
-    // Canonicalize paths for comparison
-    let source_canonical = source_path
-        .canonicalize()
-        .map_err(|e| format!("Failed to resolve source path: {}", e))?;
-    let storage_canonical = storage_path
-        .canonicalize()
-        .map_err(|e| format!("Failed to resolve storage path: {}", e))?;
-
-    // Check source is not inside storage_path
-    if source_canonical.starts_with(&storage_canonical) {
-        return Err("SOURCE_ALREADY_IN_STORAGE".to_string());
-    }
-
-    // Determine destination folder. Imports must carry a category — the
-    // legacy `_uncategorized` fallback was retired once the migration
-    // helper moved every existing null row into the `novel` category.
-    let cat_id = category_id.ok_or_else(|| "CATEGORY_REQUIRED".to_string())?;
-    let cat_result: Option<(Option<String>, String, String)> =
-        sqlx::query_as("SELECT folder_name, name, schema_slug FROM categories WHERE id = ?")
-            .bind(cat_id)
-            .fetch_optional(&pool)
-            .await
-            .map_err(|e| e.to_string())?;
-
-    let (folder_name, schema_slug) = match cat_result {
-        Some((Some(folder), _, slug)) => (folder, slug.to_ascii_lowercase()),
-        Some((None, name, slug)) => (
-            sanitize_folder_name(&name),
-            slug.to_ascii_lowercase(),
-        ),
-        None => return Err("CATEGORY_NOT_FOUND".to_string()),
-    };
-
-    // Create destination folder if needed
-    let dest_folder = storage_canonical.join(&folder_name);
-    if !dest_folder.exists() {
-        fs::create_dir_all(&dest_folder).map_err(|e| format!("Failed to create folder: {}", e))?;
-    }
-
-    // Get source filename and extension
-    let source_filename = source_path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .ok_or("Invalid filename")?;
-    let ext_lower = source_path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|e| e.to_lowercase());
-    let should_clean_name = matches!(ext_lower.as_deref(), Some("txt") | Some("epub"));
-
-    // Resolve author names up-front (needed for clean filename)
-    let resolved_author_names: Vec<String> = match author_ids.as_ref() {
-        Some(ids) if !ids.is_empty() => {
-            let placeholders = (0..ids.len()).map(|_| "?").collect::<Vec<_>>().join(",");
-            let sql = format!("SELECT name FROM authors WHERE id IN ({})", placeholders);
-            let mut q = sqlx::query_scalar::<_, String>(&sql);
-            for id in ids {
-                q = q.bind(id);
-            }
-            q.fetch_all(&pool).await.map_err(|e| e.to_string())?
-        }
-        _ => Vec::new(),
-    };
-
-    // Compute destination filename
-    let dest_filename = if source_is_dir {
-        // Image-folder import: package the directory into a `.zip` named
-        // after the (sanitized) display_name. Source folder has no
-        // extension, so we append `.zip` unconditionally.
-        let stem = sanitize_filename(&validated_name);
-        let stem = if stem.trim().is_empty() {
-            sanitize_filename(source_filename)
-        } else {
-            stem
-        };
-        format!("{}.zip", stem)
-    } else if should_clean_name {
-        let ext_with_dot = ext_lower
-            .as_ref()
-            .map(|e| format!(".{}", e))
-            .unwrap_or_default();
-        let clean = build_novel_filename(
-            &validated_name,
-            progress.as_deref(),
-            &resolved_author_names,
-            &ext_with_dot,
-        );
-        sanitize_filename(&clean)
-    } else {
-        source_filename.to_string()
-    };
-
-    let dest_path = get_unique_destination(&dest_folder.join(&dest_filename));
-
-    // Check import mode setting
-    let import_mode: Option<(String,)> =
-        sqlx::query_as("SELECT value FROM app_settings WHERE key = 'import_mode'")
-            .fetch_optional(&pool)
-            .await
-            .map_err(|e| e.to_string())?;
-
-    let use_copy = import_mode.map(|(v,)| v == "copy").unwrap_or(false);
-
-    // Stage the destination WITHOUT destroying the source yet. The row writes
-    // below run in one transaction; if any fail we roll back and delete the
-    // staged file, and because the source is still intact (the move-mode
-    // source delete is deferred until after commit) that cleanup can never
-    // lose data. Previously the source was moved/removed before the INSERT, so
-    // a DB failure orphaned the bytes (move mode) or left a row with partial
-    // children (a mid-loop child-insert failure).
-    let final_path = if source_is_dir {
-        // Both comic and galgame folder imports zip on commit. Comics keep
-        // only image files (`zip_image_dir`); galgames archive the whole
-        // directory tree verbatim (`zip_dir`) since a game is more than its
-        // images. Other schemas don't accept directory inputs (validated at
-        // import time), so this binary split is exhaustive in practice.
-        if schema_slug == crate::schema::GALGAME {
-            zip_dir(&source_canonical, &dest_path)?
-        } else {
-            zip_image_dir(&source_canonical, &dest_path)?
-        }
-    } else {
-        // Copy (not move) so the source survives a rolled-back transaction;
-        // the original is removed below only after the commit succeeds.
-        copy_file(&source_canonical, &dest_path)?
-    };
-    let final_path_str = final_path.to_string_lossy().to_string();
-    // Store the destination path RELATIVE to storage_path so the user can
-    // rename / move the storage folder without rewriting every row. The
-    // resolver in `path_resolve::to_absolute` rebuilds the full path at
-    // read time using whatever `storage_path` is currently set to.
-    let storage_path_str = storage_path.to_string_lossy();
-    let stored_path = crate::path_resolve::to_relative_local(&final_path_str, &storage_path_str);
-
-    // Compress the cover (if any) BEFORE opening the transaction so a
-    // compression failure aborts before any DB write and the transaction
-    // stays short. Route through the shared compressor: user-uploaded
-    // replacements arrive uncompressed, and even pipeline-staged bytes
-    // (already JPEG'd by `CoverCompressNode`) round-trip cheaply through it,
-    // avoiding the 1 MB+ blobs the helper exists to prevent.
+    let category = category_id.ok_or("CATEGORY_REQUIRED")?;
+    let target = manual_import::target(&app, category).await?;
+    let source = manual_import::legacy_source(&target, PathBuf::from(path)).await?;
+    // Inline cover bytes take precedence. Keep a staged cover until the file
+    // and its catalog entry have been committed.
+    let cover = cover_data.or_else(|| {
+        staged_cover_path.as_deref().and_then(|path| app.covers.get(path).map(|(bytes, _)| bytes))
+    });
     let _ = cover_mime_type;
-    let compressed_cover = match cover_data {
-        Some(data) => Some(
-            crate::commands::cover::compress_cover_bytes(&data).map_err(|e| {
-                // Clean up the staged destination file on compression failure
-                let _ = std::fs::remove_file(&final_path);
-                format!("Failed to compress cover: {e}")
-            })?,
-        ),
-        None => None,
-    };
-
-    let insert_result: Result<i64, String> = async {
-        let mut tx = pool.begin().await.map_err(|e| e.to_string())?;
-        let file_id = insert_file_record(
-            &mut tx,
-            NewFileRecord {
-                stored_path: &stored_path,
-                display_name: &validated_name,
-                category_id: cat_id,
-                source_path: &path,
-                progress: progress.as_deref(),
-                is_favorite: is_favorite.unwrap_or(false),
-                tag_ids: tag_ids.as_deref().unwrap_or_default(),
-                author_ids: author_ids.as_deref().unwrap_or_default(),
-                metadata: metadata.as_deref().unwrap_or_default(),
-                jpeg_cover: compressed_cover.as_deref(),
-            },
-        )
-        .await?;
-        tx.commit().await.map_err(|e| e.to_string())?;
-        Ok(file_id)
+    let id = uuid::Uuid::new_v4();
+    let receipt = manual_import::commit(&app, &target, ReviewedItem {
+        attempt: id,
+        confirmation: id,
+        item: id,
+        source,
+        display_name,
+        progress,
+        is_favorite: is_favorite.unwrap_or(false),
+        tag_ids: tag_ids.unwrap_or_default(),
+        author_ids: author_ids.unwrap_or_default(),
+        metadata: metadata.unwrap_or_default(),
+        cover,
+    }).await?;
+    let normalize_warning = manual_import::finish_confirmation(&app, std::slice::from_ref(&receipt)).await.err();
+    if let Some(path) = staged_cover_path {
+        app.covers.take(&path);
     }
-    .await;
-
-    let file_id = match insert_result {
-        Ok(id) => id,
-        Err(e) => {
-            // DB rolled back — remove the staged destination so it doesn't
-            // leak as an orphan. The source is untouched (move-mode delete is
-            // deferred below), so retrying from the original is always safe.
-            let _ = fs::remove_file(&final_path);
-            return Err(e);
-        }
-    };
-
-    // DB committed. In move mode, remove the original source now that the
-    // import is durably recorded. Best-effort: a failed cleanup leaves a
-    // harmless duplicate at the source, never data loss.
-    if !use_copy {
-        if source_is_dir {
-            let _ = fs::remove_dir_all(&source_canonical);
-        } else {
-            let _ = fs::remove_file(&source_canonical);
-        }
-    }
-
-    if let Some(path) = staged_cover_path { app.covers.take(&path); }
-    Ok(FileCreateResponse { id: file_id, warning: None })
+    Ok(FileCreateResponse { id: receipt.file_id, warning: receipt.warning.or(receipt.source_retained).or(normalize_warning) })
 }
 
 pub(super) struct NewFileRecord<'a> {
@@ -463,10 +239,14 @@ pub async fn file_replace(
     )
     .await?;
     if let Err(error) = super::delete_move::file_delete(app, existing_file_id).await {
-        created.warning = Some(format!(
+        let mut warning = format!(
             "Imported replacement #{}; remove previous file #{} separately: {}",
             created.id, existing_file_id, error
-        ));
+        );
+        if let Some(source_warning) = created.warning.take() {
+            warning = format!("{warning}\n{source_warning}");
+        }
+        created.warning = Some(warning);
     }
     Ok(created)
 }
@@ -475,9 +255,11 @@ pub async fn file_replace(
 /// Only renames .txt files. No-op for other extensions.
 /// Uses a transaction: DB update first, then fs rename; rollback on rename failure.
 pub async fn rename_file_to_match_metadata(
-    pool: &sqlx::SqlitePool,
+    app: &Library,
     file_id: i64,
 ) -> Result<(), String> {
+    let _position = app.positions.lock().await;
+    let pool = &app.pool;
     let file_info: Option<(String, String, Option<String>, String)> = sqlx::query_as(
         "SELECT path, display_name, progress, COALESCE(storage_kind, 'local') FROM files WHERE id = ?"
     )
@@ -651,10 +433,12 @@ async fn relocate_file_to_category_folder(
 /// the category hasn't actually changed, or the file is already in the target
 /// folder. Caller is responsible for updating files.category_id.
 pub(super) async fn move_file_to_category_folder(
-    pool: &sqlx::SqlitePool,
+    app: &Library,
     file_id: i64,
     new_category_id: Option<i64>,
 ) -> Result<(), String> {
+    let _position = app.positions.lock().await;
+    let pool = &app.pool;
     let file_info: Option<(String, bool, Option<i64>)> =
         sqlx::query_as("SELECT path, in_storage, category_id FROM files WHERE id = ?")
             .bind(file_id)

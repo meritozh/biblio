@@ -12,6 +12,7 @@ pub mod delete_move;
 pub mod duplicates;
 pub mod folder_import;
 pub mod listing;
+pub mod manual_import;
 mod query_filter;
 pub mod reanalyze;
 pub mod search_lucky_status;
@@ -29,7 +30,4 @@ use delete_move::file_move_category;
 use listing::{FileListResponse, hydrate_file_items};
 use query_filter::{build_filter_sql, custom_sort_clause, order_by_clause};
 use search_lucky_status::{SearchFilter, prepare_search_filter};
-use storage_files::{
-    build_novel_filename, copy_file, get_unique_destination, move_file, sanitize_filename, zip_dir,
-    zip_image_dir,
-};
+use storage_files::{build_novel_filename, get_unique_destination, move_file, sanitize_filename};

@@ -43,6 +43,7 @@ async fn run(app: Services, mut rx: UnboundedReceiver<DeleteJob>) {
 }
 
 async fn process_one(app: &Services, job: DeleteJob) {
+    let _position = app.positions.lock().await;
     let DeleteJob { file_id } = job;
 
     let pool = app.pool.clone();
