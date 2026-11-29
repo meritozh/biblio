@@ -1,4 +1,5 @@
 use super::*;
+use crate::commands::file::folder_import::ImportMode;
 use crate::commands::{category, llm, processing, settings};
 use base64::Engine;
 use serde_json::{Value, json};

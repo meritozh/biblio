@@ -1,0 +1,140 @@
+use super::*;
+
+#[tokio::test]
+async fn saving_a_root_preserves_two_same_named_books_and_rejects_unverifiable_paths() {
+    let fixture = Fixture::new("source.txt");
+    let root_b = fixture.storage.with_file_name("other-volume");
+    fs::create_dir(&root_b).unwrap();
+    fs::write(&fixture.source, BODY).unwrap();
+    let app = fixture.open().await;
+    set_root(&app, &fixture.storage).await.unwrap();
+    let category = make_category(&app, "novel").await;
+    let target_a = target(&app, category).await.unwrap();
+    let original = legacy_source(&target_a, fixture.source.clone())
+        .await
+        .unwrap();
+    set_root(&app, &root_b).await.unwrap();
+    let a = commit(&app, &target_a, item(Uuid::new_v4(), original, "Same name"))
+        .await
+        .unwrap();
+
+    fs::write(&fixture.source, b"The second book has independent bytes.").unwrap();
+    let b = import(&app, category, &fixture.source, "Same name").await;
+    let first = fixture.storage.join("shelf/Same name.txt");
+    let second = root_b.join("shelf/Same name.txt");
+    assert_book(&app, a.file_id, &first, BODY).await;
+    assert_book(&app, b, &second, b"The second book has independent bytes.").await;
+    let offline = root_b.with_extension("offline");
+    fs::rename(&root_b, &offline).unwrap();
+    assert!(set_root(&app, &fixture.storage).await.is_err());
+    assert_eq!(
+        storage_get_path(app.clone()).await.unwrap().as_deref(),
+        root_b.to_str()
+    );
+    fs::rename(offline, &root_b).unwrap();
+    set_root(&app, &fixture.storage).await.unwrap();
+    drop(app);
+    let app = fixture.open().await;
+    assert_book(&app, a.file_id, &first, BODY).await;
+    assert_book(&app, b, &second, b"The second book has independent bytes.").await;
+    file_delete(app.clone(), b).await.unwrap();
+    assert!(!second.exists());
+    assert_book(&app, a.file_id, &first, BODY).await;
+}
+
+#[tokio::test]
+async fn category_rename_recovers_the_moved_directory_and_leaves_the_other_root_alone() {
+    let fixture = Fixture::new("source.txt");
+    fs::write(&fixture.source, BODY).unwrap();
+    let mut child = fixture.child("renamed", "novel", false, Uuid::new_v4());
+    fixture.wait_for_stage(&mut child).await;
+    child.0.kill().unwrap();
+    child.0.wait().unwrap();
+    let app = fixture.open().await;
+    let ids = file_ids(&app).await;
+    assert_eq!(ids.len(), 1);
+    let first = fixture.storage.join("renamed/Sample.txt");
+    assert_book(&app, ids[0], &first, BODY).await;
+    let category = file_get(app.clone(), ids[0])
+        .await
+        .unwrap()
+        .category
+        .unwrap();
+    assert_eq!(category.name, "Renamed");
+
+    let root_b = fixture.storage.with_file_name("other-volume");
+    fs::create_dir(&root_b).unwrap();
+    // Freeze the original into an absolute path by using the regular
+    // target captured at A before B is selected.
+    let a_target = target(&app, category.id).await.unwrap();
+    fs::write(&fixture.source, b"Still in the first root.").unwrap();
+    let a_source = legacy_source(&a_target, fixture.source.clone())
+        .await
+        .unwrap();
+    set_root(&app, &root_b).await.unwrap();
+    let a = commit(&app, &a_target, item(Uuid::new_v4(), a_source, "Different"))
+        .await
+        .unwrap();
+    fs::write(&fixture.source, b"Still in the second root.").unwrap();
+    let b = import(&app, category.id, &fixture.source, "Different").await;
+    category_update(
+        app.clone(),
+        category.id,
+        Some("Moved B".into()),
+        None,
+        None,
+        None,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    drop(app);
+    let app = fixture.open().await;
+    assert_book(
+        &app,
+        a.file_id,
+        &fixture.storage.join("renamed/Different.txt"),
+        b"Still in the first root.",
+    )
+    .await;
+    assert_book(
+        &app,
+        b,
+        &root_b.join("moved b/Different.txt"),
+        b"Still in the second root.",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn in_place_restore_retires_authority_while_an_import_is_still_pending() {
+    let fixture = Fixture::new("source.txt");
+    fs::write(&fixture.source, BODY).unwrap();
+    let attempt = Uuid::new_v4();
+    let mut child = fixture.child("published", "novel", true, attempt);
+    let published = fixture.wait_for_stage(&mut child).await;
+    child.0.kill().unwrap();
+    child.0.wait().unwrap();
+    let disconnected = fixture.storage.with_extension("disconnected");
+    fs::rename(&fixture.storage, &disconnected).unwrap();
+    let app = fixture.open().await;
+    assert!(matches!(
+        recover(&app, RecoveryScope::Retry(attempt)).await.unwrap()[0].state,
+        RecoveryState::WaitingForVolume(_)
+    ));
+    DatabaseRecovery::restore_from_backup(&app).await.unwrap();
+    drop(app);
+
+    fs::rename(disconnected, &fixture.storage).unwrap();
+    let app = fixture.open().await;
+    let result = recover(&app, RecoveryScope::Retry(attempt)).await.unwrap();
+    assert!(matches!(
+        result[0].state,
+        RecoveryState::NeedsInspection { .. }
+    ));
+    assert_eq!(result[0].catalog, CatalogPhase::BeforeRecord);
+    assert_eq!(fs::read(&published).unwrap(), BODY);
+    assert_eq!(fs::read(&fixture.source).unwrap(), BODY);
+    assert!(file_ids(&app).await.is_empty());
+}
