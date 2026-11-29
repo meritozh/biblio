@@ -28,6 +28,7 @@ sqlx = { version = "0.8", features = ["sqlite", "runtime-tokio"] }
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2-core-text = { version = "0.3", default-features = false, features = ["CTFontManager"] }
 objc2-core-foundation = { version = "0.3", default-features = false, features = ["std", "CFArray", "CFString"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSString", "NSURL"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 pango = "0.22"

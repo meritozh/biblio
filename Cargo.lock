@@ -433,6 +433,7 @@ dependencies = [
  "nsh-testing",
  "objc2-core-foundation",
  "objc2-core-text",
+ "objc2-foundation",
  "open",
  "pango",
  "pangocairo",

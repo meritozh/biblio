@@ -336,10 +336,7 @@ pub fn drop_urls(app: App, urls: &[String]) {
     let mut paths = Vec::new();
     let mut unreadable = Vec::new();
     for uri in urls {
-        match url::Url::parse(uri)
-            .ok()
-            .and_then(|url| url.to_file_path().ok())
-        {
+        match dropped_file_path(uri) {
             Some(path) => paths.push(path),
             None => unreadable.push(uri.as_str()),
         }
@@ -351,6 +348,21 @@ pub fn drop_urls(app: App, urls: &[String]) {
     } else if let Some(warning) = warning {
         app.import_entry.error.set(warning);
     }
+}
+
+fn dropped_file_path(uri: &str) -> Option<PathBuf> {
+    let url = url::Url::parse(uri).ok()?;
+    let path = url.to_file_path().ok()?;
+    #[cfg(target_os = "macos")]
+    if url.path().starts_with("/.file/id=") {
+        use objc2_foundation::{NSString, NSURL};
+
+        // Finder can put a file reference URL on the drag pasteboard.
+        let resolved = NSURL::URLWithString(&NSString::from_str(url.as_str()))?.filePathURL()?;
+        let uri = resolved.absoluteString()?.to_string();
+        return url::Url::parse(&uri).ok()?.to_file_path().ok();
+    }
+    Some(path)
 }
 
 pub(super) fn begin_import(app: App, action: SourceAction) {
@@ -624,4 +636,30 @@ fn choose_category(app: App, category: i64, writable: bool) {
     app.open_shelf(Some(category));
     app.import_entry.setup.set(!writable);
     app.import_entry.focus_add.with(|pending| *pending = true);
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::dropped_file_path;
+    use objc2_foundation::{NSString, NSURL};
+
+    #[test]
+    fn dropped_finder_file_reference_resolves_to_the_local_path() {
+        let fixture = tempfile::tempdir().unwrap();
+        let file = fixture.path().canonicalize().unwrap().join("雨の庭 #1.txt");
+        std::fs::write(&file, "Indigo Orchard").unwrap();
+        let url = NSURL::fileURLWithPath(&NSString::from_str(file.to_str().unwrap()));
+        let reference = url
+            .fileReferenceURL()
+            .unwrap()
+            .absoluteString()
+            .unwrap()
+            .to_string();
+
+        assert!(reference.starts_with("file:///.file/id="));
+        assert_eq!(dropped_file_path(&reference).as_deref(), Some(file.as_path()));
+
+        std::fs::remove_file(&file).unwrap();
+        assert_eq!(dropped_file_path(&reference), None);
+    }
 }
