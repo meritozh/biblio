@@ -11,7 +11,7 @@ This document follows the NSH design guide (`nsh.dev/docs/design-guides`): nativ
 ## User tasks
 
 1. Find a file: search, filter, sort, open.
-2. Add files: drop or pick, choose a category, review the analysis, import.
+2. Choose a target category, pick or drop files, review the analysis, then confirm the import.
 3. Keep the catalogue tidy: edit a file's title, progress, category, tags, authors, metadata and cover; bulk-assign; move to or from remote storage; remove.
 4. Shape the catalogue: categories, schemas, tags, authors, prompts, cleanup tools, settings.
 
@@ -73,7 +73,7 @@ Below 760 points the rail becomes a top bar on the `rail` tone (it is also the w
 
 ### Library
 
-- Header: the collection title and its file count, then the search field, Lucky (three random picks in a dialog, with Shuffle again) and Add (primary, opens Import).
+- The library header shows the collection title and file count, search, Lucky (three random picks with Shuffle again) and the primary Add button. When the target category and storage folder are ready, Add offers file and folder pickers. Accepting a selection opens that category's batch in Import. If either prerequisite is missing, Add leads to the missing setup.
 - Toolbar under the header: View (in a category: All, By author, By title), Sort (name, date added, date modified and the schema's sortable fields; the trigger shows the current key), ascending/descending, Favorites only (a toggle for the favourite condition), and Filters (popover, shows the number of active conditions); Grid/List and Select at the trailing edge.
 - Search suggestions open as a list surface directly under the field; arrows move a highlighted row, Return or Tab accepts it, Escape closes it. Active filters show as removable chips under the toolbar.
 - Selection mode adds a tinted bar under the toolbar: count, Select all shown (the files loaded on the shelf; none while the groups themselves show), Clear, Assign tag, Assign author (popovers with search), Download, and a More menu with Upload to Baidu Netdisk, Clear cached copies and Delete (each confirmed by an alert naming the scope).
@@ -89,7 +89,7 @@ A two-pane page on wide windows: a 200-point leading pane with the slip or cover
 
 ### Import
 
-Titled Add files. Category as a select; an open drop area with a dashed keyline that turns solid accent on a `tint` fill while files are over it; the chosen sources listed beneath with remove buttons; then Analyze selected files (primary), Discard import batch, and the batch status on the same line. The review appears below as a two-pane section: staged cover on the leading side, form on the other, actions at its foot (Import this file is the default submit).
+The Add files page shows the selected category and its batch. The drop area's dashed keyline turns solid accent on a `tint` fill while files are over it. Once storage and category are ready, picking or dropping sources starts analysis. List the sources beneath the drop area with their status and removal controls. Keep Discard import batch with the batch status. The review shows the staged cover in the leading pane and the fields in the other pane, with submission actions beneath the form. Confirming the import is the primary action. Show its destination and whether it will copy or move the files. [First library import](docs/feature/first-library-import.md#behavior)
 
 ### Forms and settings
 
@@ -97,7 +97,7 @@ Settings uses a tab list (General, Language model, Baidu Netdisk, Database) whos
 
 ## Controls and states
 
-Every control designs rest, hover (`wash`, 120 ms), press (opacity and a 0.97 scale), focus-visible (2-point accent outline outside the control), selected (persistent fill or `tint` with accent keyline, never only colour), disabled (no hover or press) and busy (the status bar). Primary is reserved for the default submit of an area and a page's one creating command: Analyze selected files, Import this file, Save file, a dialog's Create or Save, Add, New category (tag, author, schema, prompt), Save settings. Import, Browse, Test connection and similar commands use the default button. Destructive, irreversible actions (delete a file or record, delete selected files, remove a cover, disconnect remote storage, discard an import batch, delete a schema, tag, author, prompt or preset) open a native alert naming the object and the consequence, with Cancel as the safe default. Icon-only buttons always have an accessible name and a tooltip.
+Every control designs rest, hover (`wash`, 120 ms), press (opacity and a 0.97 scale), focus-visible (2-point accent outline outside the control), selected (persistent fill or `tint` with accent keyline, never only colour), disabled (no hover or press) and busy (the status bar). Primary is reserved for the default submit of an area and a page's one creating command. Examples include committing reviewed files, Save file, a dialog's Create or Save, Add, New category (tag, author, schema, prompt), and Save settings. Opening Import, Browse, Test connection and similar commands use the default button. Destructive, irreversible actions (delete a file or record, delete selected files, remove a cover, disconnect remote storage, discard an import batch, delete a schema, tag, author, prompt or preset) open a native alert naming the object and the consequence, with Cancel as the safe default. Icon-only buttons always have an accessible name and a tooltip.
 
 ## Motion checklist
 
