@@ -116,6 +116,9 @@ fn setup_and_source_entry_points() -> Result<(), String> {
     );
 
     app.wait_for("Your library is empty")?;
+    app.wait_for("0 files")?;
+    app.wait_for("No folder selected")?;
+    app.wait_for("No categories yet")?;
     app.wait_for("label:Choose storage folder…")?;
     drop_path(&mut app, "Your library is empty", &dropped)?;
     app.wait_for("Choose a target category, then add the sources again.")?;

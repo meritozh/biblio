@@ -194,14 +194,19 @@ pub fn setting(name: impl Into<String>, help: Option<&str>, control: impl IntoEl
 }
 /// The empty state: the line mark, one serif sentence and the next step.
 pub fn empty(heading: &str, help: &str) -> View {
+    empty_intro(heading, help)
+        .py_8()
+        .min_h(move || px(if compact() { 220. } else { 320. }))
+}
+
+/// The empty-state introduction without the full shelf's minimum height.
+pub fn empty_intro(heading: &str, help: &str) -> View {
     view()
         .w_full()
         .items_center()
         .justify_center()
         .gap_2()
         .px_4()
-        .py_8()
-        .min_h(move || px(if compact() { 220. } else { 320. }))
         .child(index_mark(false))
         .child(
             subheading(heading.to_owned())

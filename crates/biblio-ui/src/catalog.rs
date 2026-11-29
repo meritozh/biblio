@@ -249,9 +249,8 @@ fn browse(app: App, category: Option<&Category>, mount: u64) -> AnyElement {
             }
             _ => String::new(),
         },
-        // The empty state says it; a "0 files" caption would repeat it.
         _ => match files.total.get() {
-            Some(n) if n > 0 => counted(n, "file", "files"),
+            Some(n) if n > 0 || cat_id.is_none() => counted(n, "file", "files"),
             _ => String::new(),
         },
     });

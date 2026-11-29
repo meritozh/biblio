@@ -317,7 +317,7 @@ pub fn add_menu(app: App) -> AnyElement {
         } else {
             control(
                 "Add",
-                Variant::Primary,
+                Variant::Default,
                 ButtonSize::Md,
                 Some(Icon::Plus),
                 move || begin_import(app, SourceAction::OpenImport),
@@ -545,14 +545,19 @@ pub fn setup(app: App, empty_library: bool) -> AnyElement {
             return caption("Checking import settings…").into_element();
         };
         let category = app.category.get();
-        let known = config.categories.iter().any(|c| Some(c.id) == category);
+        let selected = config.categories.iter().find(|c| Some(c.id) == category);
+        let category_label = match selected {
+            Some(category) => &category.name,
+            None if config.categories.is_empty() => "No categories yet",
+            None => "Choose an existing category or create a shelf.",
+        };
         let storage_label = match (&config.storage, config.writable) {
-            (None, _) => "Choose a writable folder for your library files.".into(),
+            (None, _) => "No folder selected".into(),
             (Some(path), true) => path.clone(),
             (Some(path), false) => format!("Storage folder unavailable · {path}"),
         };
         let writable = config.writable;
-        let mut categories = row().gap_2();
+        let mut categories = wrap().justify_end().gap_2();
         if !config.categories.is_empty() {
             categories = categories.child(select(
                 "Category",
@@ -571,7 +576,7 @@ pub fn setup(app: App, empty_library: bool) -> AnyElement {
         }
         categories = categories.child(control(
             "New category",
-            if config.writable && !known {
+            if config.writable && selected.is_none() {
                 Variant::Primary
             } else {
                 Variant::Default
@@ -581,10 +586,10 @@ pub fn setup(app: App, empty_library: bool) -> AnyElement {
             move || create.set(true),
         ));
         view()
-            .gap_3()
-            .child(setting(
+            .gap_2()
+            .child(setup_row(
                 "Storage folder",
-                Some(&storage_label),
+                storage_label,
                 control(
                     if config.writable {
                         "Change storage folder…"
@@ -601,11 +606,7 @@ pub fn setup(app: App, empty_library: bool) -> AnyElement {
                     move || open_settings(app),
                 ),
             ))
-            .child(setting(
-                "Category",
-                (!known).then_some("Choose an existing category or create a shelf."),
-                categories,
-            ))
+            .child(setup_row("Category", category_label.to_owned(), categories))
             .into_element()
     });
     let dialog = admin::new_import_category(app, create, move |id| {
@@ -619,8 +620,10 @@ pub fn setup(app: App, empty_library: bool) -> AnyElement {
     page_scroll(
         740.,
         view()
+            .items_center()
             .gap_4()
-            .child(empty(
+            .pt_5()
+            .child(empty_intro(
                 if empty_library {
                     "Your library is empty"
                 } else {
@@ -628,10 +631,29 @@ pub fn setup(app: App, empty_library: bool) -> AnyElement {
                 },
                 "Choose where to store your files and which category to import them into.",
             ))
-            .child(config)
+            .child(view().w_full().max_w(px(560.)).child(config))
             .child(dialog),
     )
     .into_element()
+}
+
+fn setup_row(title: &str, value: String, action: impl IntoElement) -> View {
+    wrap()
+        .justify_between()
+        .gap_x(px(16.))
+        .child(
+            view()
+                .flex_1()
+                .min_w(px(176.))
+                .gap_1()
+                .child(label(title.to_owned()))
+                .child(
+                    view()
+                        .tooltip(hint(value.clone()))
+                        .child(caption(value).number_of_lines(2).selectable(true)),
+                ),
+        )
+        .child(action)
 }
 
 fn choose_category(app: App, category: i64, writable: bool) {
@@ -659,7 +681,10 @@ mod tests {
             .to_string();
 
         assert!(reference.starts_with("file:///.file/id="));
-        assert_eq!(dropped_file_path(&reference).as_deref(), Some(file.as_path()));
+        assert_eq!(
+            dropped_file_path(&reference).as_deref(),
+            Some(file.as_path())
+        );
 
         std::fs::remove_file(&file).unwrap();
         assert_eq!(dropped_file_path(&reference), None);
