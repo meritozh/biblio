@@ -2,7 +2,7 @@
 
 使用者能从空资料库选好存储目录和分类，导入第一批文件，然后在目标书架打开刚导入的书。
 
-Status: decided
+Status: shipped
 
 ## Behavior
 
