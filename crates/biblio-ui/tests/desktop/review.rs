@@ -43,6 +43,7 @@ fn existing_item_actions_remain_reachable() -> Result<(), String> {
         "Distinct incoming book"
     );
 
+    app.press("label:Cover and metadata")?;
     app.clear("label:Progress")?;
     app.type_text("label:Progress", "Fixture progress")?;
     app.press("label:Import this file")?;
@@ -169,6 +170,7 @@ fn mixed_and_background_results_keep_current_page() -> Result<(), String> {
     drop_path(&mut app, "label:Choose files", &second)?;
     app.wait_for("label:Held for writing.txt · Ready for review")?;
     app.press("label:Held for writing.txt · Ready for review")?;
+    app.press("label:Cover and metadata")?;
     app.press("label:Use cover URL…")?;
     app.type_text("label:Cover URL", &http.endpoint("/held.png"))?;
     app.press("label:Use URL")?;

@@ -92,10 +92,12 @@ pub fn screen(app: App) -> AnyElement {
             Ok(choices) => choices,
             Err(error) => return notice(error).into_element(),
         };
-        setting(
-            "Category",
-            Some("Sources are analyzed with this category's schema."),
-            select(
+        view()
+            .gap_1()
+            .flex_1()
+            .min_w(px(224.))
+            .child(field_label("Category"))
+            .child(select(
                 "Import category",
                 choices,
                 move || entry.category.get().map(|id| id.to_string()),
@@ -104,9 +106,8 @@ pub fn screen(app: App) -> AnyElement {
                         entry::choose_batch(app, id, None);
                     }
                 },
-            ),
-        )
-        .into_element()
+            ))
+            .into_element()
     });
 
     let current = computed(move || {
@@ -172,12 +173,10 @@ pub fn screen(app: App) -> AnyElement {
     });
 
     let dragging = signal(false);
-    let drop_area = view()
-        .items_center()
+    let drop_area = row()
         .justify_center()
-        .gap_3()
-        .py_6()
-        .px_4()
+        .min_h(px(40.))
+        .px_3()
         .border_1()
         .rounded(px(RADIUS))
         .transition_colors()
@@ -185,7 +184,14 @@ pub fn screen(app: App) -> AnyElement {
         .style_with(move |s| if dragging.get() { s } else { s.border_dashed() })
         .border_color(move || if dragging.get() { accent() } else { keyline() })
         .bg(move || if dragging.get() { tint() } else { clear() })
-        .child(subheading("Drop files or folders here").text_center())
+        .child(icon(Icon::Import, secondary))
+        .child(note("Drop files or folders here"));
+    let sources = wrap()
+        .items_end()
+        .justify_between()
+        .gap_x(px(16.))
+        .gap_y(px(8.))
+        .child(picker)
         .child(
             wrap()
                 .gap_2()
@@ -196,6 +202,10 @@ pub fn screen(app: App) -> AnyElement {
                     entry::begin_import(app, entry::SourceAction::Folders)
                 })),
         );
+    let source_tools = computed(move || {
+        let batch = snapshot.get()?;
+        (!batch.cancelled && !batch.can_dismiss()).then_some(batch.id)
+    });
     let rows = dynamic(move || {
         let Some(batch) = snapshot.get() else {
             return view().into_element();
@@ -340,7 +350,18 @@ pub fn screen(app: App) -> AnyElement {
                 }
             }
         }
-        rows.into_element()
+        view()
+            .gap_1()
+            .child(
+                row()
+                    .justify_between()
+                    .child(subheading("Sources"))
+                    .child(dynamic(move || {
+                        source_tools.get().map(|id| discard_button(app, id))
+                    })),
+            )
+            .child(scroll().max_h(px(120.)).child(rows))
+            .into_element()
     });
     let write_destination = app.resource(move || {
         app.revision.get();
@@ -365,12 +386,27 @@ pub fn screen(app: App) -> AnyElement {
             return view().into_element();
         };
         match result.as_ref() {
-            Ok(Some(target)) if Some(target.category_id) == entry.category.get() => view()
-                .gap_1()
-                .child(label(target.category_name.clone()))
-                .child(caption(target.directory.display().to_string()).selectable(true))
-                .child(caption(import_mode(target.mode)))
-                .into_element(),
+            Ok(Some(target)) if Some(target.category_id) == entry.category.get() => {
+                let path = target.directory.display().to_string();
+                view()
+                    .gap_1()
+                    .min_w_0()
+                    .child(
+                        label(format!(
+                            "{} to {}",
+                            mode_label(target.mode),
+                            target.category_name
+                        ))
+                        .number_of_lines(1),
+                    )
+                    .child(
+                        view()
+                            .tooltip(hint(path.clone()))
+                            .child(caption(path).number_of_lines(2).selectable(true)),
+                    )
+                    .child(caption(mode_consequence(target.mode)))
+                    .into_element()
+            }
             Ok(_) => view().into_element(),
             Err(error) => notice(error).into_element(),
         }
@@ -447,11 +483,30 @@ pub fn screen(app: App) -> AnyElement {
                 .element_ref(&focus),
             );
         }
-        if cancelled {
-            return actions.into_element();
-        }
-        actions.child(discard_button(app, id)).into_element()
+        actions.into_element()
     });
+    let footer = view()
+        .flex_shrink_0()
+        .style_with(move |s| {
+            if snapshot.with(Option::is_some) {
+                s
+            } else {
+                s.hidden()
+            }
+        })
+        .px(inset)
+        .py_2()
+        .border_t_1()
+        .border_color(rule)
+        .child(
+            wrap()
+                .max_w(px(760.))
+                .justify_between()
+                .gap_x(px(16.))
+                .gap_y(px(8.))
+                .child(view().min_w(px(240.)).flex_1().child(destination))
+                .child(controls),
+        );
     let header = page_header(
         Icon::Import,
         "Add files",
@@ -467,19 +522,21 @@ pub fn screen(app: App) -> AnyElement {
     );
     page(
         header,
-        page_scroll(
-            760.,
-            view()
-                .gap_4()
-                .child(entry::feedback(app))
-                .child(picker)
-                .child(drop_area)
-                .child(rows)
-                .child(form)
-                .child(destination)
-                .child(controls)
-                .child(confirmation.dialog(app)),
-        ),
+        view()
+            .flex_1()
+            .min_h_0()
+            .child(page_scroll(
+                760.,
+                view()
+                    .gap_3()
+                    .child(sources)
+                    .child(drop_area)
+                    .child(rows)
+                    .child(form)
+                    .child(entry::feedback(app))
+                    .child(confirmation.dialog(app)),
+            ))
+            .child(footer),
     )
     .on_file_drag_enter(move |_: &()| dragging.set(true))
     .on_file_drag_leave(move |_: &()| dragging.set(false))
@@ -494,6 +551,20 @@ fn import_mode(mode: ImportMode) -> &'static str {
     match mode {
         ImportMode::Copy => "Copy · Keep the source files",
         ImportMode::Move => "Move · Remove the source files after successful import",
+    }
+}
+
+fn mode_label(mode: ImportMode) -> &'static str {
+    match mode {
+        ImportMode::Copy => "Copy",
+        ImportMode::Move => "Move",
+    }
+}
+
+fn mode_consequence(mode: ImportMode) -> &'static str {
+    match mode {
+        ImportMode::Copy => "Keep the source files.",
+        ImportMode::Move => "Remove the source files after successful import.",
     }
 }
 

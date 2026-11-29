@@ -472,6 +472,7 @@ fn vndb_review_obeys_the_bound_rules_and_retries_cover() -> Result<(), String> {
     app.press_key("mod+i")?;
     app.wait_for("label:Choose folders")?;
     drop_path(&mut app, "label:Choose folders", &stale)?;
+    app.press("label:Cover and metadata")?;
     app.wait_for("label:Search VNDB")?;
     app.clear("label:VNDB search")?;
     app.type_text("label:VNDB search", "Retry this title")?;
@@ -513,6 +514,7 @@ fn vndb_review_obeys_the_bound_rules_and_retries_cover() -> Result<(), String> {
     assert!(!app.screen().matches("label:Search VNDB")?);
     app.press("label:Re-analyze")?;
     app.wait_for("Stale candidate · Ready for review")?;
+    app.press("label:Cover and metadata")?;
     assert_eq!(
         app.screen().input_text("label:Title")?,
         Some("Edited while enabled")
@@ -534,6 +536,7 @@ fn vndb_review_obeys_the_bound_rules_and_retries_cover() -> Result<(), String> {
     app.press_key("mod+i")?;
     app.wait_for("label:Choose folders")?;
     drop_path(&mut app, "label:Choose folders", &selected)?;
+    app.press("label:Cover and metadata")?;
     app.wait_for("label:Search VNDB")?;
     app.clear("label:VNDB search")?;
     app.type_text("label:VNDB search", "Final title")?;
@@ -546,6 +549,7 @@ fn vndb_review_obeys_the_bound_rules_and_retries_cover() -> Result<(), String> {
     app.wait_for("1 file into With VNDB")?;
     app.press("label:Confirm import")?;
     app.wait_for("Selected source · Needs review")?;
+    app.press("label:Cover and metadata")?;
     app.wait_for("Selected VNDB cover")?;
     assert_eq!(covers.load(Ordering::SeqCst), 1);
     assert!(selected.is_dir());
@@ -556,6 +560,7 @@ fn vndb_review_obeys_the_bound_rules_and_retries_cover() -> Result<(), String> {
         "failed cover fetch did not create a record"
     );
     app.press_key("mod+i")?;
+    app.press("label:Cover and metadata")?;
     app.wait_for("Selected VNDB cover")?;
     app.press("label:Import this file")?;
     app.wait_for("1 file into With VNDB")?;

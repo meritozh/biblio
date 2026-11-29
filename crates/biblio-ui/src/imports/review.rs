@@ -75,7 +75,7 @@ pub(super) fn screen(
     });
 
     let path = item.source.path().display().to_string();
-    let mut body = view()
+    let mut details = view()
         .gap_3()
         .style_with(move |s| {
             if compact() {
@@ -85,7 +85,6 @@ pub(super) fn screen(
             }
         })
         .child(caption(path).selectable(true))
-        .child(field("Title", name))
         .child(field("Progress", progress))
         .child(text_area("Additional authors", authors))
         .child(caption("One author per line."))
@@ -112,16 +111,17 @@ pub(super) fn screen(
                 },
             ));
         }
-        body = body.child(
+        details = details.child(
             view()
                 .gap_1()
                 .child(field_label("Suggested tags"))
                 .child(suggestions),
         );
     }
-    body = body.child(schema_fields(app, &item, metadata));
+    details = details.child(schema_fields(app, &item, metadata));
+    let mut form = section("Review import").child(field("Title", name));
     if let Some(category) = snapshot.get_untracked().map(|b| b.category) {
-        body = body.child(
+        form = form.child(
             app.load(api::category::category_list(app.db()), move |categories| {
                 let options = categories
                     .iter()
@@ -131,10 +131,9 @@ pub(super) fn screen(
                 if options.is_empty() {
                     return view().into_element();
                 }
-                setting(
-                    "Move to another category",
-                    Some("The target schema will be used to analyze this source again."),
-                    select(
+                wrap()
+                    .child(field_label("Move to another category"))
+                    .child(view().w(px(224.)).child(select(
                         "Move to another category",
                         options,
                         || None,
@@ -143,14 +142,13 @@ pub(super) fn screen(
                                 entry::transfer(app, attempt, target);
                             }
                         },
-                    ),
-                )
-                .into_element()
+                    )))
+                    .into_element()
             }),
         );
     }
     if item.rules.allows_vndb() {
-        body = body.child(vndb(app, attempt, name, authors, cover));
+        details = details.child(vndb(app, attempt, name, authors, cover));
     }
 
     let actions = dynamic(move || {
@@ -223,14 +221,17 @@ pub(super) fn screen(
         }
         problems.child(actions).into_element()
     });
-    section("Review import")
+    let expanded = signal(false);
+    form.child(actions)
+        .child(disclosure("Cover and metadata", None, expanded))
         .child(
             wrap()
                 .items_start()
-                .gap_x(px(32.))
+                .gap_x(px(24.))
                 .gap_y(px(16.))
+                .style_with(move |s| if expanded.get() { s } else { s.hidden() })
                 .child(cover_controls(app, attempt, cover))
-                .child(body.child(actions)),
+                .child(details),
         )
         .into_element()
 }

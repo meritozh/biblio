@@ -198,6 +198,7 @@ fn new_txt_opens_from_target_shelf_after_reopen() -> Result<(), String> {
         app.clear("label:Title")?;
         app.type_text("label:Title", title)?;
         if let Some(author) = author {
+            app.press("label:Cover and metadata")?;
             app.type_text("label:Additional authors", author)?;
         }
         app.press("label:Import 1 file")?;
@@ -431,6 +432,7 @@ fn import_focuses_the_new_member_of_an_open_author_grid() -> Result<(), String> 
     app.wait_for("label:All groups")?;
     drop_path(&mut app, "label:Add files", &source)?;
     app.wait_for("Member Amber.txt · Ready for review")?;
+    app.press("label:Cover and metadata")?;
     app.type_text("label:Additional authors", "Novelist QA")?;
     app.press("label:Import 1 file")?;
     app.press("label:Confirm import")?;
