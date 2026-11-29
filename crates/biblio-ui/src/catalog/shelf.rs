@@ -27,9 +27,15 @@ pub(super) fn file_grid(
     anchor: Stored<usize>,
 ) -> AnyElement {
     let visible = signal(None);
+    // NSH can mount recycled cells under a detached owner. Give each cell
+    // the workspace signal so its cover and focus bindings stay reactive.
+    let palette = use_context::<Palette>();
     let list = virtual_list(
         move || files.count(),
         move |at: Position| {
+            if let Some(palette) = palette {
+                provide_context(palette);
+            }
             let item = computed(move || {
                 let index = at.index();
                 files.at(index).map(|item| (index, Same(item)))
@@ -452,7 +458,11 @@ pub(super) fn group_shelf(
             ))
             .into_element();
     }
+    let palette = use_context::<Palette>();
     let list = virtual_list(n, move |at: Position| {
+        if let Some(palette) = palette {
+            provide_context(palette);
+        }
         let items = items.clone();
         dynamic(move || {
             let Some((key, title_text, n, cover)) = items.get(at.index()).cloned() else {
