@@ -97,6 +97,7 @@ pub(crate) fn back(app: App) {
 }
 
 pub(crate) fn screen(app: App) -> AnyElement {
+    let screen_owner = Owner::current();
     let running = signal(None);
     let error = signal(String::new());
     let header = page_header(
@@ -170,7 +171,14 @@ pub(crate) fn screen(app: App) -> AnyElement {
                             actions = match action {
                                 RecoveryAction::CheckAgain => actions.child(
                                     button("Check again", move || {
-                                        check(app, id, RecoveryScope::Retry(id), running, error);
+                                        check(
+                                            app,
+                                            id,
+                                            RecoveryScope::Retry(id),
+                                            screen_owner,
+                                            running,
+                                            error,
+                                        );
                                     })
                                     .accessibility_label(format!("Check again · {name}"))
                                     .disabled(move || running.get().is_some()),
@@ -209,6 +217,7 @@ pub(crate) fn screen(app: App) -> AnyElement {
                                                     RecoveryScope::FinishReplacement(
                                                         confirmation.clone(),
                                                     ),
+                                                    screen_owner,
                                                     running,
                                                     error,
                                                 )
@@ -242,6 +251,7 @@ fn check(
     app: App,
     id: Uuid,
     scope: RecoveryScope,
+    screen_owner: Owner,
     running: Signal<Option<Uuid>>,
     error: Signal<String>,
 ) {
@@ -251,7 +261,6 @@ fn check(
     running.set(Some(id));
     error.set(String::new());
     let db = app.db();
-    let owner = Owner::current();
     let task = run_service(async move {
         let result = manual_import::recover(&db, scope).await;
         let item = manual_import::recovery_results(&db)
@@ -272,7 +281,9 @@ fn check(
                 });
                 app.refresh();
             }
-            if owner.is_live() {
+            // A refreshed result replaces its buttons. The pending state
+            // belongs to the screen that also owns the new controls.
+            if screen_owner.is_live() {
                 running.set(None);
                 match result {
                     Ok((Err(reason), _)) => error.set(reason),

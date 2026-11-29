@@ -310,6 +310,8 @@ fn reopened_import_recovery_checks_only_the_selected_source() -> Result<(), Stri
     )?;
     app.wait_for_gone(&waiting_first, WAIT)?;
     assert!(app.shows(&waiting_other));
+    app.press("label:Check again · Other isolated source.txt")?;
+    app.wait_for_gone(&waiting_other, WAIT)?;
     assert!(!first.exists() && !other.exists());
     assert_eq!(
         fs::read_to_string(artifacts.join(first.file_name().unwrap())).unwrap(),
