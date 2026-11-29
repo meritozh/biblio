@@ -119,34 +119,32 @@ pub(super) fn screen(
         );
     }
     details = details.child(schema_fields(app, &item, metadata));
-    let mut form = section("Review import").child(field("Title", name));
-    if let Some(category) = snapshot.get_untracked().map(|b| b.category) {
-        form = form.child(
-            app.load(api::category::category_list(app.db()), move |categories| {
-                let options = categories
-                    .iter()
-                    .filter(|target| target.id != category)
-                    .map(|target| (target.id.to_string(), target.name.clone()))
-                    .collect::<Vec<_>>();
-                if options.is_empty() {
-                    return view().into_element();
-                }
-                wrap()
-                    .child(field_label("Move to another category"))
-                    .child(view().w(px(224.)).child(select(
-                        "Move to another category",
-                        options,
-                        || None,
-                        move |target| {
-                            if let Ok(target) = target.parse() {
-                                entry::transfer(app, attempt, target);
-                            }
-                        },
-                    )))
-                    .into_element()
-            }),
-        );
-    }
+    let transfer = snapshot.get_untracked().map(|batch| {
+        let category = batch.category;
+        app.load(api::category::category_list(app.db()), move |categories| {
+            let options = categories
+                .iter()
+                .filter(|target| target.id != category)
+                .map(|target| (target.id.to_string(), target.name.clone()))
+                .collect::<Vec<_>>();
+            if options.is_empty() {
+                return view().into_element();
+            }
+            wrap()
+                .child(field_label("Move to another category"))
+                .child(view().w(px(224.)).child(select(
+                    "Move to another category",
+                    options,
+                    || None,
+                    move |target| {
+                        if let Ok(target) = target.parse() {
+                            entry::transfer(app, attempt, target);
+                        }
+                    },
+                )))
+                .into_element()
+        })
+    });
     if item.rules.allows_vndb() {
         details = details.child(vndb(app, attempt, name, authors, cover));
     }
@@ -201,13 +199,6 @@ pub(super) fn screen(
             && item.state == AnalysisState::Ready;
         let mut actions = wrap().gap_2();
         if !single_ordinary {
-            problems = problems.child(
-                view().tooltip(hint(title.as_ref())).child(
-                    label(title.as_ref())
-                        .number_of_lines(1)
-                        .font_weight(FontWeight::MEDIUM),
-                ),
-            );
             let (caption, accessible_name, action) = if duplicate {
                 (
                     "Keep both",
@@ -257,10 +248,37 @@ pub(super) fn screen(
                         .accessibility_label(format!("Move {title} source to Trash")),
                 );
         }
-        problems.child(actions).into_element()
+        if single_ordinary {
+            return problems.child(actions).into_element();
+        }
+        problems
+            .child(
+                wrap()
+                    .justify_between()
+                    .gap_x(px(12.))
+                    .child(
+                        view()
+                            .flex_1()
+                            .min_w(px(144.))
+                            .tooltip(hint(title.as_ref()))
+                            .child(
+                                label(title.as_ref())
+                                    .number_of_lines(1)
+                                    .font_weight(FontWeight::MEDIUM),
+                            ),
+                    )
+                    .child(actions),
+            )
+            .into_element()
     });
     let expanded = signal(false);
-    form.child(actions)
+    section("Review import")
+        .mt_0()
+        .pt_3()
+        .gap_2()
+        .child(field("Title", name))
+        .child(actions)
+        .child(transfer)
         .child(disclosure("Cover and metadata", None, expanded))
         .child(
             wrap()
@@ -268,6 +286,7 @@ pub(super) fn screen(
                 .gap_x(px(24.))
                 .gap_y(px(16.))
                 .style_with(move |s| if expanded.get() { s } else { s.hidden() })
+                .accessibility_elements_hidden(move || !expanded.get())
                 .child(cover_controls(app, attempt, cover))
                 .child(details),
         )
