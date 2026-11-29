@@ -74,51 +74,6 @@ pub(super) fn screen(
         }
     });
 
-    let path = item.source.path().display().to_string();
-    let mut details = view()
-        .gap_3()
-        .style_with(move |s| {
-            if compact() {
-                s.w_full().min_w_0()
-            } else {
-                s.flex_1().min_w(px(280.))
-            }
-        })
-        .child(caption(path).selectable(true))
-        .child(field("Progress", progress))
-        .child(text_area("Additional authors", authors))
-        .child(caption("One author per line."))
-        .child(text_area("Additional tags", tags))
-        .child(caption("One tag per line."));
-    if let Some(p) = &item.prepared
-        && !p.suggested_tags.is_empty()
-    {
-        let mut suggestions = wrap().gap(px(6.));
-        for tag in &p.suggested_tags {
-            let tag = tag.clone();
-            suggestions = suggestions.child(control(
-                format!("Add tag · {tag}"),
-                Variant::Default,
-                ButtonSize::Sm,
-                Some(Icon::Plus),
-                move || {
-                    tags.update(|tags| {
-                        if !tags.is_empty() && !tags.ends_with('\n') {
-                            tags.push('\n');
-                        }
-                        tags.push_str(&tag);
-                    })
-                },
-            ));
-        }
-        details = details.child(
-            view()
-                .gap_1()
-                .child(field_label("Suggested tags"))
-                .child(suggestions),
-        );
-    }
-    details = details.child(schema_fields(app, &item, metadata));
     let transfer = snapshot.get_untracked().map(|batch| {
         let category = batch.category;
         app.load(api::category::category_list(app.db()), move |categories| {
@@ -145,10 +100,6 @@ pub(super) fn screen(
                 .into_element()
         })
     });
-    if item.rules.allows_vndb() {
-        details = details.child(vndb(app, attempt, name, authors, cover));
-    }
-
     let actions = dynamic(move || {
         let Some(batch) = snapshot.get() else {
             return view().into_element();
@@ -272,6 +223,65 @@ pub(super) fn screen(
             .into_element()
     });
     let expanded = signal(false);
+    let details = when(
+        move || expanded.get(),
+        move || {
+            let path = item.source.path().display().to_string();
+            let mut details = view()
+                .gap_3()
+                .style_with(move |s| {
+                    if compact() {
+                        s.w_full().min_w_0()
+                    } else {
+                        s.flex_1().min_w(px(280.))
+                    }
+                })
+                .child(caption(path).selectable(true))
+                .child(schema_fields(app, &item, metadata))
+                .child(field("Progress", progress))
+                .child(text_area("Additional authors", authors))
+                .child(caption("One author per line."))
+                .child(text_area("Additional tags", tags))
+                .child(caption("One tag per line."));
+            if let Some(p) = &item.prepared
+                && !p.suggested_tags.is_empty()
+            {
+                let mut suggestions = wrap().gap(px(6.));
+                for tag in &p.suggested_tags {
+                    let tag = tag.clone();
+                    suggestions = suggestions.child(control(
+                        format!("Add tag · {tag}"),
+                        Variant::Default,
+                        ButtonSize::Sm,
+                        Some(Icon::Plus),
+                        move || {
+                            tags.update(|tags| {
+                                if !tags.is_empty() && !tags.ends_with('\n') {
+                                    tags.push('\n');
+                                }
+                                tags.push_str(&tag);
+                            })
+                        },
+                    ));
+                }
+                details = details.child(
+                    view()
+                        .gap_1()
+                        .child(field_label("Suggested tags"))
+                        .child(suggestions),
+                );
+            }
+            if item.rules.allows_vndb() {
+                details = details.child(vndb(app, attempt, name, authors, cover));
+            }
+            wrap()
+                .items_start()
+                .gap_x(px(24.))
+                .gap_y(px(16.))
+                .child(cover_controls(app, attempt, cover))
+                .child(details)
+        },
+    );
     section("Review import")
         .mt_0()
         .pt_3()
@@ -280,16 +290,7 @@ pub(super) fn screen(
         .child(actions)
         .child(transfer)
         .child(disclosure("Cover and metadata", None, expanded))
-        .child(
-            wrap()
-                .items_start()
-                .gap_x(px(24.))
-                .gap_y(px(16.))
-                .style_with(move |s| if expanded.get() { s } else { s.hidden() })
-                .accessibility_elements_hidden(move || !expanded.get())
-                .child(cover_controls(app, attempt, cover))
-                .child(details),
-        )
+        .child(details)
         .into_element()
 }
 

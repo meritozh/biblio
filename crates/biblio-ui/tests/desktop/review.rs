@@ -46,6 +46,13 @@ fn existing_item_actions_remain_reachable() -> Result<(), String> {
     app.press("label:Cover and metadata")?;
     app.clear("label:Progress")?;
     app.type_text("label:Progress", "Fixture progress")?;
+    app.press("label:Cover and metadata")?;
+    app.wait_for_gone("label:Progress", WAIT)?;
+    app.press("label:Cover and metadata")?;
+    assert_eq!(
+        app.screen().input_text("label:Progress")?,
+        Some("Fixture progress")
+    );
     app.press("label:Keep both · Existing")?;
     app.wait_for("1 file into Shelf")?;
     app.press("label:Confirm import")?;
