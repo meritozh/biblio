@@ -169,12 +169,19 @@ fn import_search_favorite_edit_and_reopen() -> Result<(), String> {
         vec![url::Url::from_file_path(&source).unwrap().to_string()],
     )?;
     app.wait_for("label:Import 1 file")?;
+    app.wait_for("Copy to Books")?;
+    app.wait_for("1 file ready for review · Waiting for confirmation")?;
+    assert!(!app.shows("Saved"));
     assert!(
         !app.screen()
             .matches("label:Import only Autumn catalogue.txt")?
     );
     app.press("label:Cover and metadata")?;
     app.wait_for("label:File type")?;
+    assert_eq!(
+        app.screen().input_text("label:File type")?,
+        Some("text/plain")
+    );
     assert!(!app.shows("label:mime_type"));
     app.clear("label:Title")?;
     app.type_text("label:Title", "Autumn catalogue")?;
@@ -182,6 +189,7 @@ fn import_search_favorite_edit_and_reopen() -> Result<(), String> {
     assert!(!app.screen().matches("label:Import only Autumn catalogue")?);
     app.press("label:Import 1 file")?;
     app.wait_for("1 file into Books")?;
+    app.wait_for("1 file ready for review · Waiting for confirmation")?;
     app.press("label:Confirm import")?;
     app.wait_for_gone("label:Choose files", WAIT)?;
     app.wait_for("label:Autumn catalogue")?;

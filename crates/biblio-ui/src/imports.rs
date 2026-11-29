@@ -9,7 +9,7 @@ use std::{collections::HashMap, sync::Arc};
 use confirmation::ConfirmImport;
 
 use crate::{
-    app::{App, Page, run_service},
+    app::{App, Page, run_service, status_bar},
     ui::*,
 };
 use biblio_core::{
@@ -413,13 +413,19 @@ pub fn screen(app: App) -> AnyElement {
             Err(error) => notice(error).into_element(),
         }
     });
+    let ready = computed(move || {
+        snapshot.with(|batch| {
+            batch.as_ref().map_or(0, |batch| {
+                batch
+                    .items
+                    .iter()
+                    .filter(|item| item.state == AnalysisState::Ready)
+                    .count()
+            })
+        })
+    });
     let controls_state = computed(move || {
         let batch = snapshot.get()?;
-        let count = batch
-            .items
-            .iter()
-            .filter(|item| item.state == AnalysisState::Ready)
-            .count();
         let writing = batch
             .items
             .iter()
@@ -433,7 +439,7 @@ pub fn screen(app: App) -> AnyElement {
         Some((
             batch.id,
             batch.category,
-            count,
+            ready.get(),
             writing,
             imported,
             batch.submitting,
@@ -509,6 +515,22 @@ pub fn screen(app: App) -> AnyElement {
                 .child(view().min_w(px(240.)).flex_1().child(destination))
                 .child(controls),
         );
+    let status = computed(move || {
+        if entry.checking.get() {
+            return "Checking sources…".into();
+        }
+        let error = entry.error.get();
+        if !error.is_empty() {
+            return error;
+        }
+        if app.busy.get() {
+            return "Working…".into();
+        }
+        let Some(batch) = snapshot.get() else {
+            return String::new();
+        };
+        review_status(&batch, ready.get())
+    });
     let header = page_header(
         Icon::Import,
         "Add files",
@@ -538,7 +560,11 @@ pub fn screen(app: App) -> AnyElement {
                     .child(entry::feedback(app))
                     .child(confirmation.dialog(app)),
             ))
-            .child(footer),
+            .child(footer)
+            .child(when(
+                move || !status.with(String::is_empty),
+                move || status_bar(move || status.get()).bg(rail),
+            )),
     )
     .on_file_drag_enter(move |_: &()| dragging.set(true))
     .on_file_drag_leave(move |_: &()| dragging.set(false))
@@ -549,11 +575,43 @@ pub fn screen(app: App) -> AnyElement {
     .into_element()
 }
 
-fn import_mode(mode: ImportMode) -> &'static str {
-    match mode {
-        ImportMode::Copy => "Copy · Keep the source files",
-        ImportMode::Move => "Move · Remove the source files after successful import",
+fn review_status(batch: &BatchView, ready: usize) -> String {
+    if batch.cancelled {
+        return "Batch discarded".into();
     }
+    if batch.submitting {
+        return "Importing…".into();
+    }
+    if ready > 0 {
+        return format!(
+            "{} ready for review · Waiting for confirmation",
+            counted(ready as i64, "file", "files"),
+        );
+    }
+    if batch.pending_sources > 0
+        || batch.items.iter().any(|item| {
+            matches!(
+                item.state,
+                AnalysisState::Queued | AnalysisState::Analyzing(_) | AnalysisState::Transferring
+            )
+        })
+    {
+        return "Analyzing sources…".into();
+    }
+    let imported = batch
+        .items
+        .iter()
+        .filter(|item| matches!(item.state, AnalysisState::Imported(_)))
+        .count();
+    if imported > 0 && batch.finished {
+        format!("{} imported", counted(imported as i64, "file", "files"))
+    } else {
+        "No files ready for batch import".into()
+    }
+}
+
+fn import_mode(mode: ImportMode) -> String {
+    format!("{} · {}", mode_label(mode), mode_consequence(mode))
 }
 
 fn mode_label(mode: ImportMode) -> &'static str {
@@ -565,8 +623,8 @@ fn mode_label(mode: ImportMode) -> &'static str {
 
 fn mode_consequence(mode: ImportMode) -> &'static str {
     match mode {
-        ImportMode::Copy => "Keep the source files.",
-        ImportMode::Move => "Remove the source files after successful import.",
+        ImportMode::Copy => "Keep the source files",
+        ImportMode::Move => "Remove the source files after successful import",
     }
 }
 

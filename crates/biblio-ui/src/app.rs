@@ -469,7 +469,7 @@ fn shortcuts(app: App, menu: Signal<bool>) {
 }
 
 /// The foot of the workspace: what is running, then the latest result.
-fn status_bar(app: App) -> View {
+pub(crate) fn status_bar(message: impl Fn() -> String + 'static) -> View {
     row()
         .min_h(px(28.))
         .px(inset)
@@ -477,17 +477,11 @@ fn status_bar(app: App) -> View {
         .border_color(rule)
         .bg(paper)
         .child(
-            text(move || {
-                if app.busy.get() {
-                    "Working…".to_owned()
-                } else {
-                    app.message.get()
-                }
-            })
-            .text_size(px(12.))
-            .text_color(secondary)
-            .number_of_lines(1)
-            .flex_1(),
+            text(message)
+                .text_size(px(12.))
+                .text_color(secondary)
+                .number_of_lines(1)
+                .flex_1(),
         )
 }
 
@@ -556,8 +550,19 @@ fn workspace_content(app: App, menu: Signal<bool>, workspace_page: Memo<Page>) -
         .min_h_0()
         .child(page)
         .child(when(
-            move || app.busy.get() || !app.message.with(String::is_empty),
-            move || status_bar(app),
+            move || {
+                workspace_page.get() != Page::Import
+                    && (app.busy.get() || !app.message.with(String::is_empty))
+            },
+            move || {
+                status_bar(move || {
+                    if app.busy.get() {
+                        "Working…".into()
+                    } else {
+                        app.message.get()
+                    }
+                })
+            },
         ));
     stack()
         .w_full()
