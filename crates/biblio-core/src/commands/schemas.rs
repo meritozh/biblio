@@ -9,7 +9,7 @@
 use serde::Serialize;
 use sqlx::FromRow;
 
-#[derive(Debug, Serialize, FromRow, Clone)]
+#[derive(Debug, Serialize, FromRow, Clone, PartialEq, Eq)]
 pub struct SchemaRow {
     /// The slug — primary key, referenced by `categories.schema_slug`
     /// and `prompts.schema_slug`.

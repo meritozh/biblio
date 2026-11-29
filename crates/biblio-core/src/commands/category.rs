@@ -263,12 +263,17 @@ pub async fn category_update(
             return Err("INVALID_SCHEMA_SLUG".to_string());
         }
         let canonical = s.trim().to_ascii_lowercase();
-        sqlx::query("UPDATE categories SET schema_slug = ? WHERE id = ?")
-            .bind(canonical)
-            .bind(id)
-            .execute(&pool)
-            .await
-            .map_err(|e| e.to_string())?;
+        let result =
+            sqlx::query("UPDATE categories SET schema_slug = ? WHERE id = ? AND schema_slug <> ?")
+                .bind(&canonical)
+                .bind(id)
+                .bind(&canonical)
+                .execute(&pool)
+                .await
+                .map_err(|e| e.to_string())?;
+        if result.rows_affected() > 0 {
+            app.imports().category_rules_changed(id);
+        }
     }
 
     // Two ways to clear: explicit `clear_view_config: true`, or send

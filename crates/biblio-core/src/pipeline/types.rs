@@ -1,5 +1,6 @@
+use crate::commands::file::folder_import::SourceCandidate;
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::{fs::File, io, path::PathBuf};
 
 /// Progress event emitted to the frontend at key points in a file's
 /// pipeline run (`gathering_signals`, `extracting_name`, `analyzing_content`,
@@ -71,20 +72,32 @@ pub struct ArchiveEntry {
 /// Per-node outcome recorded on the `FileContext`. StatusEmitNode reads
 /// these at the end of Phase 2 to decide the overall `ready`/`partial`/
 /// `error` status emitted to the frontend.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub struct NodeOutcome {
     pub name: &'static str,
+    pub step: &'static str,
+    pub input: InputVariant,
     pub status: NodeStatus,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InputVariant {
+    Text,
+    Archive,
+    Folder,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum NodeStatus {
     Ok,
     /// `applies()` returned false — node did not run. Not an error.
     Skipped,
     /// Node ran and failed. The payload is surfaced via `Debug` for logs;
     /// callers check the variant, not the string.
-    Err(#[allow(dead_code)] String),
+    Err(String),
+    Blocking(String),
 }
 
 /// Error surfaced from a node's `run`. String-typed because most underlying
@@ -111,6 +124,12 @@ impl From<&str> for NodeError {
     }
 }
 
+impl From<io::Error> for NodeError {
+    fn from(error: io::Error) -> Self {
+        Self(error.to_string())
+    }
+}
+
 /// Mutable state carried through one file's pipeline run. Nodes append to
 /// it; the runner reads it at the end to build the per-file output.
 #[derive(Debug)]
@@ -118,6 +137,7 @@ pub struct FileContext {
     // ── Inputs (set once, never mutated) ─────────────────────────────
     pub file_path: PathBuf,
     pub file_name: String,
+    pub(super) source: Option<SourceCandidate>,
     /// LLM-cleaned author candidates derived from the user-picked folder
     /// name (e.g. `[作者] 系列` → `["作者"]`). Filled per file in
     /// `file_prepare_import` (one LLM call per unique folder root, fanned
@@ -186,6 +206,7 @@ impl FileContext {
         Self {
             file_path,
             file_name,
+            source: None,
             parent_author_candidates,
             input_index,
             total,
@@ -219,8 +240,43 @@ impl FileContext {
         self.file_path.to_string_lossy().to_string()
     }
 
-    pub fn record(&mut self, name: &'static str, status: NodeStatus) {
-        self.outcomes.push(NodeOutcome { name, status });
+    pub fn is_directory(&self) -> bool {
+        self.source.as_ref().map_or_else(
+            || self.file_path.is_dir(),
+            |source| source.directory().is_some(),
+        )
+    }
+
+    pub fn input_variant(&self) -> InputVariant {
+        if self.is_directory() {
+            InputVariant::Folder
+        } else if self.file_name.to_ascii_lowercase().ends_with(".txt") {
+            InputVariant::Text
+        } else {
+            InputVariant::Archive
+        }
+    }
+
+    pub fn open_file(&self) -> io::Result<File> {
+        match &self.source {
+            Some(source) => source.open_file(),
+            None => File::open(&self.file_path),
+        }
+    }
+
+    pub fn record(
+        &mut self,
+        name: &'static str,
+        step: &'static str,
+        input: InputVariant,
+        status: NodeStatus,
+    ) {
+        self.outcomes.push(NodeOutcome {
+            name,
+            step,
+            input,
+            status,
+        });
     }
 
     /// Look up the recorded status for a specific node. Used by
@@ -228,7 +284,8 @@ impl FileContext {
     pub fn outcome_of(&self, name: &str) -> Option<&NodeStatus> {
         self.outcomes
             .iter()
-            .find(|o| o.name == name)
+            .filter(|o| o.name == name)
+            .find(|o| !matches!(o.status, NodeStatus::Skipped))
             .map(|o| &o.status)
     }
 }

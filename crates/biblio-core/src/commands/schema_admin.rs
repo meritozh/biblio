@@ -380,6 +380,7 @@ async fn update_definition(
         replace_steps(&mut tx, &id, &steps).await?;
     }
     tx.commit().await.map_err(|e| e.to_string())?;
+    app.imports().schema_rules_changed(&id);
     fetch_definition(&pool, &id).await
 }
 
@@ -467,6 +468,7 @@ pub async fn schema_steps_update(
     let mut tx = pool.begin().await.map_err(|e| e.to_string())?;
     replace_steps(&mut tx, &id, &steps).await?;
     tx.commit().await.map_err(|e| e.to_string())?;
+    app.imports().schema_rules_changed(&id);
     fetch_definition(&pool, &id).await
 }
 

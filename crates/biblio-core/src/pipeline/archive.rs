@@ -21,10 +21,12 @@
 //! `ImageDir` it's the position in the sorted recursive walk of the
 //! directory (image files only).
 
+use std::fs::File;
 use std::io::Read;
 use std::path::Path;
 
-use crate::pipeline::Cover;
+use crate::commands::file::folder_import::{DirectoryInventory, DirectoryMemberKind};
+use crate::pipeline::{Cover, FileContext};
 
 /// One image entry inside an archive, format-agnostic.
 #[derive(Debug, Clone)]
@@ -44,8 +46,8 @@ enum Format {
     ImageDir,
 }
 
-fn format_for_path(path: &Path) -> Result<Format, String> {
-    if path.is_dir() {
+fn format_for_path(path: &Path, is_directory: bool) -> Result<Format, String> {
+    if is_directory {
         return Ok(Format::ImageDir);
     }
     let ext = path
@@ -132,87 +134,125 @@ pub fn guess_image_mime(basename: &str) -> String {
     }
 }
 
-pub fn list_image_entries(path: &Path) -> Result<Vec<ArchiveImageEntry>, String> {
-    match format_for_path(path)? {
-        Format::Zip => list_image_entries_zip(path),
-        Format::Rar => list_image_entries_rar(path),
-        Format::ImageDir => list_image_entries_dir(path),
+pub fn list_image_entries(ctx: &FileContext) -> Result<Vec<ArchiveImageEntry>, String> {
+    match format_for_path(&ctx.file_path, ctx.is_directory())? {
+        Format::Zip => list_image_entries_zip(open_archive(ctx)?),
+        Format::Rar => with_rar_path(ctx, list_image_entries_rar),
+        Format::ImageDir => Ok(directory_images(inventory(ctx)?)
+            .enumerate()
+            .map(|(archive_index, path)| ArchiveImageEntry {
+                basename: path
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned(),
+                archive_index,
+            })
+            .collect()),
     }
 }
 
-pub fn read_entry_bytes(path: &Path, archive_index: usize) -> Result<Vec<u8>, String> {
-    match format_for_path(path)? {
-        Format::Zip => read_entry_bytes_zip(path, archive_index),
-        Format::Rar => read_entry_bytes_rar(path, archive_index),
-        Format::ImageDir => read_entry_bytes_dir(path, archive_index),
-    }
-}
-
-/// Walk a directory recursively and collect every image file's path
-/// relative to `root`, sorted lexicographically. Used by the ImageDir
-/// backend for both listing and indexed reads — keep both in sync.
-fn collect_dir_image_paths(root: &Path) -> Result<Vec<std::path::PathBuf>, String> {
-    fn walk(
-        dir: &Path,
-        out: &mut Vec<std::path::PathBuf>,
-    ) -> Result<(), String> {
-        let mut entries: Vec<_> = std::fs::read_dir(dir)
-            .map_err(|e| format!("Failed to read directory {}: {e}", dir.display()))?
-            .filter_map(|e| e.ok())
-            .collect();
-        entries.sort_by_key(|e| e.file_name());
-        for entry in entries {
-            let name = entry.file_name();
-            let name_str = name.to_string_lossy();
-            if name_str.starts_with('.') {
-                continue;
-            }
-            let p = entry.path();
-            if p.is_dir() {
-                walk(&p, out)?;
-            } else if p.is_file() && is_image_basename(&name_str) {
-                out.push(p);
-            }
+pub fn read_entry_bytes(ctx: &FileContext, archive_index: usize) -> Result<Vec<u8>, String> {
+    match format_for_path(&ctx.file_path, ctx.is_directory())? {
+        Format::Zip => read_entry_bytes_zip(open_archive(ctx)?, archive_index),
+        Format::Rar => with_rar_path(ctx, |path| read_entry_bytes_rar(path, archive_index)),
+        Format::ImageDir => {
+            let inventory = inventory(ctx)?;
+            let path = directory_images(inventory)
+                .nth(archive_index)
+                .ok_or_else(|| format!("Directory image {archive_index} was not scanned"))?;
+            let mut bytes = Vec::new();
+            inventory
+                .open_file(path)
+                .and_then(|mut file| file.read_to_end(&mut bytes))
+                .map_err(|error| format!("Read {}: {error}", path.display()))?;
+            Ok(bytes)
         }
-        Ok(())
     }
-    let mut out = Vec::new();
-    walk(root, &mut out)?;
-    Ok(out)
 }
 
-/// Phase-1 baseline cover pick. Returns the first image (cover/000/001
-/// preferred) along with the bytes and a guessed MIME type. `Err` when
-/// the archive is unreadable or has no image entries.
-pub fn pick_first_cover(path: &Path) -> Result<Cover, String> {
-    let entries = list_image_entries(path)?;
-    if entries.is_empty() {
-        return Err("No images found in archive".to_string());
+fn open_archive(ctx: &FileContext) -> Result<File, String> {
+    ctx.open_file()
+        .map_err(|e| format!("Failed to open archive: {e}"))
+}
+
+fn with_rar_path<T>(
+    ctx: &FileContext,
+    read: impl FnOnce(&Path) -> Result<T, String>,
+) -> Result<T, String> {
+    if ctx.source.is_none() {
+        return read(&ctx.file_path);
     }
+    let file = open_archive(ctx)?;
+    // The RAR library only accepts a pathname. Keep the checked handle
+    // alive while it opens the descriptor instead of reopening the source.
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        read(&Path::new("/dev/fd").join(file.as_raw_fd().to_string()))
+    }
+    #[cfg(not(unix))]
+    {
+        let mut file = file;
+        let mut temp = tempfile::Builder::new()
+            .suffix(".rar")
+            .tempfile()
+            .map_err(|e| e.to_string())?;
+        std::io::copy(&mut file, temp.as_file_mut()).map_err(|e| e.to_string())?;
+        read(temp.path())
+    }
+}
 
-    let mut sorted = entries.clone();
-    sorted.sort_by(|a, b| a.basename.cmp(&b.basename));
+fn inventory(ctx: &FileContext) -> Result<&DirectoryInventory, String> {
+    ctx.source
+        .as_ref()
+        .and_then(|source| source.directory())
+        .ok_or_else(|| "Directory was not scanned".into())
+}
 
-    let pick = sorted
+fn directory_images(inventory: &DirectoryInventory) -> impl Iterator<Item = &Path> {
+    inventory
+        .members()
         .iter()
-        .find(|e| {
-            let lower = e.basename.to_lowercase();
-            lower.contains("cover") || lower.starts_with("000") || lower.starts_with("001")
-        })
-        .cloned()
-        .unwrap_or_else(|| sorted[0].clone());
+        .filter(|member| member.kind == DirectoryMemberKind::File)
+        .map(|member| member.path.as_path())
+        .filter(|path| is_image_filename(&path.to_string_lossy()))
+}
 
-    let data = read_entry_bytes(path, pick.archive_index)?;
-    let mime_type = guess_image_mime(&pick.basename);
-    Ok(Cover { data, mime_type })
+/// Pick the preferred cover, falling through to another scanned page if
+/// a preferred image can no longer be read. Return the read failure along
+/// with the fallback so the caller can surface both outcomes.
+pub fn pick_first_cover(ctx: &FileContext) -> (Option<Cover>, Result<(), String>) {
+    let mut entries: Vec<_> = ctx.archive_entries.iter().collect();
+    entries.sort_by_key(|entry| {
+        let lower = entry.basename.to_ascii_lowercase();
+        let preferred =
+            lower.contains("cover") || lower.starts_with("000") || lower.starts_with("001");
+        (!preferred, entry.basename.as_str())
+    });
+    let mut result = Ok(());
+    for entry in entries {
+        match read_entry_bytes(ctx, entry.archive_index) {
+            Ok(data) => {
+                return (
+                    Some(Cover {
+                        data,
+                        mime_type: guess_image_mime(&entry.basename),
+                    }),
+                    result,
+                );
+            }
+            Err(error) => result = Err(error),
+        }
+    }
+    (None, result)
 }
 
 // ── ZIP backend ──────────────────────────────────────────────────────────
 
-fn list_image_entries_zip(path: &Path) -> Result<Vec<ArchiveImageEntry>, String> {
-    let file = std::fs::File::open(path).map_err(|e| format!("Failed to open archive: {e}"))?;
-    let mut archive = zip::ZipArchive::new(file)
-        .map_err(|e| format!("Failed to read ZIP archive: {e}"))?;
+fn list_image_entries_zip(file: File) -> Result<Vec<ArchiveImageEntry>, String> {
+    let mut archive =
+        zip::ZipArchive::new(file).map_err(|e| format!("Failed to read ZIP archive: {e}"))?;
 
     let mut entries: Vec<ArchiveImageEntry> = Vec::new();
     for i in 0..archive.len() {
@@ -232,8 +272,7 @@ fn list_image_entries_zip(path: &Path) -> Result<Vec<ArchiveImageEntry>, String>
     Ok(entries)
 }
 
-fn read_entry_bytes_zip(path: &Path, archive_index: usize) -> Result<Vec<u8>, String> {
-    let file = std::fs::File::open(path).map_err(|e| format!("open archive: {e}"))?;
+fn read_entry_bytes_zip(file: File, archive_index: usize) -> Result<Vec<u8>, String> {
     let mut archive = zip::ZipArchive::new(file).map_err(|e| format!("read archive: {e}"))?;
     let mut entry = archive
         .by_index(archive_index)
@@ -291,32 +330,6 @@ fn read_entry_bytes_rar(path: &Path, archive_index: usize) -> Result<Vec<u8>, St
     Err(format!("rar entry {archive_index} not found"))
 }
 
-// ── ImageDir backend ─────────────────────────────────────────────────────
-
-fn list_image_entries_dir(path: &Path) -> Result<Vec<ArchiveImageEntry>, String> {
-    let paths = collect_dir_image_paths(path)?;
-    let entries = paths
-        .into_iter()
-        .enumerate()
-        .map(|(i, p)| ArchiveImageEntry {
-            basename: p
-                .file_name()
-                .map(|n| n.to_string_lossy().to_string())
-                .unwrap_or_default(),
-            archive_index: i,
-        })
-        .collect();
-    Ok(entries)
-}
-
-fn read_entry_bytes_dir(path: &Path, archive_index: usize) -> Result<Vec<u8>, String> {
-    let paths = collect_dir_image_paths(path)?;
-    let p = paths
-        .get(archive_index)
-        .ok_or_else(|| format!("dir entry {archive_index} not found"))?;
-    std::fs::read(p).map_err(|e| format!("read entry: {e}"))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -354,7 +367,13 @@ mod tests {
 
     #[test]
     fn is_ignorable_metadata_keeps_real_pages() {
-        for name in ["001.jpg", "cover.png", "page 1.webp", "notes.txt", "info.db"] {
+        for name in [
+            "001.jpg",
+            "cover.png",
+            "page 1.webp",
+            "notes.txt",
+            "info.db",
+        ] {
             assert!(
                 !is_ignorable_metadata(name),
                 "{name} should not be ignorable"
@@ -365,45 +384,40 @@ mod tests {
     #[test]
     fn format_for_path_recognizes_zip_and_rar() {
         assert_eq!(
-            format_for_path(Path::new("foo.zip")).unwrap(),
+            format_for_path(Path::new("foo.zip"), false).unwrap(),
             Format::Zip
         );
         assert_eq!(
-            format_for_path(Path::new("foo.cbz")).unwrap(),
+            format_for_path(Path::new("foo.cbz"), false).unwrap(),
             Format::Zip
         );
         assert_eq!(
-            format_for_path(Path::new("foo.rar")).unwrap(),
+            format_for_path(Path::new("foo.rar"), false).unwrap(),
             Format::Rar
         );
         assert_eq!(
-            format_for_path(Path::new("foo.cbr")).unwrap(),
+            format_for_path(Path::new("foo.cbr"), false).unwrap(),
             Format::Rar
         );
         assert_eq!(
-            format_for_path(Path::new("FOO.RAR")).unwrap(),
+            format_for_path(Path::new("FOO.RAR"), false).unwrap(),
             Format::Rar
         );
-        assert!(format_for_path(Path::new("foo.txt")).is_err());
+        assert!(format_for_path(Path::new("foo.txt"), false).is_err());
     }
 
     #[test]
     fn format_for_path_recognizes_directory() {
-        let tmp = std::env::temp_dir().join(format!(
-            "biblio_archive_dirfmt_{}",
-            std::process::id()
-        ));
+        let tmp =
+            std::env::temp_dir().join(format!("biblio_archive_dirfmt_{}", std::process::id()));
         std::fs::create_dir_all(&tmp).unwrap();
-        assert_eq!(format_for_path(&tmp).unwrap(), Format::ImageDir);
+        assert_eq!(format_for_path(&tmp, true).unwrap(), Format::ImageDir);
         std::fs::remove_dir_all(&tmp).ok();
     }
 
     #[test]
     fn imagedir_backend_lists_and_reads_in_sorted_order() {
-        let tmp = std::env::temp_dir().join(format!(
-            "biblio_archive_dir_{}",
-            std::process::id()
-        ));
+        let tmp = std::env::temp_dir().join(format!("biblio_archive_dir_{}", std::process::id()));
         let nested = tmp.join("chapter-2");
         std::fs::create_dir_all(&nested).unwrap();
         std::fs::write(tmp.join("002.jpg"), b"002bytes").unwrap();
@@ -411,13 +425,18 @@ mod tests {
         std::fs::write(tmp.join("readme.txt"), b"ignored").unwrap();
         std::fs::write(nested.join("003.webp"), b"003bytes").unwrap();
 
-        let entries = list_image_entries(&tmp).unwrap();
+        let mut ctx = FileContext::new(tmp.clone(), 0, 1, Vec::new());
+        ctx.source = Some(crate::commands::file::folder_import::directory_inventory(&tmp).unwrap());
+        let entries = list_image_entries(&ctx).unwrap();
         assert_eq!(
-            entries.iter().map(|e| e.basename.as_str()).collect::<Vec<_>>(),
+            entries
+                .iter()
+                .map(|e| e.basename.as_str())
+                .collect::<Vec<_>>(),
             vec!["001.png", "002.jpg", "003.webp"]
         );
 
-        let bytes = read_entry_bytes(&tmp, 1).unwrap();
+        let bytes = read_entry_bytes(&ctx, 1).unwrap();
         assert_eq!(bytes, b"002bytes".to_vec());
 
         std::fs::remove_dir_all(&tmp).ok();

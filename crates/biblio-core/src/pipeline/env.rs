@@ -2,9 +2,12 @@ use std::collections::HashMap;
 use std::collections::HashSet;
 use std::sync::Arc;
 
+use super::types::{FileContext, ProcessingProgress};
 use crate::ProcessingCancel;
 use crate::commands::FileEntry;
 use crate::commands::llm::LlmConfig;
+
+pub(crate) type ProgressSink = Arc<dyn Fn(&str) + Send + Sync>;
 
 /// User-configurable per-batch settings. Loaded once at the start of
 /// `run_batch` from `app_settings` so per-file nodes don't re-query the DB.
@@ -25,6 +28,8 @@ pub struct PipelineEnv {
     /// earlier batch can't stop this one and vice versa.
     pub cancel: Arc<ProcessingCancel>,
     pub cancel_generation: u64,
+    pub interrupt: Option<tokio_util::sync::CancellationToken>,
+    pub progress: Option<ProgressSink>,
 
     pub category_map: HashMap<String, i64>,
     pub author_map: HashMap<String, i64>,
@@ -60,4 +65,30 @@ pub struct PipelineEnv {
     pub app_root: String,
 
     pub settings: PipelineSettings,
+}
+
+impl PipelineEnv {
+    pub fn cancelled(&self) -> bool {
+        self.cancel.is_cancelled(self.cancel_generation)
+            || self
+                .interrupt
+                .as_ref()
+                .is_some_and(|token| token.is_cancelled())
+    }
+
+    pub fn emit_progress(&self, ctx: &FileContext, current: usize, status: &str) {
+        if let Some(progress) = &self.progress {
+            progress(status);
+        } else {
+            let _ = self.app.emit(
+                "processing-progress",
+                &ProcessingProgress {
+                    current,
+                    total: ctx.total,
+                    current_file: ctx.event_key(),
+                    status: status.into(),
+                },
+            );
+        }
+    }
 }

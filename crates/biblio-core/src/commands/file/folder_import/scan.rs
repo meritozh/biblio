@@ -54,6 +54,7 @@ pub struct SourceCandidate {
     read_path: PathBuf,
     selected_root: PathBuf,
     identity: FileIdentity,
+    may_alias: bool,
     kind: SourceKind,
 }
 
@@ -100,6 +101,10 @@ impl SourceCandidate {
         self.identity
     }
 
+    pub(crate) fn may_alias(&self) -> bool {
+        self.may_alias
+    }
+
     pub fn link_identity(&self) -> Option<FileIdentity> {
         match &self.kind {
             SourceKind::File {
@@ -123,6 +128,10 @@ impl SourceCandidate {
             SourceKind::Directory(inventory) => Some(inventory),
             SourceKind::File { .. } => None,
         }
+    }
+
+    pub(crate) fn check_directory(&self) -> io::Result<()> {
+        reopen_directory(&self.read_path, self.identity).map(drop)
     }
 
     /// Reopen a standalone source and verify that it is still the scanned
@@ -228,6 +237,16 @@ pub async fn scan_sources(
     storage: PathBuf,
     mode: ImportMode,
 ) -> Result<Vec<SourceScan>, String> {
+    scan_for_target(paths, schema, storage, mode, None).await
+}
+
+pub(crate) async fn scan_for_target(
+    paths: Vec<PathBuf>,
+    schema: &SchemaRow,
+    storage: PathBuf,
+    mode: ImportMode,
+    expected: Option<FileIdentity>,
+) -> Result<Vec<SourceScan>, String> {
     let policy = ScanPolicy {
         template: FileKind::for_template(&schema.pipeline_template),
         extensions: Some(
@@ -239,10 +258,46 @@ pub async fn scan_sources(
     tokio::task::spawn_blocking(move || {
         let storage =
             StorageScope::open(&storage).map_err(|e| format!("Storage path unavailable: {e}"))?;
+        if expected.is_some_and(|identity| identity != last_identity(&storage.ancestors)) {
+            return Err("STORAGE_ROOT_CHANGED".into());
+        }
         Ok(scan(paths, &policy, Some(&storage)))
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+pub(crate) fn storage_identity(path: &Path) -> io::Result<FileIdentity> {
+    Ok(last_identity(&StorageScope::open(path)?.ancestors))
+}
+
+pub(crate) fn source_footprint(path: &Path) -> io::Result<(PathBuf, PathBuf, FileIdentity, bool)> {
+    let absolute = std::path::absolute(path)?;
+    let (parent, name) = parent_and_name(&absolute)?;
+    let entry_path = parent.canonicalize()?.join(name);
+    let resolved = entry_path.canonicalize()?;
+    let (parent, name) = parent_and_name(&resolved)?;
+    let (dir, _) = open_absolute_dir(parent)?;
+    let metadata = metadata_at(&dir, name)?;
+    Ok((
+        entry_path,
+        resolved,
+        FileIdentity::from_metadata(&metadata)?,
+        metadata.is_dir(),
+    ))
+}
+
+/// Legacy analysis can be given an explicit directory by its callers. Keep
+/// that shape while giving the pipeline the same checked member reader.
+pub(crate) fn directory_inventory(path: &Path) -> Result<SourceCandidate, String> {
+    let source = expand_legacy(vec![path.into()], Some(crate::schema::GALGAME))
+        .pop()
+        .expect("one scan per root");
+    source
+        .candidates
+        .into_iter()
+        .find(|candidate| candidate.directory().is_some())
+        .ok_or_else(|| format!("Could not read folder {}", path.display()))
 }
 
 pub(super) fn expand_legacy(paths: Vec<PathBuf>, template: Option<&str>) -> Vec<SourceScan> {
@@ -475,6 +530,7 @@ impl ScanRoot<'_> {
                 read_path,
                 selected_root: self.result.root.clone(),
                 identity: FileIdentity::from_metadata(metadata)?,
+                may_alias: has_multiple_links(metadata),
                 kind: SourceKind::File {
                     parent,
                     link,
@@ -554,6 +610,7 @@ impl ScanRoot<'_> {
                     read_path: dir.read_path.clone(),
                     selected_root: self.result.root.clone(),
                     identity: dir.identity,
+                    may_alias: true,
                     kind: SourceKind::Directory(DirectoryInventory {
                         read_path: dir.read_path,
                         identity: dir.identity,
@@ -704,6 +761,19 @@ impl ScanRoot<'_> {
     }
 }
 
+fn has_multiple_links(metadata: &Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use cap_fs::MetadataExt;
+        metadata.nlink() != 1
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = metadata;
+        true
+    }
+}
+
 fn metadata_at(parent: &File, name: &Path) -> io::Result<Metadata> {
     cap_fs::stat(parent, name, FollowSymlinks::No)
 }
@@ -753,6 +823,17 @@ fn prefer_whole_directories(results: &mut [SourceScan]) {
         }
     }
     for result in results {
+        // A selected member may be legal inside the chosen archive even
+        // when the schema would reject it as a standalone resource.
+        for skip in &mut result.skipped {
+            if skip.path == result.root
+                && skip.reason == ScanSkipReason::UnsupportedFormat
+                && let Ok((_, _, identity, _)) = source_footprint(&skip.path)
+                && let Some(directory) = by_member.get(&identity)
+            {
+                skip.reason = ScanSkipReason::CoveredByDirectory((*directory).clone());
+            }
+        }
         result.candidates.retain(|source| {
             let ancestor = |path: &Path| {
                 path.ancestors()

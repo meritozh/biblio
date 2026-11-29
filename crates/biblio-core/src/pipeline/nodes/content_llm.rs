@@ -2,7 +2,6 @@ use async_trait::async_trait;
 
 use super::content_sample::is_novel_file;
 use crate::pipeline::{FileContext, NodeError, Phase2Node, PipelineEnv};
-use crate::pipeline::runner::emit_progress;
 
 /// LLM Call 2: classify the novel via content samples (category / tags).
 /// Runs only when the filename LLM applies *and* the user has opted in
@@ -14,6 +13,10 @@ pub struct ContentLlmNode;
 impl Phase2Node for ContentLlmNode {
     fn name(&self) -> &'static str {
         "ContentLlm"
+    }
+
+    fn step(&self) -> &'static str {
+        "content"
     }
 
     fn applies(&self, ctx: &FileContext, env: &PipelineEnv) -> bool {
@@ -39,13 +42,7 @@ impl Phase2Node for ContentLlmNode {
             return Ok(());
         };
 
-        emit_progress(
-            &env.app,
-            ctx.processed_ordinal,
-            ctx.total,
-            &ctx.event_key(),
-            "analyzing_content",
-        );
+        env.emit_progress(ctx, ctx.processed_ordinal, "analyzing_content");
 
         let meta = crate::commands::llm::extract_content_metadata(
             &env.llm_config,

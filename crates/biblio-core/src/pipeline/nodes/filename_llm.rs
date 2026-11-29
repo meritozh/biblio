@@ -1,8 +1,7 @@
 use async_trait::async_trait;
 
 use super::content_sample::is_novel_file;
-use crate::pipeline::runner::emit_progress;
-use crate::pipeline::{FileContext, NodeError, Phase2Node, PipelineEnv};
+use crate::pipeline::{FileContext, InputVariant, NodeError, Phase2Node, PipelineEnv};
 
 /// Which input shape this node is responsible for. Drives the
 /// `applies()` gate so a single comic pipeline can carry both an
@@ -75,6 +74,19 @@ impl Phase2Node for FilenameLlmNode {
         "FilenameLlm"
     }
 
+    fn step(&self) -> &'static str {
+        self.step
+    }
+
+    fn variant(&self, ctx: &FileContext) -> InputVariant {
+        match self.source {
+            FilenameSource::Text => InputVariant::Text,
+            FilenameSource::Archive => InputVariant::Archive,
+            FilenameSource::Folder => InputVariant::Folder,
+            FilenameSource::Galgame => ctx.input_variant(),
+        }
+    }
+
     fn applies(&self, ctx: &FileContext, env: &PipelineEnv) -> bool {
         if !env.llm_config.enabled {
             return false;
@@ -84,7 +96,7 @@ impl Phase2Node for FilenameLlmNode {
         if !env.enabled_steps.contains(self.step) {
             return false;
         }
-        let is_dir = ctx.file_path.is_dir();
+        let is_dir = ctx.is_directory();
         match self.source {
             FilenameSource::Text => {
                 if is_dir {
@@ -106,13 +118,7 @@ impl Phase2Node for FilenameLlmNode {
     }
 
     async fn run(&self, ctx: &mut FileContext, env: &PipelineEnv) -> Result<(), NodeError> {
-        emit_progress(
-            &env.app,
-            ctx.processed_ordinal,
-            ctx.total,
-            &ctx.event_key(),
-            "extracting_name",
-        );
+        env.emit_progress(ctx, ctx.processed_ordinal, "extracting_name");
 
         let meta = crate::commands::llm::extract_filename_metadata(
             &env.llm_config,

@@ -1,6 +1,5 @@
 use async_trait::async_trait;
 
-use crate::pipeline::runner::emit_progress;
 use crate::pipeline::{FileContext, NodeError, NodeStatus, Phase2Node, PipelineEnv};
 
 /// Final Phase-2 node: synthesize the user-facing status from the outcomes
@@ -24,18 +23,9 @@ impl Phase2Node for StatusEmitNode {
     }
 
     async fn run(&self, ctx: &mut FileContext, env: &PipelineEnv) -> Result<(), NodeError> {
-        let status = decide_status(
-            ctx.outcome_of("FilenameLlm"),
-            ctx.outcome_of("ContentLlm"),
-        );
+        let status = decide_status(ctx.outcome_of("FilenameLlm"), ctx.outcome_of("ContentLlm"));
 
-        emit_progress(
-            &env.app,
-            ctx.processed_ordinal,
-            ctx.total,
-            &ctx.event_key(),
-            status,
-        );
+        env.emit_progress(ctx, ctx.processed_ordinal, status);
         Ok(())
     }
 }
@@ -47,9 +37,9 @@ fn decide_status(filename: Option<&NodeStatus>, content: Option<&NodeStatus>) ->
         (None, _) | (Some(Skipped), _) => "ready",
 
         (Some(Ok), Some(Ok) | Some(Skipped) | None) => "ready",
-        (Some(Ok), Some(Err(_))) => "partial",
-        (Some(Err(_)), Some(Ok)) => "partial",
-        (Some(Err(_)), _) => "error",
+        (Some(Ok), Some(Err(_) | Blocking(_))) => "partial",
+        (Some(Err(_) | Blocking(_)), Some(Ok)) => "partial",
+        (Some(Err(_) | Blocking(_)), _) => "error",
     }
 }
 

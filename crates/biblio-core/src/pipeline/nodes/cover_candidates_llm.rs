@@ -1,6 +1,5 @@
 use async_trait::async_trait;
 
-use crate::pipeline::runner::emit_progress;
 use crate::pipeline::{FileContext, NodeError, Phase2Node, PipelineEnv};
 
 /// LLM-based top-5 cover filename picker. Feeds the list of extracted
@@ -15,6 +14,10 @@ impl Phase2Node for LlmCoverCandidatesNode {
         "LlmCoverCandidates"
     }
 
+    fn step(&self) -> &'static str {
+        "cover_pick"
+    }
+
     fn applies(&self, ctx: &FileContext, env: &PipelineEnv) -> bool {
         // `cover_pick` is the schema-editor toggle for the whole LLM
         // cover chain (this node + the vision check downstream).
@@ -24,13 +27,7 @@ impl Phase2Node for LlmCoverCandidatesNode {
     }
 
     async fn run(&self, ctx: &mut FileContext, env: &PipelineEnv) -> Result<(), NodeError> {
-        emit_progress(
-            &env.app,
-            ctx.processed_ordinal,
-            ctx.total,
-            &ctx.event_key(),
-            "picking_cover_candidates",
-        );
+        env.emit_progress(ctx, ctx.processed_ordinal, "picking_cover_candidates");
 
         let names: Vec<&str> = ctx
             .archive_entries
@@ -50,8 +47,11 @@ impl Phase2Node for LlmCoverCandidatesNode {
             Ok(mut candidates) => {
                 // Defensive: the LLM may hallucinate filenames. Keep only
                 // names that actually appear in archive_entries.
-                let valid: std::collections::HashSet<&str> =
-                    ctx.archive_entries.iter().map(|e| e.basename.as_str()).collect();
+                let valid: std::collections::HashSet<&str> = ctx
+                    .archive_entries
+                    .iter()
+                    .map(|e| e.basename.as_str())
+                    .collect();
                 candidates.retain(|c| valid.contains(c.as_str()));
                 ctx.cover_candidates = candidates;
                 Ok(())

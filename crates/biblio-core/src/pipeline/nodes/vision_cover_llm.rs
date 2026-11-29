@@ -1,22 +1,10 @@
 use async_trait::async_trait;
 
 use crate::pipeline::archive::{guess_image_mime, read_entry_bytes};
-use crate::pipeline::runner::emit_progress;
 use crate::pipeline::{Cover, FileContext, NodeError, Phase2Node, PipelineEnv};
 
-/// Walk the LLM-ranked candidates in order, fire a multimodal "is this a
-/// cover?" call for each, and set `ctx.cover` on the first yes. If no
-/// candidate answers yes, the first candidate is used unconditionally so
-/// we never end up without a cover on a comic that had extractable images.
-///
-/// On vision endpoint failure (e.g. text-only model, network error), we
-/// abandon the vision check entirely and use the first candidate directly
-/// — a degraded but still-useful result.
-///
-/// Reads bytes lazily via `archive::read_entry_bytes`, which dispatches to
-/// the right backend (ZIP central-directory random access or RAR linear
-/// walk). Avoids extracting every image up-front when only ≤5 are ever
-/// consumed.
+/// Check the ranked images against the vision model. Keep the Phase-1
+/// cover, or the first readable candidate, if the optional step fails.
 pub struct LlmVisionCoverCheckNode;
 
 #[async_trait]
@@ -25,93 +13,61 @@ impl Phase2Node for LlmVisionCoverCheckNode {
         "LlmVisionCoverCheck"
     }
 
+    fn step(&self) -> &'static str {
+        "cover_pick"
+    }
+
     fn applies(&self, ctx: &FileContext, env: &PipelineEnv) -> bool {
-        // Part of the `cover_pick` step together with the candidates
-        // node — the schema toggle disables the whole LLM cover chain.
         env.llm_config.enabled
             && env.enabled_steps.contains("cover_pick")
             && !ctx.cover_candidates.is_empty()
     }
 
     async fn run(&self, ctx: &mut FileContext, env: &PipelineEnv) -> Result<(), NodeError> {
-        emit_progress(
-            &env.app,
-            ctx.processed_ordinal,
-            ctx.total,
-            &ctx.event_key(),
-            "checking_cover_vision",
-        );
-
-        // Snapshot the candidate list so we can mutate ctx.cover inside
-        // the loop without borrowing conflicts.
-        let candidates = ctx.cover_candidates.clone();
-
-        for candidate_name in &candidates {
+        env.emit_progress(ctx, ctx.processed_ordinal, "checking_cover_vision");
+        let mut read_failure = None;
+        for candidate in &ctx.cover_candidates {
             let Some(entry) = ctx
                 .archive_entries
                 .iter()
-                .find(|e| &e.basename == candidate_name)
+                .find(|entry| &entry.basename == candidate)
             else {
                 continue;
             };
-
-            let Ok(bytes) = read_entry_bytes(&ctx.file_path, entry.archive_index) else {
-                continue;
-            };
-            let mime = guess_image_mime(&entry.basename);
-
-            match crate::commands::llm::check_is_cover(&env.llm_config, &bytes, &mime).await {
-                Ok(true) => {
-                    ctx.cover = Some(Cover {
-                        data: bytes,
-                        mime_type: mime,
-                    });
-                    return Ok(());
-                }
-                Ok(false) => {
-                    // LLM confidently says "not a cover" — keep scanning.
+            let bytes = match read_entry_bytes(ctx, entry.archive_index) {
+                Ok(bytes) => bytes,
+                Err(error) => {
+                    read_failure.get_or_insert(error);
                     continue;
                 }
-                Err(e) => {
-                    // First vision failure aborts the check entirely —
-                    // text-only models and unreachable endpoints would
-                    // fail the same way on every candidate. Use whichever
-                    // candidate we're currently holding as the cover and
-                    // move on.
-                    eprintln!(
-                        "Vision cover check failed on {} ({}); falling back to first candidate: {}",
-                        candidate_name, ctx.file_name, e
-                    );
-                    ctx.cover = Some(Cover {
-                        data: bytes,
-                        mime_type: mime,
-                    });
-                    return Ok(());
+            };
+            let cover = Cover {
+                data: bytes,
+                mime_type: guess_image_mime(&entry.basename),
+            };
+
+            match crate::commands::llm::check_is_cover(
+                &env.llm_config,
+                &cover.data,
+                &cover.mime_type,
+            )
+            .await
+            {
+                Ok(true) => {
+                    ctx.cover = Some(cover);
+                    break;
+                }
+                Ok(false) => {
+                    ctx.cover.get_or_insert(cover);
+                }
+                Err(error) => {
+                    // The earlier import API picked the ranked candidate
+                    // immediately when the vision endpoint failed.
+                    ctx.cover = Some(cover);
+                    return Err(NodeError(error));
                 }
             }
         }
-
-        // No candidate confirmed as a cover and no vision error either —
-        // use the first candidate as a last-resort pick so comic rows
-        // never end up without thumbnails.
-        if ctx.cover.is_none() {
-            if let Some(first) = ctx.cover_candidates.first() {
-                if let Some(entry) = ctx
-                    .archive_entries
-                    .iter()
-                    .find(|e| &e.basename == first)
-                {
-                    if let Ok(bytes) = read_entry_bytes(&ctx.file_path, entry.archive_index) {
-                        let mime = guess_image_mime(&entry.basename);
-                        ctx.cover = Some(Cover {
-                            data: bytes,
-                            mime_type: mime,
-                        });
-                    }
-                }
-            }
-        }
-
-        Ok(())
+        read_failure.map_or(Ok(()), |error| Err(NodeError(error)))
     }
 }

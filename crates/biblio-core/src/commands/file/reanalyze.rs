@@ -590,7 +590,9 @@ pub async fn file_regenerate_missing_covers(
         // halt later nodes — but if all cover-producing nodes failed we
         // won't have ctx.cover to store.
         let node_error: Option<String> = ctx.outcomes.iter().find_map(|o| match &o.status {
-            crate::pipeline::NodeStatus::Err(msg) => Some(format!("{}: {}", o.name, msg)),
+            crate::pipeline::NodeStatus::Err(msg) | crate::pipeline::NodeStatus::Blocking(msg) => {
+                Some(format!("{}: {}", o.name, msg))
+            }
             _ => None,
         });
 

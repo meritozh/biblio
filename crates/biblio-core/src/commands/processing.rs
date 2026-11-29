@@ -5,8 +5,14 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::RwLock;
 
+use crate::commands::file::folder_import::SourceCandidate;
+use crate::imports::{
+    ImportRules,
+    batches::{AnalysisJob, AnalysisResult, AnalysisState},
+};
 use crate::pipeline::{
-    self, FileContext, NodeError, Phase2Node, PipelineEnv, PipelineSettings,
+    self, FileContext, InputVariant, NodeError, NodeOutcome, NodeStatus, Phase2Node, PipelineEnv,
+    PipelineSettings,
 };
 use crate::services::import_worker::ImportJob;
 
@@ -211,7 +217,10 @@ pub(crate) async fn process_import_path(
 
     let emit_error = |reason: &str| {
         eprintln!("import: {} for {}", reason, path.to_string_lossy());
-        let _ = app.emit("import-analysis-failed", serde_json::json!({"current_file":path,"status":reason}));
+        let _ = app.emit(
+            "import-analysis-failed",
+            serde_json::json!({"current_file":path,"status":reason}),
+        );
         let _ = app.emit(
             "processing-progress",
             &ProcessingProgressEvent {
@@ -274,8 +283,7 @@ pub(crate) async fn process_import_path(
         (detected, slug.to_string(), slug.to_string())
     };
 
-    let enabled_steps =
-        crate::commands::schemas::enabled_steps_for(&pool, &schema_slug).await?;
+    let enabled_steps = crate::commands::schemas::enabled_steps_for(&pool, &schema_slug).await?;
     let env = build_pipeline_env(
         app,
         generation,
@@ -286,17 +294,7 @@ pub(crate) async fn process_import_path(
     )
     .await?;
 
-    let pipeline = match kind {
-        FileKind::Novel => pipeline::nodes::novel_pipeline()
-            .add_phase2(EmitPreparedNode)
-            .build(),
-        FileKind::Comic => pipeline::nodes::comic_pipeline()
-            .add_phase2(EmitPreparedNode)
-            .build(),
-        FileKind::Galgame => pipeline::nodes::galgame_pipeline()
-            .add_phase2(EmitPreparedNode)
-            .build(),
-    };
+    let pipeline = pipeline_for(kind).add_phase2(EmitPreparedNode).build();
 
     let mut candidates_map: HashMap<PathBuf, Vec<String>> = HashMap::new();
     candidates_map.insert(path.clone(), parent_authors);
@@ -306,6 +304,186 @@ pub(crate) async fn process_import_path(
         .await;
 
     Ok(())
+}
+
+fn pipeline_for(kind: pipeline::nodes::FileKind) -> pipeline::runner::PipelineBuilder {
+    use pipeline::nodes::FileKind;
+    match kind {
+        FileKind::Novel => pipeline::nodes::novel_pipeline(),
+        FileKind::Comic => pipeline::nodes::comic_pipeline(),
+        FileKind::Galgame => pipeline::nodes::galgame_pipeline(),
+    }
+}
+
+pub(crate) async fn process_batch_attempt(app: &crate::Services, job: AnalysisJob) {
+    let attempt = job.attempt;
+    let interrupt = job.interrupt.clone();
+    let analysis = tokio::select! {
+        biased;
+        _ = interrupt.cancelled() => return,
+        result = analyze_attempt(app, job) => result,
+    };
+    app.analysis_finished(attempt, analysis);
+}
+
+async fn analyze_attempt(app: &crate::Services, job: AnalysisJob) -> AnalysisResult {
+    let failure = |reason, state| AnalysisResult {
+        state,
+        prepared: None,
+        outcomes: vec![NodeOutcome {
+            name: "Source",
+            step: "source",
+            input: if job.source.directory().is_some() {
+                InputVariant::Folder
+            } else {
+                match pipeline::nodes::FileKind::for_template(&job.rules.schema.pipeline_template) {
+                    pipeline::nodes::FileKind::Novel => InputVariant::Text,
+                    _ => InputVariant::Archive,
+                }
+            },
+            status: NodeStatus::Blocking(reason),
+        }],
+        missing_fields: Vec::new(),
+        cover: None,
+    };
+    match crate::imports::target::rules_for(app, job.category).await {
+        Ok(current) if current == *job.rules => {}
+        Ok(_) => return failure("IMPORT_RULES_CHANGED".into(), AnalysisState::NeedsAnalysis),
+        Err(error) => return failure(error, AnalysisState::NeedsAnalysis),
+    }
+
+    let cancel = Arc::new(crate::ProcessingCancel::new());
+    let mut env = match build_pipeline_env(
+        app,
+        cancel.begin(),
+        Some(job.category),
+        job.rules.schema.id.clone(),
+        job.rules.schema.pipeline_template.clone(),
+        job.rules.enabled_steps.clone(),
+    )
+    .await
+    {
+        Ok(env) => env,
+        Err(error) => return failure(error, AnalysisState::Failed),
+    };
+    let env_mut = Arc::get_mut(&mut env).expect("new pipeline environment");
+    env_mut.cancel = cancel;
+    env_mut.interrupt = Some(job.interrupt);
+    let event_app = app.clone();
+    env_mut.progress = Some(Arc::new(move |progress| {
+        event_app.analysis_progress(job.attempt, progress)
+    }));
+
+    let kind = pipeline::nodes::FileKind::for_template(&job.rules.schema.pipeline_template);
+    let source = job.source.clone();
+    let Some(mut ctx) = pipeline_for(kind)
+        .build()
+        .run_source(source, job.parent_authors, env)
+        .await
+    else {
+        return failure(
+            "Analysis did not produce a result".into(),
+            AnalysisState::Failed,
+        );
+    };
+    match crate::imports::target::rules_for(app, job.category).await {
+        Ok(current) if current == *job.rules => {}
+        Ok(_) => return failure("IMPORT_RULES_CHANGED".into(), AnalysisState::NeedsAnalysis),
+        Err(error) => return failure(error, AnalysisState::NeedsAnalysis),
+    }
+    let outcomes = std::mem::take(&mut ctx.outcomes);
+    if outcomes
+        .iter()
+        .any(|outcome| matches!(outcome.status, NodeStatus::Blocking(_)))
+    {
+        return AnalysisResult {
+            state: AnalysisState::Failed,
+            prepared: None,
+            outcomes,
+            missing_fields: Vec::new(),
+            cover: None,
+        };
+    }
+
+    let cover = ctx.cover.take();
+    let prepared = prepared_from(&ctx, cover.as_ref().map(|cover| cover.mime_type.clone()));
+    let missing_fields = required_fields_missing(&job.rules, &prepared);
+    let state = if !missing_fields.is_empty()
+        || prepared.duplicate_of.is_some()
+        || outcomes
+            .iter()
+            .any(|outcome| matches!(outcome.status, NodeStatus::Err(_)))
+    {
+        AnalysisState::Review
+    } else {
+        AnalysisState::Ready
+    };
+    AnalysisResult {
+        state,
+        prepared: Some(prepared),
+        outcomes,
+        missing_fields,
+        cover,
+    }
+}
+
+fn required_fields_missing(rules: &ImportRules, prepared: &FilePreparedImport) -> Vec<String> {
+    rules
+        .required_fields
+        .iter()
+        .filter(|field| match field.semantic.as_deref() {
+            Some("authors") => {
+                prepared.author_ids.is_empty() && prepared.unresolved_author_names.is_empty()
+            }
+            Some("tags") => prepared.tag_ids.is_empty() && prepared.suggested_tags.is_empty(),
+            Some("cover") => prepared.cover_mime_type.is_none(),
+            Some("display_name") => prepared.display_name.trim().is_empty(),
+            Some("category") => false, // The user's target category is known.
+            Some("progress") => prepared
+                .progress
+                .as_deref()
+                .is_none_or(|s| s.trim().is_empty()),
+            _ => !prepared
+                .metadata
+                .iter()
+                .any(|entry| entry.key == field.field_key && !entry.value.trim().is_empty()),
+        })
+        .map(|field| field.field_key.clone())
+        .collect()
+}
+
+pub(crate) fn scanned_parent_authors(
+    sources: &[SourceCandidate],
+    rules: &ImportRules,
+) -> HashMap<PathBuf, Vec<String>> {
+    if rules.schema.pipeline_template != crate::schema::COMIC {
+        return HashMap::new();
+    }
+    let mut per_root: HashMap<_, Vec<_>> = HashMap::new();
+    for source in sources {
+        if let Some(root) = source.folder_root() {
+            per_root.entry(root).or_default().push(source);
+        }
+    }
+    let mut by_path = HashMap::new();
+    for (root, sources) in per_root {
+        if matches!(sources.as_slice(), [source] if source.directory().is_some() && source.path() == root)
+        {
+            continue;
+        }
+        let Some(name) = root
+            .file_name()
+            .map(|name| clean_folder_author_name(&name.to_string_lossy()))
+        else {
+            continue;
+        };
+        if !name.is_empty() {
+            for source in sources {
+                by_path.insert(source.path().to_owned(), vec![name.clone()]);
+            }
+        }
+    }
+    by_path
 }
 
 pub(crate) async fn build_pipeline_env(
@@ -381,6 +559,8 @@ pub(crate) async fn build_pipeline_env(
         app: app.clone(),
         cancel,
         cancel_generation: generation,
+        interrupt: None,
+        progress: None,
         category_map,
         author_map,
         tag_map,
@@ -417,10 +597,7 @@ fn derive_parent_authors(
             continue;
         }
         if let Some(root) = path_folder_roots.get(raw) {
-            comics_per_root
-                .entry(root.clone())
-                .or_default()
-                .push(path);
+            comics_per_root.entry(root.clone()).or_default().push(path);
         }
     }
 
@@ -463,10 +640,7 @@ fn derive_parent_authors(
 /// Build the event payload from the per-file context. The cover bytes are
 /// removed from `ctx` and stashed in `PreparedCoverCache`; the event itself
 /// only carries the mime type as the "has a staged cover" signal.
-fn drain_into_prepared(
-    ctx: &mut FileContext,
-    cache: &PreparedCoverCache,
-) -> FilePreparedImport {
+fn drain_into_prepared(ctx: &mut FileContext, cache: &PreparedCoverCache) -> FilePreparedImport {
     let path = ctx.file_path.to_string_lossy().to_string();
     let cover_mime_type = match ctx.cover.take() {
         Some(c) => {
@@ -476,11 +650,16 @@ fn drain_into_prepared(
         }
         None => None,
     };
+    prepared_from(ctx, cover_mime_type)
+}
+
+fn prepared_from(ctx: &FileContext, cover_mime_type: Option<String>) -> FilePreparedImport {
+    let path = ctx.event_key();
     let display_name = ctx
         .display_name
         .clone()
         .unwrap_or_else(|| ctx.file_name.clone());
-    let source_is_directory = ctx.file_path.is_dir();
+    let source_is_directory = ctx.is_directory();
     FilePreparedImport {
         path,
         file_name: ctx.file_name.clone(),
@@ -553,7 +732,10 @@ mod tests {
     fn clean_folder_author_strips_outer_brackets() {
         assert_eq!(clean_folder_author_name("[SAVAN]"), "SAVAN");
         assert_eq!(clean_folder_author_name("[作者A]"), "作者A");
-        assert_eq!(clean_folder_author_name("[ハ\u{309a}ニックアメリカ]"), "ハ\u{309a}ニックアメリカ");
+        assert_eq!(
+            clean_folder_author_name("[ハ\u{309a}ニックアメリカ]"),
+            "ハ\u{309a}ニックアメリカ"
+        );
     }
 
     #[test]

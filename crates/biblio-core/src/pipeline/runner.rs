@@ -2,9 +2,11 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use crate::commands::file::folder_import::{SourceCandidate, directory_inventory};
+
 use super::env::PipelineEnv;
-use super::traits::{Phase1Node, Phase2Node};
-use super::types::{FileContext, NodeStatus, ProcessingProgress};
+use super::traits::{Phase1Node, Phase2Node, node_status};
+use super::types::{FileContext, InputVariant, NodeStatus};
 
 /// Cap concurrent Phase-1 (disk-bound) tasks. Large imports would otherwise
 /// spawn hundreds of blocking threads simultaneously — EPUB/ZIP parsing and
@@ -45,7 +47,35 @@ impl Pipeline {
         env: Arc<PipelineEnv>,
         mut parent_author_candidates_by_path: HashMap<PathBuf, Vec<String>>,
     ) -> Vec<FileContext> {
-        let total = paths.len();
+        let inputs = paths
+            .into_iter()
+            .map(|path| {
+                let authors = parent_author_candidates_by_path
+                    .remove(&path)
+                    .unwrap_or_default();
+                (path, authors, None)
+            })
+            .collect();
+        self.run_inputs(inputs, env).await
+    }
+
+    pub async fn run_source(
+        &self,
+        source: SourceCandidate,
+        authors: Vec<String>,
+        env: Arc<PipelineEnv>,
+    ) -> Option<FileContext> {
+        self.run_inputs(vec![(source.path().to_owned(), authors, Some(source))], env)
+            .await
+            .pop()
+    }
+
+    async fn run_inputs(
+        &self,
+        inputs: Vec<(PathBuf, Vec<String>, Option<SourceCandidate>)>,
+        env: Arc<PipelineEnv>,
+    ) -> Vec<FileContext> {
+        let total = inputs.len();
         if total == 0 {
             return Vec::new();
         }
@@ -57,42 +87,73 @@ impl Pipeline {
         let dispatch_env = Arc::clone(&env);
 
         tokio::spawn(async move {
-            for (idx, path) in paths.into_iter().enumerate() {
-                if dispatch_env.cancel.is_cancelled(dispatch_env.cancel_generation) {
+            for (idx, (path, authors, source)) in inputs.into_iter().enumerate() {
+                if dispatch_env.cancelled() {
                     break;
                 }
                 let Ok(permit) = sem.clone().acquire_owned().await else {
                     break;
                 };
-                if dispatch_env.cancel.is_cancelled(dispatch_env.cancel_generation) {
+                if dispatch_env.cancelled() {
                     break;
                 }
                 let tx = tx.clone();
                 let phase1 = Arc::clone(&phase1);
                 let env = Arc::clone(&dispatch_env);
 
-                let candidates_for_task = parent_author_candidates_by_path
-                    .remove(&path)
-                    .unwrap_or_default();
                 tokio::task::spawn_blocking(move || {
                     let _permit = permit;
-                    let mut ctx = FileContext::new(
-                        path,
-                        idx,
-                        total,
-                        candidates_for_task,
-                    );
+                    if env.cancelled() {
+                        return;
+                    }
 
-                    emit_progress(&env.app, idx + 1, total, &ctx.event_key(), "gathering_signals");
+                    let mut ctx = FileContext::new(path, idx, total, authors);
+                    env.emit_progress(&ctx, idx + 1, "gathering_signals");
+                    ctx.source = match source {
+                        Some(source) => Some(source),
+                        None if ctx.is_directory() => match directory_inventory(&ctx.file_path) {
+                            Ok(source) => Some(source),
+                            Err(error) => {
+                                ctx.record(
+                                    "Source",
+                                    "source",
+                                    InputVariant::Folder,
+                                    NodeStatus::Blocking(error),
+                                );
+                                let _ = tx.blocking_send(ctx);
+                                return;
+                            }
+                        },
+                        None => None,
+                    };
+                    let variant = ctx.input_variant();
+                    if let Some(source) = &ctx.source
+                        && source.directory().is_some()
+                        && let Err(error) = source.check_directory()
+                    {
+                        ctx.record(
+                            "Source",
+                            "source",
+                            variant,
+                            NodeStatus::Blocking(error.to_string()),
+                        );
+                        let _ = tx.blocking_send(ctx);
+                        return;
+                    }
 
                     for node in phase1.iter() {
-                        if !node.applies(&ctx, &env) {
-                            ctx.record(node.name(), NodeStatus::Skipped);
-                            continue;
+                        if env.cancelled() {
+                            return;
                         }
-                        match node.run(&mut ctx, &env) {
-                            Ok(()) => ctx.record(node.name(), NodeStatus::Ok),
-                            Err(e) => ctx.record(node.name(), NodeStatus::Err(e.0)),
+                        let status = if node.applies(&ctx, &env) {
+                            node_status(node.run(&mut ctx, &env), node.required())
+                        } else {
+                            NodeStatus::Skipped
+                        };
+                        let blocking = matches!(status, NodeStatus::Blocking(_));
+                        ctx.record(node.name(), node.step(), variant, status);
+                        if blocking && env.interrupt.is_some() {
+                            break;
                         }
                     }
 
@@ -104,22 +165,36 @@ impl Pipeline {
 
         let mut results: Vec<FileContext> = Vec::new();
         while let Some(mut ctx) = rx.recv().await {
-            if env.cancel.is_cancelled(env.cancel_generation) {
+            if env.cancelled() {
                 break;
             }
             ctx.processed_ordinal = results.len() + 1;
 
-            for node in self.phase2.iter() {
-                if env.cancel.is_cancelled(env.cancel_generation) {
-                    break;
-                }
-                if !node.applies(&ctx, &env) {
-                    ctx.record(node.name(), NodeStatus::Skipped);
-                    continue;
-                }
-                match node.run(&mut ctx, &env).await {
-                    Ok(()) => ctx.record(node.name(), NodeStatus::Ok),
-                    Err(e) => ctx.record(node.name(), NodeStatus::Err(e.0)),
+            let blocking = ctx
+                .outcomes
+                .iter()
+                .any(|outcome| matches!(outcome.status, NodeStatus::Blocking(_)));
+            if !blocking || env.interrupt.is_none() {
+                for node in self.phase2.iter() {
+                    if env.cancelled() {
+                        break;
+                    }
+                    let variant = node.variant(&ctx);
+                    let status = if !node.applies(&ctx, &env) {
+                        NodeStatus::Skipped
+                    } else {
+                        let run = node.run(&mut ctx, &env);
+                        let outcome = match &env.interrupt {
+                            Some(token) => tokio::select! {
+                                biased;
+                                _ = token.cancelled() => break,
+                                result = run => result,
+                            },
+                            None => run.await,
+                        };
+                        node_status(outcome, false)
+                    };
+                    ctx.record(node.name(), node.step(), variant, status);
                 }
             }
 
@@ -133,7 +208,7 @@ impl Pipeline {
             "pipeline run_batch finished — {} of {} files processed, cancelled={}",
             results.len(),
             total,
-            env.cancel.is_cancelled(env.cancel_generation)
+            env.cancelled()
         );
 
         results
@@ -162,24 +237,4 @@ impl PipelineBuilder {
             phase2: self.phase2.into(),
         }
     }
-}
-
-/// Helper available to nodes that need to emit an intermediate progress
-/// event. Thin wrapper so we don't repeat the construction boilerplate.
-pub fn emit_progress(
-    app: &crate::Services,
-    current: usize,
-    total: usize,
-    file_name: &str,
-    status: &str,
-) {
-    let _ = app.emit(
-        "processing-progress",
-        &ProcessingProgress {
-            current,
-            total,
-            current_file: file_name.to_string(),
-            status: status.to_string(),
-        },
-    );
 }

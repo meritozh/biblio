@@ -6,6 +6,7 @@ pub use scan::{
     DirectoryInventory, DirectoryMember, DirectoryMemberKind, ImportMode, ScanSkip, ScanSkipReason,
     SourceCandidate, SourceScan, scan_sources,
 };
+pub(crate) use scan::{directory_inventory, scan_for_target, source_footprint, storage_identity};
 
 use super::*;
 

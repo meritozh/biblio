@@ -48,7 +48,7 @@ impl Phase2Node for CoverCompressNode {
             }
             Err(e) => {
                 eprintln!("Cover compress failed for {}: {}", ctx.file_name, e);
-                Ok(())
+                Err(NodeError(e))
             }
         }
     }

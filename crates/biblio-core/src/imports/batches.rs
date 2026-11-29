@@ -1,0 +1,966 @@
+use std::{
+    collections::{BTreeMap, HashMap},
+    path::PathBuf,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+};
+
+use serde::Serialize;
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+
+use crate::{
+    Library,
+    commands::{
+        file::folder_import::{
+            FileIdentity, ImportMode, ScanSkip, SourceCandidate, SourceScan, scan_for_target,
+            source_footprint,
+        },
+        processing::FilePreparedImport,
+    },
+    library::ServiceState,
+};
+
+use super::{EntryTarget, ImportRules, target};
+pub use crate::pipeline::{Cover as StagedCover, InputVariant, NodeOutcome, NodeStatus};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+pub struct BatchId(pub Uuid);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+pub struct ItemId(pub Uuid);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+pub struct Attempt {
+    pub batch: BatchId,
+    pub item: ItemId,
+    pub revision: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct GestureTicket {
+    id: u64,
+    paths: Arc<[PathBuf]>,
+    validating: Arc<AtomicBool>,
+    target: EntryTarget,
+}
+
+pub struct GestureValidation {
+    library: Uuid,
+    id: u64,
+    result: Result<Vec<SourceScan>, String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AnalysisState {
+    Queued,
+    Analyzing(String),
+    Ready,
+    Review,
+    Failed,
+    NeedsAnalysis,
+    Cancelled,
+}
+
+#[derive(Debug, Clone)]
+pub struct ItemView {
+    pub attempt: Attempt,
+    pub source: SourceCandidate,
+    pub rules: Arc<ImportRules>,
+    pub state: AnalysisState,
+    pub prepared: Option<FilePreparedImport>,
+    pub outcomes: Vec<NodeOutcome>,
+    pub missing_fields: Vec<String>,
+    parent_authors: Vec<String>,
+    interrupt: CancellationToken,
+}
+
+#[derive(Debug, Clone)]
+pub enum SourceFeedback {
+    Skipped(Arc<ScanSkip>),
+    Held {
+        path: PathBuf,
+        batch: BatchId,
+        category: i64,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct BatchView {
+    pub id: BatchId,
+    pub category: i64,
+    pub version: u64,
+    pub pending_sources: usize,
+    pub cancelled: bool,
+    pub items: Vec<Arc<ItemView>>,
+    pub feedback: Vec<SourceFeedback>,
+}
+
+#[derive(Debug, Clone)]
+pub struct BatchSummary {
+    pub id: BatchId,
+    pub category: i64,
+    pub version: u64,
+    pub pending_sources: usize,
+    pub analyzing: usize,
+    pub ready: usize,
+    pub review: usize,
+    pub failed: usize,
+    pub cancelled: bool,
+}
+
+#[derive(Debug, Clone, Copy, Serialize)]
+struct BatchChanged {
+    batch: BatchId,
+    version: u64,
+}
+
+#[derive(Clone)]
+pub struct ImportBatches {
+    app: Library,
+}
+
+pub(crate) struct BatchSession {
+    pub(super) id: Uuid,
+    state: Mutex<State>,
+}
+
+impl Default for BatchSession {
+    fn default() -> Self {
+        Self {
+            id: Uuid::new_v4(),
+            state: Mutex::default(),
+        }
+    }
+}
+
+#[derive(Default)]
+struct State {
+    next_gesture: u64,
+    gestures: BTreeMap<u64, Gesture>,
+    by_category: HashMap<i64, BatchId>,
+    batches: HashMap<BatchId, Arc<BatchView>>,
+    claims: ClaimIndex,
+    covers: HashMap<Attempt, Arc<StagedCover>>,
+    rules_revision: u64,
+    category_revisions: HashMap<i64, u64>,
+    schema_revisions: HashMap<String, u64>,
+}
+
+impl BatchSession {
+    pub(super) fn rules_revision(&self) -> u64 {
+        self.state.lock().unwrap().rules_revision
+    }
+
+    pub(super) fn target_revision(&self, category: i64, schema: &str) -> u64 {
+        let state = self.state.lock().unwrap();
+        let category = state
+            .category_revisions
+            .get(&category)
+            .copied()
+            .unwrap_or(0);
+        let schema = state.schema_revisions.get(schema).copied().unwrap_or(0);
+        category.max(schema)
+    }
+}
+
+enum RuleChange<'a> {
+    Category(i64),
+    Schema(&'a str),
+}
+
+impl RuleChange<'_> {
+    fn applies(&self, category: i64, rules: &ImportRules) -> bool {
+        match self {
+            Self::Category(id) => *id == category,
+            Self::Schema(slug) => *slug == rules.schema.id,
+        }
+    }
+
+    fn record(&self, state: &mut State) {
+        state.rules_revision += 1;
+        match self {
+            Self::Category(id) => {
+                state.category_revisions.insert(*id, state.rules_revision);
+            }
+            Self::Schema(slug) => {
+                state
+                    .schema_revisions
+                    .insert((*slug).into(), state.rules_revision);
+            }
+        }
+    }
+}
+
+struct Gesture {
+    target: EntryTarget,
+    stage: GestureStage,
+}
+
+enum GestureStage {
+    Validating(Footprint),
+    Scanned {
+        batch: BatchId,
+        sources: Vec<SourceCandidate>,
+    },
+}
+
+enum Footprint {
+    Unknown,
+    Roots {
+        roots: Vec<SelectedRoot>,
+        copy: bool,
+    },
+    Candidates(Vec<SourceCandidate>),
+}
+
+#[derive(Clone)]
+struct SelectedRoot {
+    entry_path: PathBuf,
+    path: PathBuf,
+    identity: FileIdentity,
+    directory: bool,
+}
+
+impl Footprint {
+    fn might_intersect(&self, source: &SourceCandidate) -> bool {
+        match self {
+            Self::Unknown => true,
+            Self::Candidates(candidates) => candidates
+                .iter()
+                .any(|other| sources_intersect(source, other)),
+            Self::Roots { roots, copy } => roots.iter().any(|root| {
+                // An expanding Copy directory might introduce files
+                // through links. A Move directory can have hard-link
+                // members even when its path is outside the selection.
+                if root.directory {
+                    return *copy
+                        || source.may_alias()
+                        || source.directory().is_some()
+                        || source.entry_path().starts_with(&root.path)
+                        || source.read_path().starts_with(&root.path);
+                }
+                source.identity() == root.identity
+                    || source.entry_path() == root.entry_path
+                    || source.read_path() == root.path
+                    || source.directory().is_some_and(|members| {
+                        root.path.starts_with(source.read_path())
+                            || root.entry_path.starts_with(source.read_path())
+                            || members
+                                .members()
+                                .iter()
+                                .any(|member| member.identity == root.identity)
+                    })
+            }),
+        }
+    }
+}
+
+fn sources_intersect(a: &SourceCandidate, b: &SourceCandidate) -> bool {
+    if a.identity() == b.identity() || a.entry_path() == b.entry_path() {
+        return true;
+    }
+    for (ancestor, child) in [(a, b), (b, a)] {
+        if let Some(directory) = ancestor.directory() {
+            if child.entry_path().starts_with(ancestor.read_path())
+                || child.read_path().starts_with(ancestor.read_path())
+                || directory
+                    .members()
+                    .iter()
+                    .any(|member| member.identity == child.identity())
+            {
+                return true;
+            }
+        }
+    }
+    match (a.directory(), b.directory()) {
+        (Some(a), Some(b)) => {
+            let identities: std::collections::HashSet<_> =
+                a.members().iter().map(|m| m.identity).collect();
+            b.members().iter().any(|m| identities.contains(&m.identity))
+        }
+        _ => false,
+    }
+}
+
+#[derive(Default)]
+struct ClaimIndex {
+    identities: HashMap<FileIdentity, BatchId>,
+    paths: BTreeMap<PathBuf, BatchId>,
+    directories: HashMap<PathBuf, BatchId>,
+}
+
+impl ClaimIndex {
+    fn identities(source: &SourceCandidate) -> impl Iterator<Item = FileIdentity> + '_ {
+        std::iter::once(source.identity()).chain(
+            source
+                .directory()
+                .into_iter()
+                .flat_map(|directory| directory.members().iter().map(|m| m.identity)),
+        )
+    }
+
+    fn owner(&self, source: &SourceCandidate) -> Option<BatchId> {
+        for path in [source.entry_path(), source.read_path()] {
+            if let Some(owner) = self.paths.get(path).or_else(|| {
+                path.ancestors()
+                    .skip(1)
+                    .find_map(|p| self.directories.get(p))
+            }) {
+                return Some(*owner);
+            }
+            if source.directory().is_some() {
+                if let Some((_, owner)) = self
+                    .paths
+                    .range(path.to_path_buf()..)
+                    .next()
+                    .filter(|(p, _)| p.starts_with(path))
+                {
+                    return Some(*owner);
+                }
+            }
+        }
+        Self::identities(source).find_map(|identity| self.identities.get(&identity).copied())
+    }
+
+    fn update(&mut self, source: &SourceCandidate, owner: Option<BatchId>) {
+        fn update<K: Eq + std::hash::Hash>(
+            map: &mut HashMap<K, BatchId>,
+            key: K,
+            owner: Option<BatchId>,
+        ) {
+            match owner {
+                Some(owner) => {
+                    map.insert(key, owner);
+                }
+                None => {
+                    map.remove(&key);
+                }
+            }
+        }
+        for identity in Self::identities(source) {
+            update(&mut self.identities, identity, owner);
+        }
+        for path in [source.read_path(), source.entry_path()] {
+            match owner {
+                Some(owner) => {
+                    self.paths.insert(path.into(), owner);
+                }
+                None => {
+                    self.paths.remove(path);
+                }
+            }
+            if source.directory().is_some() {
+                update(&mut self.directories, path.into(), owner);
+            }
+        }
+    }
+}
+
+pub(crate) struct AnalysisJob {
+    pub attempt: Attempt,
+    pub source: SourceCandidate,
+    pub rules: Arc<ImportRules>,
+    pub category: i64,
+    pub parent_authors: Vec<String>,
+    pub interrupt: CancellationToken,
+}
+
+#[derive(Default)]
+struct Changes {
+    jobs: Vec<AnalysisJob>,
+    versions: HashMap<BatchId, u64>,
+}
+
+impl Changes {
+    fn changed(&mut self, batch: &mut BatchView) {
+        batch.version += 1;
+        self.versions.insert(batch.id, batch.version);
+    }
+}
+
+impl State {
+    fn ensure_batch(&mut self, category: i64) -> BatchId {
+        *self.by_category.entry(category).or_insert_with(|| {
+            let id = BatchId(Uuid::new_v4());
+            self.batches.insert(
+                id,
+                Arc::new(BatchView {
+                    id,
+                    category,
+                    version: 0,
+                    pending_sources: 0,
+                    cancelled: false,
+                    items: Vec::new(),
+                    feedback: Vec::new(),
+                }),
+            );
+            id
+        })
+    }
+
+    fn batch_mut(&mut self, batch: BatchId) -> Option<&mut BatchView> {
+        self.batches.get_mut(&batch).map(Arc::make_mut)
+    }
+
+    fn arbitrate(&mut self, changes: &mut Changes) {
+        let mut blockers = Vec::new();
+        for (id, mut gesture) in std::mem::take(&mut self.gestures) {
+            let GestureStage::Scanned { batch, sources } = gesture.stage else {
+                if let GestureStage::Validating(ref footprint) = gesture.stage {
+                    blockers.push(match footprint {
+                        Footprint::Unknown => Footprint::Unknown,
+                        Footprint::Roots { roots, copy } => Footprint::Roots {
+                            roots: roots.clone(),
+                            copy: *copy,
+                        },
+                        Footprint::Candidates(sources) => Footprint::Candidates(sources.clone()),
+                    });
+                }
+                self.gestures.insert(id, gesture);
+                continue;
+            };
+            let mut waiting = Vec::new();
+            let authors = crate::commands::processing::scanned_parent_authors(
+                &sources,
+                &gesture.target.rules,
+            );
+            for source in sources {
+                if blockers
+                    .iter()
+                    .any(|earlier| earlier.might_intersect(&source))
+                {
+                    waiting.push(source);
+                    continue;
+                }
+                let owner = self.claims.owner(&source);
+                let parent_authors = authors.get(source.path()).cloned().unwrap_or_default();
+                if owner.is_none() {
+                    self.claims.update(&source, Some(batch));
+                }
+                let category = owner.map(|owner| self.batches[&owner].category);
+                let view = self.batch_mut(batch).expect("gesture batch exists");
+                view.pending_sources -= 1;
+                if let Some((owner, category)) = owner.zip(category) {
+                    view.feedback.push(SourceFeedback::Held {
+                        path: source.path().into(),
+                        batch: owner,
+                        category,
+                    });
+                } else {
+                    let item = ItemView {
+                        attempt: Attempt {
+                            batch,
+                            item: ItemId(Uuid::new_v4()),
+                            revision: 1,
+                        },
+                        source,
+                        rules: gesture.target.rules.clone(),
+                        state: AnalysisState::Queued,
+                        prepared: None,
+                        outcomes: Vec::new(),
+                        missing_fields: Vec::new(),
+                        parent_authors,
+                        interrupt: CancellationToken::new(),
+                    };
+                    changes.jobs.push(item.job(view.category));
+                    view.items.push(Arc::new(item));
+                }
+                changes.changed(view);
+            }
+            if !waiting.is_empty() {
+                blockers.push(Footprint::Candidates(waiting.clone()));
+                gesture.stage = GestureStage::Scanned {
+                    batch,
+                    sources: waiting,
+                };
+                self.gestures.insert(id, gesture);
+            }
+        }
+    }
+}
+
+impl ItemView {
+    fn job(&self, category: i64) -> AnalysisJob {
+        AnalysisJob {
+            attempt: self.attempt,
+            source: self.source.clone(),
+            rules: self.rules.clone(),
+            category,
+            parent_authors: self.parent_authors.clone(),
+            interrupt: self.interrupt.clone(),
+        }
+    }
+
+    fn accepts_update(&self, attempt: Attempt) -> bool {
+        self.attempt == attempt
+            && matches!(
+                self.state,
+                AnalysisState::Queued | AnalysisState::Analyzing(_)
+            )
+            && !self.interrupt.is_cancelled()
+    }
+}
+
+impl ImportBatches {
+    pub(crate) fn new(app: Library) -> Self {
+        Self { app }
+    }
+
+    pub async fn capture_target(&self, category: i64) -> Result<EntryTarget, String> {
+        target::capture(&self.app, category)
+            .await
+            .map(|(target, _)| target)
+    }
+
+    pub fn register(&self, target: EntryTarget, paths: Vec<PathBuf>) -> GestureTicket {
+        let mut state = self.app.imports.state.lock().unwrap();
+        state.next_gesture += 1;
+        let id = state.next_gesture;
+        if target.library == self.app.imports.id {
+            state.gestures.insert(
+                id,
+                Gesture {
+                    target: target.clone(),
+                    stage: GestureStage::Validating(Footprint::Unknown),
+                },
+            );
+        }
+        GestureTicket {
+            id,
+            paths: paths.into(),
+            validating: Arc::new(AtomicBool::new(false)),
+            target,
+        }
+    }
+
+    pub async fn validate(&self, ticket: &GestureTicket) -> GestureValidation {
+        if ticket.target.library != self.app.imports.id
+            || ticket.validating.swap(true, Ordering::AcqRel)
+        {
+            return GestureValidation {
+                library: Uuid::nil(),
+                id: ticket.id,
+                result: Err("IMPORT_GESTURE_INVALID".into()),
+            };
+        }
+        let result = self.validate_sources(ticket).await;
+        let candidates = result
+            .iter()
+            .flatten()
+            .flat_map(|scan| scan.candidates.iter().cloned())
+            .collect();
+        self.publish_footprint(ticket, Footprint::Candidates(candidates));
+        GestureValidation {
+            library: ticket.target.library,
+            id: ticket.id,
+            result,
+        }
+    }
+
+    async fn validate_sources(&self, ticket: &GestureTicket) -> Result<Vec<SourceScan>, String> {
+        if ticket.paths.is_empty() || ticket.target.library != self.app.imports.id {
+            return Err("IMPORT_GESTURE_INVALID".into());
+        }
+        let (current, mode) = target::capture(&self.app, ticket.target.category).await?;
+        if current.rules != ticket.target.rules
+            || current.rule_revision != ticket.target.rule_revision
+        {
+            return Err("IMPORT_RULES_CHANGED".into());
+        }
+        if current.storage != ticket.target.storage
+            || current.storage_identity != ticket.target.storage_identity
+        {
+            return Err("STORAGE_ROOT_CHANGED".into());
+        }
+        let paths = ticket.paths.clone();
+        let footprint = tokio::task::spawn_blocking(move || {
+            let roots = paths
+                .iter()
+                .map(|path| {
+                    let (entry_path, path, identity, directory) = source_footprint(path)?;
+                    Ok(SelectedRoot {
+                        entry_path,
+                        path,
+                        identity,
+                        directory,
+                    })
+                })
+                .collect::<std::io::Result<Vec<_>>>();
+            match roots {
+                Ok(roots) => Footprint::Roots {
+                    roots,
+                    copy: mode == ImportMode::Copy,
+                },
+                Err(_) => Footprint::Unknown,
+            }
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+        self.publish_footprint(ticket, footprint);
+        scan_for_target(
+            ticket.paths.to_vec(),
+            &current.rules.schema,
+            current.storage,
+            mode,
+            Some(current.storage_identity),
+        )
+        .await
+    }
+
+    fn publish_footprint(&self, ticket: &GestureTicket, footprint: Footprint) {
+        let mut changes = Changes::default();
+        {
+            let mut state = self.app.imports.state.lock().unwrap();
+            if ticket.target.library == self.app.imports.id
+                && let Some(gesture) = state.gestures.get_mut(&ticket.id)
+                && let GestureStage::Validating(stored) = &mut gesture.stage
+            {
+                *stored = footprint;
+                state.arbitrate(&mut changes);
+            }
+        }
+        self.publish(changes);
+    }
+
+    pub fn complete_validation(
+        &self,
+        ticket: GestureTicket,
+        checked: GestureValidation,
+    ) -> Result<BatchId, String> {
+        if ticket.target.library != self.app.imports.id
+            || checked.library != self.app.imports.id
+            || ticket.id != checked.id
+        {
+            return Err("IMPORT_GESTURE_INVALID".into());
+        }
+        let mut changes = Changes::default();
+        let result;
+        {
+            let mut state = self.app.imports.state.lock().unwrap();
+            if !state
+                .gestures
+                .get(&ticket.id)
+                .is_some_and(|gesture| matches!(gesture.stage, GestureStage::Validating(_)))
+            {
+                return Err("IMPORT_GESTURE_SETTLED".into());
+            }
+            let mut gesture = state.gestures.remove(&ticket.id).unwrap();
+            result = checked.result.map(|scans| {
+                let batch = state.ensure_batch(gesture.target.category);
+                let view = state.batch_mut(batch).unwrap();
+                let mut sources = Vec::new();
+                for scan in scans {
+                    view.feedback.extend(
+                        scan.skipped
+                            .into_iter()
+                            .map(|skip| SourceFeedback::Skipped(Arc::new(skip))),
+                    );
+                    sources.extend(scan.candidates);
+                }
+                view.pending_sources += sources.len();
+                changes.changed(view);
+                gesture.stage = GestureStage::Scanned { batch, sources };
+                state.gestures.insert(ticket.id, gesture);
+                batch
+            });
+            state.arbitrate(&mut changes);
+        }
+        self.publish(changes);
+        result
+    }
+
+    pub fn cancel_gesture(&self, ticket: &GestureTicket) -> bool {
+        if ticket.target.library != self.app.imports.id {
+            return false;
+        }
+        let mut changes = Changes::default();
+        {
+            let mut state = self.app.imports.state.lock().unwrap();
+            let Some(gesture) = state.gestures.remove(&ticket.id) else {
+                return false;
+            };
+            if let GestureStage::Scanned { batch, sources } = gesture.stage {
+                let view = state.batch_mut(batch).unwrap();
+                view.pending_sources -= sources.len();
+                changes.changed(view);
+            }
+            state.arbitrate(&mut changes);
+        }
+        self.publish(changes);
+        true
+    }
+
+    pub fn snapshot(&self, batch: BatchId) -> Option<Arc<BatchView>> {
+        self.app
+            .imports
+            .state
+            .lock()
+            .unwrap()
+            .batches
+            .get(&batch)
+            .cloned()
+    }
+
+    pub fn summaries(&self) -> Vec<BatchSummary> {
+        let state = self.app.imports.state.lock().unwrap();
+        let mut out: Vec<_> = state
+            .batches
+            .values()
+            .map(|batch| {
+                let mut summary = BatchSummary {
+                    id: batch.id,
+                    category: batch.category,
+                    version: batch.version,
+                    pending_sources: batch.pending_sources,
+                    analyzing: 0,
+                    ready: 0,
+                    review: 0,
+                    failed: 0,
+                    cancelled: batch.cancelled,
+                };
+                for item in &batch.items {
+                    match item.state {
+                        AnalysisState::Queued | AnalysisState::Analyzing(_) => {
+                            summary.analyzing += 1
+                        }
+                        AnalysisState::Ready => summary.ready += 1,
+                        AnalysisState::Review | AnalysisState::NeedsAnalysis => summary.review += 1,
+                        AnalysisState::Failed => summary.failed += 1,
+                        AnalysisState::Cancelled => {}
+                    }
+                }
+                summary
+            })
+            .collect();
+        out.sort_by_key(|batch| (batch.category, batch.cancelled, batch.id.0));
+        out
+    }
+
+    pub fn staged_cover(&self, attempt: Attempt) -> Option<Arc<StagedCover>> {
+        self.app
+            .imports
+            .state
+            .lock()
+            .unwrap()
+            .covers
+            .get(&attempt)
+            .cloned()
+    }
+
+    pub fn cancel(&self, batch: BatchId) -> bool {
+        let mut changes = Changes::default();
+        {
+            let mut state = self.app.imports.state.lock().unwrap();
+            let Some(view) = state
+                .batches
+                .get(&batch)
+                .filter(|view| !view.cancelled)
+                .cloned()
+            else {
+                return false;
+            };
+            state.by_category.remove(&view.category);
+            state
+                .gestures
+                .retain(|_, gesture| gesture.target.category != view.category);
+            for item in &view.items {
+                item.interrupt.cancel();
+                state.claims.update(&item.source, None);
+                state.covers.remove(&item.attempt);
+            }
+            let view = state.batch_mut(batch).unwrap();
+            view.cancelled = true;
+            view.pending_sources = 0;
+            for row in &mut view.items {
+                let item = Arc::make_mut(row);
+                item.state = AnalysisState::Cancelled;
+            }
+            changes.changed(view);
+            state.arbitrate(&mut changes);
+        }
+        self.publish(changes);
+        true
+    }
+
+    pub fn remove(&self, attempt: Attempt) -> bool {
+        let mut changes = Changes::default();
+        {
+            let mut state = self.app.imports.state.lock().unwrap();
+            let Some(view) = state
+                .batch_mut(attempt.batch)
+                .filter(|view| !view.cancelled)
+            else {
+                return false;
+            };
+            let Some(index) = view.items.iter().position(|row| row.attempt == attempt) else {
+                return false;
+            };
+            let item = view.items.remove(index);
+            item.interrupt.cancel();
+            changes.changed(view);
+            state.claims.update(&item.source, None);
+            state.covers.remove(&item.attempt);
+            state.arbitrate(&mut changes);
+        }
+        self.publish(changes);
+        true
+    }
+
+    pub fn retry(&self, attempt: Attempt) -> Option<Attempt> {
+        let mut changes = Changes::default();
+        let next;
+        {
+            let mut state = self.app.imports.state.lock().unwrap();
+            let view = state
+                .batch_mut(attempt.batch)
+                .filter(|view| !view.cancelled)?;
+            let row = view.items.iter_mut().find(|row| row.attempt == attempt)?;
+            let item = Arc::make_mut(row);
+            item.interrupt.cancel();
+            item.interrupt = CancellationToken::new();
+            item.attempt.revision += 1;
+            item.state = AnalysisState::Queued;
+            item.prepared = None;
+            item.outcomes.clear();
+            item.missing_fields.clear();
+            next = item.attempt;
+            changes.jobs.push(item.job(view.category));
+            changes.changed(view);
+            state.covers.remove(&attempt);
+        }
+        self.publish(changes);
+        Some(next)
+    }
+
+    pub(crate) fn category_rules_changed(&self, category: i64) {
+        self.invalidate_rules(RuleChange::Category(category));
+    }
+
+    pub(crate) fn schema_rules_changed(&self, schema: &str) {
+        self.invalidate_rules(RuleChange::Schema(schema));
+    }
+
+    fn invalidate_rules(&self, change: RuleChange) {
+        let mut changes = Changes::default();
+        {
+            let mut state = self.app.imports.state.lock().unwrap();
+            change.record(&mut state);
+            let mut removed = Vec::new();
+            state.gestures.retain(|_, gesture| {
+                if !change.applies(gesture.target.category, &gesture.target.rules) {
+                    return true;
+                }
+                if let GestureStage::Scanned { batch, sources } = &gesture.stage {
+                    removed.push((*batch, sources.len()));
+                }
+                false
+            });
+            for (batch, count) in removed {
+                let view = state.batch_mut(batch).unwrap();
+                view.pending_sources -= count;
+                changes.changed(view);
+            }
+            let mut stale_covers = Vec::new();
+            for batch in state.batches.values_mut() {
+                if batch.cancelled
+                    || !batch
+                        .items
+                        .iter()
+                        .any(|item| change.applies(batch.category, &item.rules))
+                {
+                    continue;
+                }
+                let view = Arc::make_mut(batch);
+                for row in &mut view.items {
+                    if change.applies(view.category, &row.rules) {
+                        let item = Arc::make_mut(row);
+                        item.interrupt.cancel();
+                        item.state = AnalysisState::NeedsAnalysis;
+                        stale_covers.push(item.attempt);
+                    }
+                }
+                changes.changed(view);
+            }
+            for attempt in stale_covers {
+                state.covers.remove(&attempt);
+            }
+            state.arbitrate(&mut changes);
+        }
+        self.publish(changes);
+    }
+
+    fn publish(&self, changes: Changes) {
+        for (batch, version) in changes.versions {
+            let _ = self
+                .app
+                .emit("import-batch-changed", BatchChanged { batch, version });
+        }
+        for job in changes.jobs {
+            let _ = self.app.queues.batch_import.send(job);
+        }
+    }
+}
+
+impl ServiceState {
+    pub(crate) fn analysis_progress(&self, attempt: Attempt, progress: &str) {
+        self.update_attempt(attempt, None, |item| {
+            item.state = AnalysisState::Analyzing(progress.into());
+        });
+    }
+
+    pub(crate) fn analysis_finished(&self, attempt: Attempt, result: AnalysisResult) {
+        self.update_attempt(attempt, result.cover, |item| {
+            item.state = result.state;
+            item.prepared = result.prepared;
+            item.outcomes = result.outcomes;
+            item.missing_fields = result.missing_fields;
+        });
+    }
+
+    fn update_attempt(
+        &self,
+        attempt: Attempt,
+        cover: Option<StagedCover>,
+        update: impl FnOnce(&mut ItemView),
+    ) {
+        let notification = {
+            let mut state = self.imports.state.lock().unwrap();
+            let Some(view) = state.batch_mut(attempt.batch) else {
+                return;
+            };
+            let Some(row) = view
+                .items
+                .iter_mut()
+                .find(|row| row.accepts_update(attempt))
+            else {
+                return;
+            };
+            update(Arc::make_mut(row));
+            view.version += 1;
+            let notification = BatchChanged {
+                batch: view.id,
+                version: view.version,
+            };
+            if let Some(cover) = cover {
+                state.covers.insert(attempt, Arc::new(cover));
+            }
+            notification
+        };
+        let _ = self.emit("import-batch-changed", notification);
+    }
+}
+
+pub(crate) struct AnalysisResult {
+    pub state: AnalysisState,
+    pub prepared: Option<FilePreparedImport>,
+    pub outcomes: Vec<NodeOutcome>,
+    pub missing_fields: Vec<String>,
+    pub cover: Option<StagedCover>,
+}
+
+#[cfg(test)]
+#[path = "batches_tests.rs"]
+mod tests;

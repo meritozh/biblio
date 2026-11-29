@@ -6,6 +6,7 @@ use tokio::sync::mpsc::UnboundedSender;
 type EventSink = dyn Fn(&'static str, serde_json::Value) + Send + Sync;
 
 pub struct ServiceState {
+    pub(crate) imports: crate::imports::batches::BatchSession,
     pub(crate) config_dir: PathBuf,
     pub(crate) transfer_dir: PathBuf,
     _profile_lock: std::fs::File,
@@ -35,6 +36,7 @@ pub(crate) struct Queues {
     pub delete: UnboundedSender<delete_worker::DeleteJob>,
     pub reencrypt: UnboundedSender<reencrypt_worker::ReencryptJob>,
     pub import: UnboundedSender<import_worker::ImportJob>,
+    pub batch_import: UnboundedSender<crate::imports::batches::AnalysisJob>,
 }
 
 /// Both desktop shells call these services. Workers retain only ServiceState so
@@ -53,6 +55,10 @@ impl Deref for Library {
 }
 
 impl Library {
+    pub fn imports(&self) -> crate::imports::batches::ImportBatches {
+        crate::imports::batches::ImportBatches::new(self.clone())
+    }
+
     pub async fn open(
         config_dir: PathBuf,
         events: impl Fn(&'static str, serde_json::Value) + Send + Sync + 'static,
@@ -76,6 +82,7 @@ impl Library {
         upload_worker::sweep_stale_upload_temps(&transfer_dir);
         let services = Arc::new(ServiceState {
             pool,
+            imports: Default::default(),
             cache_access: Default::default(),
             config_dir,
             transfer_dir,
@@ -86,6 +93,7 @@ impl Library {
         });
         let queues = Arc::new(Queues {
             import: import_worker::spawn(services.clone()),
+            batch_import: import_worker::spawn_batches(services.clone()),
             upload: upload_worker::spawn(services.clone()),
             download: download_worker::spawn(services.clone()),
             delete: delete_worker::spawn(services.clone()),

@@ -65,12 +65,13 @@ impl Phase2Node for DbDuplicateDetectNode {
         let existing_size = std::fs::metadata(&existing_abs)
             .ok()
             .map(|m| m.len() as i64);
-        let new_size = if ctx.file_path.is_dir() {
+        let new_size = if ctx.is_directory() {
             // Folder-to-zip imports have no meaningful "file size"
             // until the archive is produced post-commit. Skip.
             None
         } else {
-            std::fs::metadata(&ctx.file_path)
+            ctx.open_file()
+                .and_then(|file| file.metadata())
                 .ok()
                 .map(|m| m.len() as i64)
         };

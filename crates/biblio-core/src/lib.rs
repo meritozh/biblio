@@ -1,5 +1,6 @@
 pub mod commands;
 pub mod database;
+pub mod imports;
 mod library;
 pub use library::{Library, Services};
 mod path_resolve;

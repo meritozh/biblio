@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::io::Read;
 
 use crate::pipeline::{FileContext, NodeError, Phase1Node, PipelineEnv};
 
@@ -12,8 +12,15 @@ impl Phase1Node for ContentSampleNode {
         "ContentSample"
     }
 
+    fn required(&self) -> bool {
+        true
+    }
+
     fn applies(&self, ctx: &FileContext, env: &PipelineEnv) -> bool {
-        if !env.settings.analyze_content {
+        if !env.llm_config.enabled
+            || !env.settings.analyze_content
+            || !env.enabled_steps.contains("content")
+        {
             return false;
         }
         is_novel_file(&ctx.file_path.to_string_lossy())
@@ -28,7 +35,9 @@ impl Phase1Node for ContentSampleNode {
             .map(|s| s.to_lowercase());
 
         let sample = if mime == "text/plain" || ext_lower.as_deref() == Some("txt") {
-            sample_text_content(&ctx.file_path, 5, 1000)
+            let mut bytes = Vec::new();
+            ctx.open_file()?.read_to_end(&mut bytes)?;
+            decode_to_utf8(&bytes).and_then(|content| sample_from_text(&content, 5, 1000))
         } else {
             None
         };
@@ -63,11 +72,7 @@ pub fn decode_to_utf8(bytes: &[u8]) -> Option<String> {
 /// Pick `num_samples` evenly-spaced chunks of `sample_size` characters from
 /// a string. Pure function — kept generic so future text formats can reuse
 /// the same shape.
-pub fn sample_from_text(
-    content: &str,
-    num_samples: usize,
-    sample_size: usize,
-) -> Option<String> {
+pub fn sample_from_text(content: &str, num_samples: usize, sample_size: usize) -> Option<String> {
     let total_chars: usize = content.chars().count();
     if total_chars == 0 {
         return None;
@@ -98,19 +103,6 @@ pub fn sample_from_text(
     }
 
     Some(result)
-}
-
-/// Read a .txt file, decode to UTF-8, and produce a samples blob shaped
-/// for LLM content classification. Exposed so the cleanup page's
-/// "re-analyze novels with no tags" debug action can re-run the same
-/// sampling the import pipeline uses.
-pub fn sample_text_content(file_path: &Path, num_samples: usize, sample_size: usize) -> Option<String> {
-    let bytes = std::fs::read(file_path).ok()?;
-    if bytes.is_empty() {
-        return None;
-    }
-    let content = decode_to_utf8(&bytes)?;
-    sample_from_text(&content, num_samples, sample_size)
 }
 
 #[cfg(test)]

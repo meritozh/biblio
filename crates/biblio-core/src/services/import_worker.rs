@@ -46,9 +46,7 @@ async fn run(app: Services, mut rx: UnboundedReceiver<ImportJob>) {
         // Honor cancel by draining without processing — but only for the
         // generation that was actually cancelled. A batch enqueued after a
         // cancel claims a higher generation and runs normally.
-        let cancelled = app
-            .cancel
-            .is_cancelled(job.generation);
+        let cancelled = app.cancel.is_cancelled(job.generation);
         if cancelled {
             continue;
         }
@@ -62,8 +60,39 @@ async fn run(app: Services, mut rx: UnboundedReceiver<ImportJob>) {
         )
         .await
         {
-            let _ = app.emit("import-analysis-failed", serde_json::json!({"current_file":job.path,"status":e}));
+            let _ = app.emit(
+                "import-analysis-failed",
+                serde_json::json!({"current_file":job.path,"status":e}),
+            );
             eprintln!("import worker: process_import_path failed: {e}");
         }
     }
+}
+
+/// Scoped analyses have their own bounded worker lane. An unrelated
+/// category can analyze while an earlier model request is still running.
+pub(crate) fn spawn_batches(
+    app: Services,
+) -> UnboundedSender<crate::imports::batches::AnalysisJob> {
+    const CONCURRENT_ANALYSES: usize = 4;
+    let (tx, mut rx) = unbounded_channel();
+    tokio::spawn(async move {
+        let mut running = tokio::task::JoinSet::new();
+        loop {
+            tokio::select! {
+                _ = running.join_next(), if !running.is_empty() => {}
+                job = rx.recv(), if running.len() < CONCURRENT_ANALYSES => {
+                    let Some(job) = job else {
+                        break;
+                    };
+                    let app = app.clone();
+                    running.spawn(async move {
+                        crate::commands::processing::process_batch_attempt(&app, job).await;
+                    });
+                }
+            }
+        }
+        while running.join_next().await.is_some() {}
+    });
+    tx
 }

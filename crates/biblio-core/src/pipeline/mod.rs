@@ -18,6 +18,6 @@ mod types;
 pub use env::{PipelineEnv, PipelineSettings};
 pub use traits::{Phase1Node, Phase2Node};
 pub use types::{
-    ArchiveEntry, Cover, DuplicateAction, DuplicateInfo, ExtractedField, FileContext, NodeError,
-    NodeStatus,
+    ArchiveEntry, Cover, DuplicateAction, DuplicateInfo, ExtractedField, FileContext, InputVariant,
+    NodeError, NodeOutcome, NodeStatus,
 };

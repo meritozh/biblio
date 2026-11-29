@@ -30,7 +30,7 @@ pub use archive_cover::ArchiveFirstImageCoverNode;
 pub use archive_list::ArchiveListImagesNode;
 pub use author_resolve::AuthorResolveNode;
 pub use content_llm::ContentLlmNode;
-pub use content_sample::{decode_to_utf8, sample_from_text, ContentSampleNode};
+pub use content_sample::{ContentSampleNode, decode_to_utf8, sample_from_text};
 pub use cover_candidates_llm::LlmCoverCandidatesNode;
 pub use cover_compress::CoverCompressNode;
 pub use duplicate_detect::DbDuplicateDetectNode;
@@ -153,7 +153,7 @@ pub fn novel_pipeline() -> PipelineBuilder {
 ///
 /// Source-conditional nodes: both `FilenameLlmNode::archive()` and
 /// `FilenameLlmNode::folder()` are listed; their `applies()` gates pick
-/// exactly one per file based on `ctx.file_path.is_dir()`. The other is
+/// exactly one per file based on `ctx.is_directory()`. The other is
 /// recorded as `Skipped`. Cost is one no-op `applies()` check per file.
 /// Rule of thumb: keep using `applies()`-based switching while ≤ 2
 /// nodes differ; split into separate compositions if 3+ diverge.
@@ -161,13 +161,9 @@ pub fn comic_pipeline() -> PipelineBuilder {
     Pipeline::builder()
         // ── Phase 1 — disk / CPU ─────────────────────────────────────
         .add_phase1(MimeDetectNode)
-        // Fallback cover (alphabetical first image) runs first so it
-        // provides a baseline; the Phase-2 vision path may override.
-        .add_phase1(ArchiveFirstImageCoverNode)
-        // Records (basename, archive_index) for every image entry only
-        // when the LLM is enabled — the vision node reads bytes on
-        // demand.
         .add_phase1(ArchiveListImagesNode)
+        // Keep a usable cover even if the optional model steps fail.
+        .add_phase1(ArchiveFirstImageCoverNode)
         // Folder imports often nest as <root>/<author>/<work>.cbz; seed
         // the parent dir name as an author candidate so AuthorResolveNode
         // can match it against the existing author_map.

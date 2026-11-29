@@ -12,14 +12,8 @@ impl Phase1Node for ArchiveFirstImageCoverNode {
     }
 
     fn run(&self, ctx: &mut FileContext, _env: &PipelineEnv) -> Result<(), NodeError> {
-        match pick_first_cover(&ctx.file_path) {
-            Ok(cover) => {
-                ctx.cover = Some(cover);
-                Ok(())
-            }
-            // Archives without images are common (source dumps etc.); treat
-            // as a non-failure so the pipeline keeps going.
-            Err(_) => Ok(()),
-        }
+        let (cover, result) = pick_first_cover(ctx);
+        ctx.cover = cover;
+        result.map_err(NodeError)
     }
 }
