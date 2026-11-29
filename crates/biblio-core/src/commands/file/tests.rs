@@ -1,4 +1,115 @@
 use super::*;
+
+#[tokio::test]
+async fn replacement_rolls_back_failed_details_and_warns_if_old_file_stays() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use create_replace::file_get;
+    use search_lucky_status::file_replace;
+    use std::io::Cursor;
+
+    let profile = tempfile::tempdir().unwrap();
+    let storage = tempfile::tempdir().unwrap();
+    let sources = tempfile::tempdir().unwrap();
+    let library = Library::open(profile.path().to_owned(), |_, _| {})
+        .await
+        .unwrap();
+    let root = storage.path().canonicalize().unwrap();
+    settings::settings_set(
+        library.clone(),
+        "storage_path".into(),
+        root.to_str().unwrap().into(),
+    )
+    .await
+    .unwrap();
+    sqlx::raw_sql(
+        "INSERT INTO categories (id, name, folder_name, schema_slug) VALUES (70, 'Test books', 'books', 'novel');
+         INSERT INTO files (id, path, display_name, category_id, in_storage) VALUES (77, 'previous.txt', 'Previous', 70, 1);
+         INSERT INTO tags (id, name) VALUES (71, 'Test tag');
+         INSERT INTO authors (id, name) VALUES (72, 'Test author');",
+    )
+    .execute(&library.pool)
+    .await
+    .unwrap();
+    let previous = root.join("previous.txt");
+    // A directory at the old file's path makes removal fail on any platform.
+    fs::create_dir(&previous).unwrap();
+    let source = sources.path().join("incoming.txt");
+    fs::write(&source, b"replacement text").unwrap();
+    let source_path = source.to_str().unwrap().to_owned();
+    let mut cover = Cursor::new(Vec::new());
+    image::RgbImage::from_pixel(16, 12, image::Rgb([255, 0, 0]))
+        .write_to(&mut cover, image::ImageFormat::Png)
+        .unwrap();
+    let cover = cover.into_inner();
+    let publisher = || MetadataInput {
+        key: "publisher".into(),
+        value: "Test press".into(),
+        data_type: None,
+    };
+    let replace = |metadata| {
+        file_replace(
+            library.clone(),
+            77,
+            source_path.clone(),
+            "Incoming".into(),
+            Some(70),
+            Some(vec![71]),
+            Some(vec![72]),
+            Some(metadata),
+            Some("Complete".into()),
+            Some(true),
+            Some(cover.clone()),
+            Some("image/png".into()),
+            None,
+        )
+    };
+
+    assert!(replace(vec![publisher(), publisher()]).await.is_err());
+    let file_ids: Vec<i64> = sqlx::query_scalar("SELECT id FROM files")
+        .fetch_all(&library.pool)
+        .await
+        .unwrap();
+    assert_eq!(file_ids, [77]);
+    assert!(previous.is_dir());
+    assert_eq!(fs::read(&source).unwrap(), b"replacement text");
+    let destination = root.join("books");
+    assert!(!destination.exists() || fs::read_dir(&destination).unwrap().next().is_none());
+
+    let imported = replace(vec![publisher()]).await.unwrap();
+    assert_ne!(imported.id, 77);
+    assert!(imported.warning.unwrap().starts_with(&format!(
+        "Imported replacement #{}; remove previous file #77 separately:",
+        imported.id
+    )));
+    let old = file_get(library.clone(), 77).await.unwrap();
+    assert_eq!(old.display_name, "Previous");
+    assert!(previous.is_dir());
+    let new = file_get(library.clone(), imported.id).await.unwrap();
+    assert_eq!(new.display_name, "Incoming");
+    assert_eq!(new.category_id, Some(70));
+    assert_eq!(new.original_path.as_deref(), Some(source_path.as_str()));
+    assert_eq!(new.progress.as_deref(), Some("Complete"));
+    assert!(new.is_favorite);
+    assert_eq!(new.authors.iter().map(|a| a.id).collect::<Vec<_>>(), [72]);
+    assert_eq!(new.tags.iter().map(|t| t.id).collect::<Vec<_>>(), [71]);
+    assert_eq!(new.metadata.len(), 1);
+    let saved_publisher = &new.metadata[0];
+    assert_eq!(saved_publisher.key, "publisher");
+    assert_eq!(saved_publisher.value, "Test press");
+    assert_eq!(saved_publisher.data_type, "text");
+    assert_eq!(fs::read(new.path).unwrap(), b"replacement text");
+    assert!(!source.exists());
+    let saved_cover = crate::commands::cover::cover_get(library, imported.id)
+        .await
+        .unwrap();
+    assert_eq!(saved_cover.mime_type, "image/jpeg");
+    let cover_bytes = STANDARD.decode(saved_cover.data).unwrap();
+    let cover = image::load_from_memory(&cover_bytes).unwrap().to_rgb8();
+    assert_eq!(cover.dimensions(), (16, 12));
+    let [red, green, blue] = cover[(0, 0)].0;
+    assert!(red > 225 && green < 30 && blue < 30);
+}
+
 #[cfg(test)]
 mod filename_tests {
     use super::*;

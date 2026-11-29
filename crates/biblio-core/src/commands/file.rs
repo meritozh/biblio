@@ -24,7 +24,7 @@ mod tests;
 pub(crate) use create_replace::rename_file_to_match_metadata;
 pub use query_filter::FilterCondition;
 
-use create_replace::{FileCreateResponse, file_create, move_file_to_category_folder};
+use create_replace::move_file_to_category_folder;
 use delete_move::file_move_category;
 use listing::{FileListResponse, hydrate_file_items};
 use query_filter::{build_filter_sql, custom_sort_clause, order_by_clause};

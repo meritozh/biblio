@@ -1,4 +1,6 @@
 use super::*;
+pub use super::create_replace::file_replace;
+
 /// Minimum query length, in Unicode characters, for an FTS5 trigram lookup.
 /// Trigram only indexes 3-character windows, so anything shorter has no
 /// indexed term to match.
@@ -350,34 +352,4 @@ pub struct FileStatusUpdate {
 #[derive(Serialize)]
 pub struct FileCheckStatusResponse {
     pub updated: Vec<FileStatusUpdate>,
-}
-
-pub async fn file_replace(
-    app: Library,
-    existing_file_id: i64,
-    path: String,
-    display_name: String,
-    category_id: Option<i64>,
-    tag_ids: Option<Vec<i64>>,
-    author_ids: Option<Vec<i64>>,
-    metadata: Option<Vec<MetadataInput>>,
-    progress: Option<String>,
-    is_favorite: Option<bool>,
-    cover_data: Option<Vec<u8>>,
-    cover_mime_type: Option<String>,
-    staged_cover_path: Option<String>,
-) -> Result<FileCreateResponse, String> {
-    // Commit the new copy before retiring the old one. A validation, copy,
-    // cover or database error must leave the curated library entry intact.
-    let mut created = file_create(
-        app.clone(), path, display_name, category_id, tag_ids, author_ids,
-        metadata, progress, is_favorite, cover_data, cover_mime_type, staged_cover_path,
-    ).await?;
-    if let Err(error) = super::delete_move::file_delete(app, existing_file_id).await {
-        created.warning = Some(format!(
-            "Imported replacement #{}; remove previous file #{} separately: {}",
-            created.id, existing_file_id, error
-        ));
-    }
-    Ok(created)
 }

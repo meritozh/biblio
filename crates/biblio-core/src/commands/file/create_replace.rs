@@ -306,74 +306,24 @@ pub async fn file_create(
         None => None,
     };
 
-    // All row writes (parent + tags + authors + metadata + cover) go through
-    // one transaction so a mid-sequence failure rolls back to nothing rather
-    // than leaving a row with partial children.
-    let insert_result: Result<i64, String> = async move {
+    let insert_result: Result<i64, String> = async {
         let mut tx = pool.begin().await.map_err(|e| e.to_string())?;
-
-        let result = sqlx::query(
-            "INSERT INTO files (path, display_name, category_id, in_storage, original_path, file_status, progress, is_favorite) VALUES (?, ?, ?, 1, ?, 'available', ?, ?)"
+        let file_id = insert_file_record(
+            &mut tx,
+            NewFileRecord {
+                stored_path: &stored_path,
+                display_name: &validated_name,
+                category_id: cat_id,
+                source_path: &path,
+                progress: progress.as_deref(),
+                is_favorite: is_favorite.unwrap_or(false),
+                tag_ids: tag_ids.as_deref().unwrap_or_default(),
+                author_ids: author_ids.as_deref().unwrap_or_default(),
+                metadata: metadata.as_deref().unwrap_or_default(),
+                jpeg_cover: compressed_cover.as_deref(),
+            },
         )
-        .bind(&stored_path)
-        .bind(&validated_name)
-        .bind(category_id)
-        .bind(&path)  // original_path is the source path
-        .bind(&progress)
-        .bind(is_favorite.unwrap_or(false))
-        .execute(&mut *tx)
-        .await
-        .map_err(|e| e.to_string())?;
-
-        let file_id = result.last_insert_rowid();
-
-        if let Some(tags) = tag_ids {
-            for tag_id in tags {
-                sqlx::query("INSERT INTO file_tags (file_id, tag_id) VALUES (?, ?)")
-                    .bind(file_id)
-                    .bind(tag_id)
-                    .execute(&mut *tx)
-                    .await
-                    .map_err(|e| e.to_string())?;
-            }
-        }
-
-        if let Some(authors) = author_ids {
-            for author_id in authors {
-                sqlx::query("INSERT INTO file_authors (file_id, author_id) VALUES (?, ?)")
-                    .bind(file_id)
-                    .bind(author_id)
-                    .execute(&mut *tx)
-                    .await
-                    .map_err(|e| e.to_string())?;
-            }
-        }
-
-        if let Some(meta) = metadata {
-            for m in meta {
-                sqlx::query("INSERT INTO metadata (file_id, key, value, data_type) VALUES (?, ?, ?, ?)")
-                    .bind(file_id)
-                    .bind(&m.key)
-                    .bind(&m.value)
-                    .bind(m.data_type.unwrap_or_else(|| "text".to_string()))
-                    .execute(&mut *tx)
-                    .await
-                    .map_err(|e| e.to_string())?;
-            }
-        }
-
-        if let Some(compressed) = &compressed_cover {
-            sqlx::query(
-                "INSERT OR REPLACE INTO covers (file_id, data, mime_type) VALUES (?, ?, ?)"
-            )
-            .bind(file_id)
-            .bind(compressed)
-            .bind("image/jpeg")
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| format!("Failed to save cover: {e}"))?;
-        }
-
+        .await?;
         tx.commit().await.map_err(|e| e.to_string())?;
         Ok(file_id)
     }
@@ -403,6 +353,122 @@ pub async fn file_create(
 
     if let Some(path) = staged_cover_path { app.covers.take(&path); }
     Ok(FileCreateResponse { id: file_id, warning: None })
+}
+
+pub(super) struct NewFileRecord<'a> {
+    pub(super) stored_path: &'a str,
+    pub(super) display_name: &'a str,
+    pub(super) category_id: i64,
+    pub(super) source_path: &'a str,
+    pub(super) progress: Option<&'a str>,
+    pub(super) is_favorite: bool,
+    pub(super) tag_ids: &'a [i64],
+    pub(super) author_ids: &'a [i64],
+    pub(super) metadata: &'a [MetadataInput],
+    pub(super) jpeg_cover: Option<&'a [u8]>,
+}
+
+/// Write the file and its details together in the caller's transaction.
+pub(super) async fn insert_file_record(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    record: NewFileRecord<'_>,
+) -> Result<i64, String> {
+    let result = sqlx::query(
+        "INSERT INTO files (path, display_name, category_id, in_storage, original_path, file_status, progress, is_favorite) VALUES (?, ?, ?, 1, ?, 'available', ?, ?)",
+    )
+    .bind(record.stored_path)
+    .bind(record.display_name)
+    .bind(record.category_id)
+    .bind(record.source_path)
+    .bind(record.progress)
+    .bind(record.is_favorite)
+    .execute(&mut **tx)
+    .await
+    .map_err(|e| e.to_string())?;
+
+    let file_id = result.last_insert_rowid();
+
+    for tag_id in record.tag_ids {
+        sqlx::query("INSERT INTO file_tags (file_id, tag_id) VALUES (?, ?)")
+            .bind(file_id)
+            .bind(tag_id)
+            .execute(&mut **tx)
+            .await
+            .map_err(|e| e.to_string())?;
+    }
+
+    for author_id in record.author_ids {
+        sqlx::query("INSERT INTO file_authors (file_id, author_id) VALUES (?, ?)")
+            .bind(file_id)
+            .bind(author_id)
+            .execute(&mut **tx)
+            .await
+            .map_err(|e| e.to_string())?;
+    }
+
+    for metadata in record.metadata {
+        sqlx::query("INSERT INTO metadata (file_id, key, value, data_type) VALUES (?, ?, ?, ?)")
+            .bind(file_id)
+            .bind(&metadata.key)
+            .bind(&metadata.value)
+            .bind(metadata.data_type.as_deref().unwrap_or("text"))
+            .execute(&mut **tx)
+            .await
+            .map_err(|e| e.to_string())?;
+    }
+
+    if let Some(cover) = record.jpeg_cover {
+        sqlx::query("INSERT OR REPLACE INTO covers (file_id, data, mime_type) VALUES (?, ?, ?)")
+            .bind(file_id)
+            .bind(cover)
+            .bind("image/jpeg")
+            .execute(&mut **tx)
+            .await
+            .map_err(|e| format!("Failed to save cover: {e}"))?;
+    }
+
+    Ok(file_id)
+}
+
+pub async fn file_replace(
+    app: Library,
+    existing_file_id: i64,
+    path: String,
+    display_name: String,
+    category_id: Option<i64>,
+    tag_ids: Option<Vec<i64>>,
+    author_ids: Option<Vec<i64>>,
+    metadata: Option<Vec<MetadataInput>>,
+    progress: Option<String>,
+    is_favorite: Option<bool>,
+    cover_data: Option<Vec<u8>>,
+    cover_mime_type: Option<String>,
+    staged_cover_path: Option<String>,
+) -> Result<FileCreateResponse, String> {
+    // Commit the new copy before retiring the old one. A validation, copy,
+    // cover or database error must leave the curated library entry intact.
+    let mut created = file_create(
+        app.clone(),
+        path,
+        display_name,
+        category_id,
+        tag_ids,
+        author_ids,
+        metadata,
+        progress,
+        is_favorite,
+        cover_data,
+        cover_mime_type,
+        staged_cover_path,
+    )
+    .await?;
+    if let Err(error) = super::delete_move::file_delete(app, existing_file_id).await {
+        created.warning = Some(format!(
+            "Imported replacement #{}; remove previous file #{} separately: {}",
+            created.id, existing_file_id, error
+        ));
+    }
+    Ok(created)
 }
 
 /// Rename a file on disk to match current metadata, updating DB atomically.
