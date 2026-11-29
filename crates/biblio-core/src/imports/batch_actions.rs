@@ -501,6 +501,7 @@ impl ImportBatches {
                     Arc::make_mut(row).state = AnalysisState::AwaitingWrite;
                 }
             }
+            batch.submitting = true;
             changes.changed(batch);
             state
                 .active_confirmations
@@ -560,6 +561,7 @@ impl ImportBatches {
                         row.issue = None;
                     }
                     Err(reason) => {
+                        row.submission = Some(confirmation.scope);
                         row.state = if batch.cancelled {
                             AnalysisState::Cancelled
                         } else {
@@ -585,6 +587,7 @@ impl ImportBatches {
         {
             let mut state = self.app.imports.state.lock().unwrap();
             if let Some(batch) = state.batch_mut(confirmation.batch) {
+                batch.submitting = false;
                 if let Some(reason) = normalization {
                     for row in &mut batch.items {
                         if receipts.iter().any(|receipt| matches!(&row.state, AnalysisState::Imported(result) if result.attempt == receipt.attempt)) {

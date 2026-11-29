@@ -1,7 +1,9 @@
 pub(crate) mod entry;
+pub(crate) mod recovery;
+pub(crate) mod results;
 mod review;
 
-use std::sync::Arc;
+use std::{collections::HashMap, sync::Arc};
 
 use crate::{
     app::{App, Page, run_service},
@@ -24,14 +26,7 @@ use nsh_core::prelude::*;
 
 pub fn screen(app: App) -> AnyElement {
     let entry = app.import_entry;
-    let batches = app.db().imports();
-    let batch_id = computed(move || {
-        entry.changes.get();
-        let category = app.category.get()?;
-        batches
-            .active_batch(category)
-            .or_else(|| entry.last_batches.with(|map| map.get(&category).copied()))
-    });
+    let batch_id = computed(move || entry.batch(app));
     let batches = app.db().imports();
     let snapshot = signal_with(None::<Arc<BatchView>>, SignalEquals::Never);
     effect(move || {
@@ -43,6 +38,11 @@ pub fn screen(app: App) -> AnyElement {
             _ => true,
         });
         if changed {
+            if let Some(batch) = &next
+                && !batch.submitting
+            {
+                batches.mark_batch_viewed(batch.id);
+            }
             snapshot.set(next);
         }
     });
@@ -50,17 +50,15 @@ pub fn screen(app: App) -> AnyElement {
         app.revision.get();
         category_list(app.db())
     });
-    let picker = dynamic(move || {
-        let Some(data) = categories.get() else {
-            return caption("Loading categories…").into_element();
-        };
-        let categories = match data.as_ref() {
+    let choices = computed(move || {
+        let result = categories.get()?;
+        let categories = match result.as_ref() {
             Ok(categories) => categories,
-            Err(e) => return notice(e).into_element(),
+            Err(e) => return Some(Err(e.clone())),
         };
         entry.changes.get();
         let batches = app.db().imports().summaries();
-        let choices = categories
+        Some(Ok(categories
             .iter()
             .map(|category| {
                 let pending = batches
@@ -73,30 +71,37 @@ pub fn screen(app: App) -> AnyElement {
                             + batch.analyzing
                             + batch.ready
                             + batch.review
+                            + batch.failed
                             + batch.writing
                     })
                     .sum::<usize>();
                 let name = if pending > 0 {
                     format!("{} · {pending} pending", category.name)
                 } else {
-                    category.name.clone()
+                    format!("{} · 0 pending", category.name)
                 };
                 (category.id.to_string(), name)
             })
-            .collect();
+            .collect::<Vec<_>>()))
+    });
+    let picker = dynamic(move || {
+        let Some(choices) = choices.get() else {
+            return caption("Loading categories…").into_element();
+        };
+        let choices = match choices {
+            Ok(choices) => choices,
+            Err(error) => return notice(error).into_element(),
+        };
         setting(
             "Category",
             Some("Sources are analyzed with this category's schema."),
             select(
                 "Import category",
                 choices,
-                move || app.category.get().map(|id| id.to_string()),
+                move || entry.category.get().map(|id| id.to_string()),
                 move |id| {
                     if let Ok(id) = id.parse() {
-                        app.import_entry.next_intent();
-                        app.import_entry.error.set(String::new());
-                        app.import_entry.checking.set(false);
-                        app.category.set(Some(id));
+                        entry::choose_batch(app, id, None);
                     }
                 },
             ),
@@ -166,50 +171,6 @@ pub fn screen(app: App) -> AnyElement {
         })
     });
 
-    let completed = computed(move || {
-        let batch = snapshot.get()?;
-        let mut count = 0;
-        let mut ordinary = batch.feedback.is_empty();
-        if batch.finished {
-            for row in &batch.items {
-                match &row.state {
-                    AnalysisState::Imported(receipt) => {
-                        count += 1;
-                        ordinary &= receipt.warning.is_none()
-                            && receipt.source_retained.is_none()
-                            && row.submission == Some(SubmitScope::Ordinary)
-                            && row.issue.is_none();
-                    }
-                    _ => ordinary = false,
-                }
-            }
-        }
-        Some((batch.id, batch.category, count, ordinary))
-    });
-    let seen = stored(None);
-    effect(move || {
-        let Some((batch, category, count, ordinary)) = completed.get() else {
-            return;
-        };
-        let previous = seen.with(|last| last.replace((batch, count)));
-        if count == 0 || previous != Some((batch, 0)) {
-            return;
-        }
-        untracked(|| {
-            app.message.set(if count == 1 {
-                "Imported".into()
-            } else {
-                format!("Imported {count} files")
-            });
-            if ordinary
-                && app.page.get_untracked() == Page::Import
-                && app.category.get_untracked() == Some(category)
-            {
-                app.open_shelf(Some(category));
-            }
-        });
-    });
-
     let dragging = signal(false);
     let drop_area = view()
         .items_center()
@@ -247,31 +208,39 @@ pub fn screen(app: App) -> AnyElement {
             )));
         }
         let batch_id = batch.id;
+        let mut names = HashMap::new();
+        for item in &batch.items {
+            *names.entry(item.source.path().file_name()).or_insert(0) += 1;
+        }
         for item in &batch.items {
             let id = item.attempt.item;
-            let name = item
-                .source
-                .path()
-                .file_name()
-                .unwrap_or_default()
-                .to_string_lossy();
+            let filename = item.source.path().file_name();
+            let name = filename.unwrap_or_default().to_string_lossy();
             let status = row_status(item);
-            let path = item.source.path().display().to_string();
+            let title = format!("{name} · {status}");
+            let show_path = names[&filename] > 1
+                || matches!(&item.state, AnalysisState::Imported(receipt)
+                    if receipt.source_retained.is_some());
+            let path = show_path.then(|| item.source.path().display().to_string());
+            let accessible_name = match &path {
+                Some(path) => format!("{title} · {path}"),
+                None => title.clone(),
+            };
             rows = rows.child(
-                row()
+                wrap()
                     .gap_2()
+                    .items_center()
                     .child(
-                        control(
-                            format!("{name} · {status}"),
-                            Variant::Ghost,
-                            ButtonSize::Md,
-                            None,
-                            move || {
-                                entry.selected.update(|selected| {
-                                    selected.insert(batch_id, id);
-                                });
-                            },
-                        )
+                        control(title, Variant::Ghost, ButtonSize::Md, None, move || {
+                            entry.selected.update(|selected| {
+                                selected.insert(batch_id, id);
+                            });
+                        })
+                        .accessibility_label(accessible_name)
+                        .max_w(move || {
+                            let rail = if compact() { px(0.) } else { px(232.) };
+                            (window().width - rail - inset() - inset()).min(px(760.))
+                        })
                         .selected(move || current.get() == Some(id))
                         .bg(move || {
                             if current.get() == Some(id) {
@@ -281,20 +250,26 @@ pub fn screen(app: App) -> AnyElement {
                             }
                         }),
                     )
-                    .child(caption(path).selectable(true).number_of_lines(1).flex_1())
                     .child(when(move || current.get() == Some(id), {
                         let batch = batch.id;
                         let state = item.state.clone();
                         move || {
-                            let mut buttons = row().gap_2();
+                            let mut buttons = wrap().gap_2();
                             if matches!(state, AnalysisState::NeedsAnalysis | AnalysisState::Failed)
                             {
                                 buttons = buttons.child(small("Re-analyze", move || {
                                     batch_action(app, batch, BatchAction::Reanalyze(id));
                                 }));
                             }
-                            if !matches!(state, AnalysisState::Imported(_) | AnalysisState::Writing)
-                            {
+                            if matches!(
+                                state,
+                                AnalysisState::Failed
+                                    | AnalysisState::NeedsAnalysis
+                                    | AnalysisState::Ready
+                                    | AnalysisState::Review
+                                    | AnalysisState::Queued
+                                    | AnalysisState::Analyzing(_)
+                            ) {
                                 buttons = buttons.child(small("Remove source", move || {
                                     batch_action(app, batch, BatchAction::Remove(id));
                                 }));
@@ -303,6 +278,26 @@ pub fn screen(app: App) -> AnyElement {
                         }
                     })),
             );
+            if let Some(path) = path {
+                rows = rows.child(caption(path).selectable(true));
+            }
+            if let AnalysisState::Imported(receipt) = &item.state {
+                if let Some(reason) = &receipt.source_retained {
+                    rows = rows.child(notice(reason.clone()));
+                }
+                if let Some(warning) = &receipt.warning {
+                    rows = rows.child(notice(warning.clone()));
+                }
+            }
+            if matches!(item.state, AnalysisState::Failed) {
+                for outcome in &item.outcomes {
+                    if let biblio_core::imports::batches::NodeStatus::Blocking(reason) =
+                        &outcome.status
+                    {
+                        rows = rows.child(caption(format!("{} · {reason}", outcome.step)));
+                    }
+                }
+            }
             if let Some(issue) = &item.issue {
                 rows = rows.child(caption(issue.clone()));
             }
@@ -316,18 +311,32 @@ pub fn screen(app: App) -> AnyElement {
                         skip_reason(&skip.reason)
                     )))
                 }
-                SourceFeedback::Held { path, category, .. } => {
-                    let category = categories
+                SourceFeedback::Held {
+                    path,
+                    batch,
+                    category,
+                } => {
+                    let name = categories
                         .get()
                         .as_deref()
                         .and_then(|data| data.as_ref().ok())
                         .and_then(|list| list.iter().find(|c| c.id == *category))
                         .map(|c| c.name.clone())
                         .unwrap_or_else(|| category.to_string());
-                    rows = rows.child(notice(format!(
-                        "{} · Already in the {category} batch",
+                    let mut feedback = view().gap_1().child(notice(format!(
+                        "{} · Already in the {name} batch",
                         path.display()
                     )));
+                    let (id, owner) = (*batch, *category);
+                    if app.db().imports().snapshot(id).is_some() {
+                        feedback = feedback.child(
+                            small("View batch", move || {
+                                entry::choose_batch(app, owner, Some(id));
+                            })
+                            .accessibility_label(format!("View batch · {name}")),
+                        );
+                    }
+                    rows = rows.child(feedback);
                 }
             }
         }
@@ -336,7 +345,7 @@ pub fn screen(app: App) -> AnyElement {
     let write_destination = app.resource(move || {
         app.revision.get();
         let db = app.db();
-        let category = app.category.get();
+        let category = entry.category.get();
         async move {
             match category {
                 Some(category) => manual_import::target(&db, category).await.map(Some),
@@ -356,7 +365,7 @@ pub fn screen(app: App) -> AnyElement {
             return view().into_element();
         };
         match result.as_ref() {
-            Ok(Some(target)) if Some(target.category_id) == app.category.get() => view()
+            Ok(Some(target)) if Some(target.category_id) == entry.category.get() => view()
                 .gap_1()
                 .child(label(target.category_name.clone()))
                 .child(caption(target.directory.display().to_string()).selectable(true))
@@ -366,35 +375,78 @@ pub fn screen(app: App) -> AnyElement {
             Err(error) => notice(error).into_element(),
         }
     });
-    let controls = dynamic(move || {
-        let Some(batch) = snapshot.get() else {
-            return view().into_element();
-        };
-        if batch.finished || batch.cancelled {
-            return view().into_element();
-        }
-        let id = batch.id;
+    let controls_state = computed(move || {
+        let batch = snapshot.get()?;
         let count = batch
             .items
             .iter()
             .filter(|item| item.state == AnalysisState::Ready)
-            .count() as i64;
+            .count();
+        let writing = batch
+            .items
+            .iter()
+            .filter(|item| item.state == AnalysisState::Writing)
+            .count();
+        let imported = batch
+            .items
+            .iter()
+            .filter(|item| matches!(item.state, AnalysisState::Imported(_)))
+            .count();
+        Some((
+            batch.id,
+            batch.category,
+            count,
+            writing,
+            imported,
+            batch.submitting,
+            batch.cancelled,
+            batch.can_dismiss(),
+        ))
+    });
+    let controls = dynamic(move || {
+        let Some((id, category, count, writing, imported, submitting, cancelled, can_dismiss)) =
+            controls_state.get()
+        else {
+            return view().into_element();
+        };
         let mut actions = wrap().gap_2();
-        if count > 0 {
-            actions = actions.child(primary(
-                format!("Import {}", counted(count, "file", "files")),
-                move || confirmation.prepare(app, id, SubmitScope::Ordinary),
-            ));
+        if imported > 0 {
+            actions = actions.child(small("View shelf", move || app.open_shelf(Some(category))));
         }
-        actions
-            .child(confirm(
-                "Discard import batch",
-                "Discard this import batch?",
-                "Analysis and any imports that have not started will stop.",
-                false,
-                move || batch_action(app, id, BatchAction::Discard),
-            ))
-            .into_element()
+        if cancelled && can_dismiss {
+            actions = actions.child(caption("Batch discarded"));
+        }
+        if can_dismiss {
+            return actions
+                .child(small("Close batch result", move || {
+                    if app.db().imports().dismiss_batch(id) {
+                        entry.changes.update(|n| *n += 1);
+                    }
+                }))
+                .into_element();
+        }
+        if submitting || cancelled {
+            actions = actions.child(label(if cancelled && writing > 0 {
+                format!("Batch discarded · {writing} still writing")
+            } else if cancelled {
+                "Batch discarded · stopping remaining work".into()
+            } else {
+                "Importing…".into()
+            }));
+        } else if count > 0 {
+            let focus = element_ref();
+            actions = actions.child(
+                primary(
+                    format!("Import {}", counted(count as i64, "file", "files")),
+                    move || confirmation.prepare(app, id, SubmitScope::Ordinary, focus),
+                )
+                .element_ref(&focus),
+            );
+        }
+        if cancelled {
+            return actions.into_element();
+        }
+        actions.child(discard_button(app, id)).into_element()
     });
     let header = page_header(
         Icon::Import,
@@ -407,7 +459,7 @@ pub fn screen(app: App) -> AnyElement {
             })
             .into_element(),
         ),
-        None,
+        Some(small("Back to shelf", move || app.navigate(Page::Library)).into_element()),
     );
     page(
         header,
@@ -455,6 +507,9 @@ fn row_status(item: &ItemView) -> &str {
         AnalysisState::Transferring => "Checking target category",
         AnalysisState::AwaitingWrite => "Waiting to import",
         AnalysisState::Writing => "Importing",
+        AnalysisState::Imported(receipt) if receipt.source_retained.is_some() => {
+            "Imported · source retained"
+        }
         AnalysisState::Imported(_) => "Imported",
         AnalysisState::Cancelled => "Cancelled",
         AnalysisState::Skipped => "Skipped",
@@ -481,11 +536,74 @@ fn batch_action(app: App, batch: BatchId, action: BatchAction) {
     let task = run_service(async move { imports.action(batch, action).await });
     app.owner.run(|| {
         spawn(async move {
-            if let Ok(Err(error)) = task.await {
+            if let Ok(Err(error)) = task.await
+                && app.page.get_untracked() == Page::Import
+                && untracked(|| app.import_entry.batch(app)) == Some(batch)
+            {
                 app.import_entry.error.set(error);
             }
         })
     });
+}
+
+fn discard_button(app: App, batch: BatchId) -> nsh_base::ButtonElement {
+    let focus = element_ref();
+    button("Discard batch…", move || {
+        let Some(batch) = app.db().imports().snapshot(batch) else {
+            return;
+        };
+        let mut writing = Vec::new();
+        let mut stoppable = 0;
+        for item in &batch.items {
+            match item.state {
+                AnalysisState::Writing => writing.push(
+                    item.source
+                        .path()
+                        .file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy(),
+                ),
+                AnalysisState::Imported(_) | AnalysisState::Skipped | AnalysisState::Cancelled => {}
+                _ => stoppable += 1,
+            }
+        }
+        let mut description = format!(
+            "{} can still be stopped.",
+            counted(stoppable, "file", "files"),
+        );
+        if batch.pending_sources != 0 {
+            description.push_str(&format!(
+                " {} still scanning will stop.",
+                counted(batch.pending_sources as i64, "source", "sources")
+            ));
+        }
+        if !writing.is_empty() {
+            description.push_str(&format!(
+                "\n\n{} already writing will finish in this batch.\n{}",
+                counted(writing.len() as i64, "file", "files"),
+                writing.join("\n"),
+            ));
+        }
+        let id = batch.id;
+        let answer = nsh_base::alert_dialog()
+            .title("Discard this import batch?")
+            .description(description)
+            .cancel("cancel", "Cancel")
+            .action("discard", "Discard batch")
+            .close_on_escape(true)
+            .show();
+        spawn(async move {
+            if answer
+                .await
+                .is_ok_and(|r| r.action.as_deref() == Some("discard"))
+            {
+                batch_action(app, id, BatchAction::Discard);
+            } else {
+                focus.focus();
+            }
+        });
+    })
+    .element_ref(&focus)
 }
 
 #[derive(Clone, Copy)]
@@ -493,6 +611,7 @@ struct ConfirmImport {
     opened: Signal<bool>,
     busy: Signal<bool>,
     frozen: Stored<Option<Confirmation>>,
+    opener: Stored<Option<ElementRef>>,
     owner: Owner,
 }
 
@@ -502,11 +621,12 @@ impl ConfirmImport {
             opened: signal(false),
             busy: signal(false),
             frozen: stored(None),
+            opener: stored(None),
             owner: Owner::current(),
         }
     }
 
-    fn prepare(self, app: App, batch: BatchId, scope: SubmitScope) {
+    fn prepare(self, app: App, batch: BatchId, scope: SubmitScope, focus: ElementRef) {
         if self.busy.get_untracked() {
             return;
         }
@@ -526,6 +646,7 @@ impl ConfirmImport {
                 }
                 match result {
                     Ok(confirmation) => {
+                        self.opener.with(|opener| *opener = Some(focus));
                         self.frozen.with(|frozen| *frozen = Some(confirmation));
                         self.opened.set(true);
                     }
@@ -536,6 +657,13 @@ impl ConfirmImport {
     }
 
     fn dialog(self, app: App) -> AnyElement {
+        effect(move || {
+            if !self.opened.get()
+                && let Some(opener) = self.opener.with(Option::take)
+            {
+                opener.focus();
+            }
+        });
         modal(
             self.opened,
             || "Confirm import".into(),
@@ -544,6 +672,14 @@ impl ConfirmImport {
                 let Some(confirmation) = self.frozen.with(|frozen| frozen.clone()) else {
                     return view().into_element();
                 };
+                on_key_with(
+                    "escape",
+                    KeyOptions {
+                        when: nsh_core::keymap::When::Always,
+                        ..Default::default()
+                    },
+                    move |_| self.opened.set(false),
+                );
                 let target = confirmation.target();
                 let mode = import_mode(target.mode);
                 let mut titles = view().gap_1();
@@ -552,6 +688,10 @@ impl ConfirmImport {
                 }
                 let batch = confirmation.batch();
                 let scope = confirmation.scope();
+                let cancel = element_ref();
+                spawn(async move {
+                    cancel.focus();
+                });
                 view().gap_4()
                 .child(subheading(format!(
                     "{} into {}",
@@ -562,11 +702,11 @@ impl ConfirmImport {
                 .child(label(mode))
                 .child(when(
                     move || matches!(scope, SubmitScope::Reviewed(_, biblio_core::imports::batches::ReviewAction::Replace(_))),
-                    move || notice("The existing library record keeps its place and its file is replaced."),
+                    move || notice("The new book inherits the existing book's metadata. The previous book is removed after the new one is recorded."),
                 ))
                 .child(scroll().max_h(px(200.)).child(titles))
-                .child(row().justify_end().gap_2()
-                    .child(button("Cancel", move || self.opened.set(false)))
+                .child(wrap().justify_end().gap_2()
+                    .child(button("Cancel", move || self.opened.set(false)).element_ref(&cancel))
                     .child(primary("Confirm import", move || {
                         if self.busy.get_untracked() {
                             return;
@@ -574,6 +714,9 @@ impl ConfirmImport {
                         self.busy.set(true);
                         let imports = app.db().imports();
                         let confirmation = confirmation.clone();
+                        let entry = app.import_entry;
+                        let intent = entry.sequence.with(|serial| *serial);
+                        entry.submitted.with(|submissions| submissions.insert(batch, intent));
                         let task = run_service(async move { imports.submit(confirmation).await });
                         self.owner.run(|| spawn(async move {
                             let result = task.await;
@@ -581,8 +724,11 @@ impl ConfirmImport {
                             match result {
                                 Ok(Ok(_)) => self.opened.set(false),
                                 Ok(Err(e)) if e == "IMPORT_TARGET_CHANGED" => {
+                                    let focus = self.opener.with(Option::take);
                                     self.opened.set(false);
-                                    self.prepare(app, batch, scope);
+                                    if let Some(focus) = focus {
+                                        self.prepare(app, batch, scope, focus);
+                                    }
                                 }
                                 Ok(Err(e)) => {
                                     self.opened.set(false);

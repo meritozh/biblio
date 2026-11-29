@@ -124,11 +124,22 @@ pub struct BatchView {
     pub pending_sources: usize,
     pub cancelled: bool,
     pub finished: bool,
+    pub submitting: bool,
     pub items: Vec<Arc<ItemView>>,
     pub feedback: Vec<SourceFeedback>,
 }
 
-#[derive(Debug, Clone)]
+impl BatchView {
+    pub fn can_dismiss(&self) -> bool {
+        (self.finished || self.cancelled)
+            && !self.submitting
+            && !self.items.iter().any(|item| {
+                item.analysis_running || item.state == AnalysisState::Writing
+            })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BatchSummary {
     pub id: BatchId,
     pub category: i64,
@@ -142,6 +153,8 @@ pub struct BatchSummary {
     pub finished: bool,
     pub writing: usize,
     pub imported: usize,
+    pub submitting: bool,
+    pub write_failed: usize,
 }
 
 #[derive(Debug, Clone, Copy, Serialize)]
@@ -174,6 +187,8 @@ struct State {
     next_gesture: u64,
     gestures: BTreeMap<u64, Gesture>,
     by_category: HashMap<i64, BatchId>,
+    latest_by_category: HashMap<i64, BatchId>,
+    viewed: HashSet<BatchId>,
     batches: HashMap<BatchId, Arc<BatchView>>,
     claims: ClaimIndex,
     covers: HashMap<Attempt, Arc<StagedCover>>,
@@ -413,23 +428,46 @@ impl Changes {
 
 impl State {
     fn ensure_batch(&mut self, category: i64) -> BatchId {
-        *self.by_category.entry(category).or_insert_with(|| {
-            let id = BatchId(Uuid::new_v4());
-            self.batches.insert(
+        if let Some(&id) = self.by_category.get(&category) {
+            return id;
+        }
+        let id = BatchId(Uuid::new_v4());
+        if let Some(previous) = self.latest_by_category.insert(category, id)
+            && self.viewed.contains(&previous)
+        {
+            self.dismiss_batch(previous);
+        }
+        self.by_category.insert(category, id);
+        self.batches.insert(
+            id,
+            Arc::new(BatchView {
                 id,
-                Arc::new(BatchView {
-                    id,
-                    category,
-                    version: 0,
-                    pending_sources: 0,
-                    cancelled: false,
-                    finished: false,
-                    items: Vec::new(),
-                    feedback: Vec::new(),
-                }),
-            );
-            id
-        })
+                category,
+                version: 0,
+                pending_sources: 0,
+                cancelled: false,
+                finished: false,
+                submitting: false,
+                items: Vec::new(),
+                feedback: Vec::new(),
+            }),
+        );
+        id
+    }
+
+    fn dismiss_batch(&mut self, id: BatchId) -> bool {
+        let Some(batch) = self.batches.get(&id) else {
+            return false;
+        };
+        if !batch.can_dismiss() {
+            return false;
+        }
+        if self.latest_by_category.get(&batch.category) == Some(&id) {
+            self.latest_by_category.remove(&batch.category);
+        }
+        self.viewed.remove(&id);
+        self.batches.remove(&id);
+        true
     }
 
     fn batch_mut(&mut self, batch: BatchId) -> Option<&mut BatchView> {
@@ -757,6 +795,21 @@ impl ImportBatches {
         self.app.imports.state.lock().unwrap().by_category.get(&category).copied()
     }
 
+    pub fn latest_batch(&self, category: i64) -> Option<BatchId> {
+        self.app.imports.state.lock().unwrap().latest_by_category.get(&category).copied()
+    }
+
+    pub fn mark_batch_viewed(&self, id: BatchId) {
+        let mut state = self.app.imports.state.lock().unwrap();
+        if state.batches.get(&id).is_some_and(|batch| batch.finished || batch.cancelled) {
+            state.viewed.insert(id);
+        }
+    }
+
+    pub fn dismiss_batch(&self, id: BatchId) -> bool {
+        self.app.imports.state.lock().unwrap().dismiss_batch(id)
+    }
+
     pub fn vndb_review(&self, attempt: Attempt) -> Option<VndbReview> {
         let state = self.app.imports.state.lock().unwrap();
         let batch = state.batches.get(&attempt.batch)?;
@@ -833,8 +886,16 @@ impl ImportBatches {
                     finished: batch.finished,
                     writing: 0,
                     imported: 0,
+                    submitting: batch.submitting,
+                    write_failed: 0,
                 };
                 for item in &batch.items {
+                    if item.submission.is_some()
+                        && item.issue.is_some()
+                        && !matches!(item.state, AnalysisState::Imported(_))
+                    {
+                        summary.write_failed += 1;
+                    }
                     match item.state {
                         AnalysisState::Queued | AnalysisState::Analyzing(_) | AnalysisState::Transferring => {
                             summary.analyzing += 1

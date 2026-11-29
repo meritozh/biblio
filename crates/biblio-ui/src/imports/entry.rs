@@ -7,7 +7,7 @@ use biblio_core::{
     commands::{Category, category::category_list, settings},
     imports::{
         EntryTarget,
-        batches::{BatchId, ItemId},
+        batches::{AnalysisState, Attempt, BatchAction, BatchId, ItemId},
     },
 };
 use nsh_core::prelude::*;
@@ -42,10 +42,20 @@ pub struct State {
     pub error: Signal<String>,
     pub checking: Signal<bool>,
     pub options: Stored<ImportOptions>,
-    pub last_batches: Stored<std::collections::HashMap<i64, BatchId>>,
+    pub category: Signal<Option<i64>>,
+    pub pinned_batch: Signal<Option<BatchId>>,
+    pub(super) submitted: Stored<std::collections::HashMap<BatchId, u64>>,
+    transfer: Signal<Option<Transfer>>,
     pub selected: Signal<std::collections::HashMap<BatchId, ItemId>>,
     configuration: Signal<Option<Rc<Configuration>>>,
     opened_target: Stored<Option<(u64, EntryTarget)>>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Transfer {
+    from: Attempt,
+    to: i64,
+    intent: u64,
 }
 
 struct Configuration {
@@ -68,7 +78,10 @@ impl State {
             error: signal(String::new()),
             checking: signal(false),
             options: stored(options),
-            last_batches: stored(Default::default()),
+            category: signal(None),
+            pinned_batch: signal(None),
+            submitted: stored(Default::default()),
+            transfer: signal(None),
             selected: signal(Default::default()),
             configuration: signal_with(None, SignalEquals::Never),
             opened_target: stored(None),
@@ -76,8 +89,9 @@ impl State {
     }
 
     pub fn track_configuration(self, app: App) {
+        let category = computed(move || self.target_category(app));
         effect(move || {
-            let category = app.category.get();
+            let category = category.get();
             let revision = app.revision.get();
             let db = app.db();
             let task = run_service(async move {
@@ -107,7 +121,7 @@ impl State {
             cleanup(move || abort.abort());
             spawn(async move {
                 let result = task.await;
-                if category != app.category.get_untracked()
+                if category != untracked(|| self.target_category(app))
                     || revision != app.revision.get_untracked()
                 {
                     return;
@@ -116,6 +130,42 @@ impl State {
                     Ok(Ok(config)) => self.configuration.set(Some(Rc::new(config))),
                     Ok(Err(error)) => self.error.set(error),
                     Err(_) => {}
+                }
+            });
+        });
+    }
+
+    pub fn track_transfer(self, app: App) {
+        effect(move || {
+            let Some(transfer) = self.transfer.get() else {
+                return;
+            };
+            self.changes.get();
+            untracked(|| {
+                if !self.current(transfer.intent) {
+                    self.transfer.set(None);
+                    return;
+                }
+                let imports = app.db().imports();
+                if let Some(id) = imports.latest_batch(transfer.to)
+                    && imports.snapshot(id).is_some_and(|batch| {
+                        batch
+                            .items
+                            .iter()
+                            .any(|item| item.attempt.item == transfer.from.item)
+                    })
+                {
+                    self.transfer.set(None);
+                    self.selected.update(|selected| {
+                        selected.insert(id, transfer.from.item);
+                    });
+                    choose_batch(app, transfer.to, None);
+                } else if !imports.snapshot(transfer.from.batch).is_some_and(|batch| {
+                    batch.items.iter().any(|item| {
+                        item.attempt == transfer.from && item.state == AnalysisState::Transferring
+                    })
+                }) {
+                    self.transfer.set(None);
                 }
             });
         });
@@ -132,8 +182,26 @@ impl State {
         self.sequence.with(|serial| *serial == intent)
     }
 
+    fn target_category(self, app: App) -> Option<i64> {
+        if app.page.get() == Page::Import {
+            self.category.get()
+        } else {
+            app.category.get()
+        }
+    }
+
+    pub(super) fn batch(self, app: App) -> Option<BatchId> {
+        self.changes.get();
+        let category = self.category.get()?;
+        let imports = app.db().imports();
+        self.pinned_batch
+            .get()
+            .filter(|id| imports.snapshot(*id).is_some())
+            .or_else(|| imports.latest_batch(category))
+    }
+
     fn target(self, app: App) -> Option<Result<EntryTarget, String>> {
-        let category = app.category.get_untracked()?;
+        let category = untracked(|| self.target_category(app))?;
         let revision = app.revision.get_untracked();
         if let Some(target) = self.opened_target.with(|opened| {
             opened
@@ -150,6 +218,44 @@ impl State {
                 .map(|c| c.target.clone())
         })
     }
+}
+
+pub(super) fn choose_batch(app: App, category: i64, pinned: Option<BatchId>) {
+    let state = app.import_entry;
+    state.next_intent();
+    state.error.set(String::new());
+    state.checking.set(false);
+    state.category.set(Some(category));
+    state.pinned_batch.set(pinned);
+    if app.page.get_untracked() != Page::Import {
+        app.navigate(Page::Import);
+    }
+}
+
+pub(super) fn transfer(app: App, from: Attempt, to: i64) {
+    let state = app.import_entry;
+    let intent = state.next_intent();
+    state.error.set(String::new());
+    let imports = app.db().imports();
+    let task = run_service(async move {
+        imports
+            .action(from.batch, BatchAction::Transfer(from.item, to))
+            .await
+    });
+    app.owner.run(|| {
+        spawn(async move {
+            let result = task
+                .await
+                .map_err(|e| e.to_string())
+                .and_then(|result| result);
+            if state.current(intent) {
+                match result {
+                    Ok(()) => state.transfer.set(Some(Transfer { from, to, intent })),
+                    Err(error) => state.error.set(error),
+                }
+            }
+        })
+    });
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -248,7 +354,7 @@ pub(super) fn begin_import(app: App, action: SourceAction) {
     let intent = state.next_intent();
     state.error.set(String::new());
     state.checking.set(false);
-    let Some(category) = app.category.get_untracked() else {
+    let Some(category) = untracked(|| state.target_category(app)) else {
         show_setup(app, "Choose a target category, then add the sources again.");
         return;
     };
@@ -287,7 +393,9 @@ pub(super) fn begin_import(app: App, action: SourceAction) {
                     state
                         .opened_target
                         .with(|opened| *opened = Some((revision, target)));
-                    app.navigate(Page::Import);
+                    if app.page.get_untracked() != Page::Import {
+                        choose_batch(app, category, None);
+                    }
                     return;
                 }
                 SourceAction::Folders => true,
@@ -336,10 +444,7 @@ fn register(
     app.owner.run(|| {
         spawn(async move {
             let result = task.await.map_err(|e| e.to_string()).and_then(|r| r);
-            if let Ok(batch) = result.as_ref() {
-                state
-                    .last_batches
-                    .with(|batches| batches.insert(category, *batch));
+            if result.is_ok() {
                 state.changes.update(|n| *n += 1);
             }
             if !state.current(intent) {
@@ -347,9 +452,11 @@ fn register(
             }
             state.checking.set(false);
             match result {
-                Ok(_) => {
-                    if app.page.get_untracked() != Page::Import {
-                        app.navigate(Page::Import);
+                Ok(batch) => {
+                    if app.page.get_untracked() != Page::Import
+                        || untracked(|| state.batch(app)) != Some(batch)
+                    {
+                        choose_batch(app, category, None);
                     }
                     if let Some(warning) = warning {
                         state.error.set(warning);

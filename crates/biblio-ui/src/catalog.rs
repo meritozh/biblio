@@ -168,8 +168,15 @@ fn browse(app: App, category: Option<&Category>) -> AnyElement {
             None => Shelf::Groups(group),
         }
     });
+    let imported = computed(move || {
+        app.imported.with(|changes| match cat_id {
+            Some(id) => changes.get(&id).copied().unwrap_or_default(),
+            None => changes.values().sum(),
+        })
+    });
     let files = Paged::<Shelved>::new(app, CHUNK, anchor.with(|a| *a) as i64, move || {
         app.revision.get();
+        imported.get();
         let db = app.db();
         match shelf.get() {
             Shelf::Group(open) => {
@@ -247,6 +254,7 @@ fn browse(app: App, category: Option<&Category>) -> AnyElement {
     });
     let groups = app.resource(move || {
         app.revision.get();
+        imported.get();
         let wanted = match shelf.get() {
             Shelf::Groups(group) => Some(group),
             _ => None,
@@ -448,6 +456,7 @@ fn browse(app: App, category: Option<&Category>) -> AnyElement {
             .min_h_0()
             .child(toolbar)
             .child(imports::entry::feedback(app))
+            .child(imports::recovery::shelf_entry(app))
             .child(view().px(inset).child(search::chips(chips)))
             .child(view().px(inset).child(selection.bar(app, shown)))
             .child(breadcrumb)

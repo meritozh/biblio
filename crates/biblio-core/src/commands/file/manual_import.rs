@@ -1052,6 +1052,17 @@ pub async fn recover(app: &Library, scope: RecoveryScope) -> Result<Vec<Recovery
     recover_started(app, scope).await
 }
 
+/// Reports the last checks without repeating recovery or inspecting remote objects.
+pub fn recovery_results(app: &Library) -> Vec<RecoveryItem> {
+    app.import_writer
+        .results
+        .lock()
+        .expect("Recovery results lock")
+        .values()
+        .cloned()
+        .collect()
+}
+
 pub fn dismiss_recovery(app: &Library, attempt: Uuid) {
     app.import_writer
         .results

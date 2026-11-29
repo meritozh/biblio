@@ -1,4 +1,4 @@
-use super::{ConfirmImport, batch_action};
+use super::{ConfirmImport, batch_action, entry};
 use crate::{
     app::{App, run_service},
     ui::*,
@@ -77,8 +77,13 @@ pub(super) fn screen(
     let path = item.source.path().display().to_string();
     let mut body = view()
         .gap_3()
-        .flex_1()
-        .min_w(px(280.))
+        .style_with(move |s| {
+            if compact() {
+                s.w_full().min_w_0()
+            } else {
+                s.flex_1().min_w(px(280.))
+            }
+        })
         .child(caption(path).selectable(true))
         .child(field("Title", name))
         .child(field("Progress", progress))
@@ -135,11 +140,7 @@ pub(super) fn screen(
                         || None,
                         move |target| {
                             if let Ok(target) = target.parse() {
-                                batch_action(
-                                    app,
-                                    attempt.batch,
-                                    BatchAction::Transfer(attempt.item, target),
-                                );
+                                entry::transfer(app, attempt, target);
                             }
                         },
                     ),
@@ -153,7 +154,10 @@ pub(super) fn screen(
     }
 
     let actions = dynamic(move || {
-        let Some(item) = snapshot.get().and_then(|batch| {
+        let Some(batch) = snapshot.get() else {
+            return view().into_element();
+        };
+        let Some(item) = ({
             batch
                 .items
                 .iter()
@@ -180,23 +184,27 @@ pub(super) fn screen(
         } else {
             ReviewAction::Create
         };
-        let submit = move |action| {
+        let submit = move |action, focus| {
             confirmation.prepare(
                 app,
                 attempt.batch,
                 SubmitScope::Reviewed(attempt.item, action),
+                focus,
             )
         };
+        let import_focus = element_ref();
         let mut actions = wrap()
             .gap_2()
             .child(
-                button("Import this file", move || submit(action))
-                    .disabled(!item.can_submit_review()),
+                button("Import this file", move || submit(action, import_focus))
+                    .element_ref(&import_focus)
+                    .disabled(batch.submitting || !item.can_submit_review()),
             )
             .child(button("Skip", move || {
                 batch_action(app, attempt.batch, BatchAction::Skip(attempt.item))
             }));
         if item.catalog_conflicts.len() == 1 {
+            let replace_focus = element_ref();
             let conflict = &item.catalog_conflicts[0];
             let old = conflict.id;
             problems = problems.child(caption(format!(
@@ -206,34 +214,12 @@ pub(super) fn screen(
             actions = actions
                 .child(
                     button("Replace existing file", move || {
-                        submit(ReviewAction::Replace(old))
+                        submit(ReviewAction::Replace(old), replace_focus)
                     })
-                    .disabled(!item.can_submit_review()),
+                    .element_ref(&replace_focus)
+                    .disabled(batch.submitting || !item.can_submit_review()),
                 )
-                .child(confirm(
-                    "Move incoming source to Trash",
-                    "Move the incoming file to the Trash?",
-                    "The copy in the library stays. The selected source moves to the Trash.",
-                    true,
-                    move || {
-                        let imports = app.db().imports();
-                        let task = run_service(async move {
-                            let prepared = imports
-                                .prepare_duplicate(attempt.batch, attempt.item, old)
-                                .await?;
-                            imports
-                                .action(attempt.batch, BatchAction::TrashDuplicateSource(prepared))
-                                .await
-                        });
-                        app.owner.run(|| {
-                            spawn(async move {
-                                if let Ok(Err(error)) = task.await {
-                                    app.import_entry.error.set(error);
-                                }
-                            })
-                        });
-                    },
-                ));
+                .child(trash_duplicate(app, attempt, old));
         }
         problems.child(actions).into_element()
     });
@@ -247,6 +233,61 @@ pub(super) fn screen(
                 .child(body.child(actions)),
         )
         .into_element()
+}
+
+fn trash_duplicate(app: App, attempt: Attempt, old: i64) -> nsh_base::ButtonElement {
+    let focus = element_ref();
+    control(
+        "Move incoming source to Trash",
+        Variant::Danger,
+        ButtonSize::Md,
+        None,
+        move || {
+            let intent = app.import_entry.sequence.with(|serial| *serial);
+            let imports = app.db().imports();
+            let prepare = run_service(async move {
+                imports
+                    .prepare_duplicate(attempt.batch, attempt.item, old)
+                    .await
+            });
+            spawn(async move {
+                let confirmation = prepare
+                    .await
+                    .map_err(|error| error.to_string())
+                    .and_then(|result| result);
+                if !app.import_entry.current(intent) {
+                    return;
+                }
+                let confirmation = match confirmation {
+                    Ok(confirmation) => confirmation,
+                    Err(error) => {
+                        app.import_entry.error.set(error);
+                        return;
+                    }
+                };
+                let answer = nsh_base::alert_dialog()
+                    .title("Move the incoming file to the Trash?")
+                    .description(
+                        "The copy in the library stays. The selected source moves to the Trash.",
+                    )
+                    .cancel("cancel", "Cancel")
+                    .destructive("trash", "Move incoming source to Trash")
+                    .close_on_escape(true)
+                    .show()
+                    .await;
+                if answer.is_ok_and(|result| result.action.as_deref() == Some("trash")) {
+                    batch_action(
+                        app,
+                        attempt.batch,
+                        BatchAction::TrashDuplicateSource(confirmation),
+                    );
+                } else {
+                    focus.focus();
+                }
+            });
+        },
+    )
+    .element_ref(&focus)
 }
 
 fn names(value: String) -> Vec<String> {

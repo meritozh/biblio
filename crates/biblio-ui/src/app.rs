@@ -10,7 +10,7 @@ use nsh_core::{
     platform::Os,
     prelude::*,
 };
-use std::{future::Future, path::PathBuf, rc::Rc};
+use std::{collections::HashMap, future::Future, path::PathBuf, rc::Rc};
 use tokio::sync::mpsc;
 
 // The native engine and the headless renderer invoke components on a UI
@@ -36,6 +36,7 @@ pub enum Page {
     File(i64),
     Reader(i64),
     Import,
+    ImportRecovery,
     Categories,
     Tags,
     Authors,
@@ -51,9 +52,11 @@ pub struct App {
     pub page: Signal<Page>,
     pub category: Signal<Option<i64>>,
     pub revision: Signal<u64>,
+    pub imported: Signal<HashMap<i64, u64>>,
     pub message: Signal<String>,
     pub busy: Signal<bool>,
     pub import_entry: imports::entry::State,
+    pub recovery: imports::recovery::State,
     pub browse: catalog::BrowseState,
     /// Bumped to ask the library's search field for the keyboard focus.
     pub find: Signal<u64>,
@@ -80,6 +83,13 @@ impl App {
     pub fn open_shelf(self, category: Option<i64>) {
         self.category.set(category);
         self.navigate(Page::Library);
+    }
+    fn back(self) {
+        match self.page.get_untracked() {
+            Page::Import => self.navigate(Page::Library),
+            Page::ImportRecovery => imports::recovery::back(self),
+            _ => reader::navigation::back(self),
+        }
     }
     pub fn refresh(self) {
         self.revision.update(|n| *n += 1);
@@ -228,6 +238,7 @@ pub fn start_with_import_options(
     });
     let batch_changes = signal(0u64);
     let revision = signal(0u64);
+    let imported = signal(HashMap::<i64, u64>::new());
     let message = signal(String::new());
     spawn(async move {
         let mut receipts = std::collections::HashMap::new();
@@ -245,7 +256,9 @@ pub fn start_with_import_options(
                             .filter(|row| matches!(row.state, AnalysisState::Imported(_)))
                             .count();
                         if count > 0 && receipts.insert(id, count) != Some(count) {
-                            revision.update(|n| *n += 1);
+                            imported.update(|changes| {
+                                *changes.entry(view.category).or_default() += 1;
+                            });
                         }
                     }
                 }
@@ -276,6 +289,7 @@ pub fn start_with_import_options(
             Some(Ok((db, scheme, palette))) => untracked(|| {
                 set_color_scheme(settings::appearance(&scheme));
                 provide_context(Palette(signal(palette == "graphite")));
+                let recovery = imports::recovery::State::new(&db);
                 workspace(App {
                     service: stored(db),
                     browse: catalog::BrowseState::new(),
@@ -284,9 +298,11 @@ pub fn start_with_import_options(
                     page: signal(Page::Library),
                     category: signal(None),
                     revision,
+                    imported,
                     message,
                     busy: signal(false),
                     import_entry: imports::entry::State::new(batch_changes, options.clone()),
+                    recovery,
                     reader: reader::navigation::Navigation::new(),
                     writes,
                     owner: Owner::current(),
@@ -366,7 +382,7 @@ fn chrome(app: App, menu: Signal<bool>) {
                     .shortcut("mod+[")
                     .on_select(move || {
                         menu.set(false);
-                        reader::navigation::back(app);
+                        app.back();
                     }),
                 MenuItem::separator(),
                 MenuItem::new("Categories").on_select(move || go(Page::Categories)),
@@ -423,7 +439,7 @@ fn shortcuts(app: App, menu: Signal<bool>) {
     });
     on_key("mod+[", move |_| {
         menu.set(false);
-        reader::navigation::back(app);
+        app.back();
     });
 }
 
@@ -452,6 +468,8 @@ fn status_bar(app: App) -> View {
 
 fn workspace(app: App) -> AnyElement {
     app.import_entry.track_configuration(app);
+    app.import_entry.track_transfer(app);
+    app.recovery.track(app);
     let menu = signal(false);
     shortcuts(app, menu);
     chrome(app, menu);
@@ -460,9 +478,10 @@ fn workspace(app: App) -> AnyElement {
         page => page,
     });
     let workspace = workspace_content(app, menu, workspace_page);
-    nsh_base::nav_stack()
+    let pages = nsh_base::nav_stack()
         .w_full()
-        .h_full()
+        .flex_1()
+        .min_h_0()
         .child(
             nsh_base::nav_page()
                 .key("workspace")
@@ -476,7 +495,12 @@ fn workspace(app: App) -> AnyElement {
                 Page::Reader(id) => Some(untracked(|| reader::navigation::screen(app, id))),
                 _ => None,
             }
-        }))
+        }));
+    view()
+        .w_full()
+        .h_full()
+        .child(pages)
+        .child(imports::results::footer(app))
         .into_element()
 }
 
@@ -489,6 +513,7 @@ fn workspace_content(app: App, menu: Signal<bool>, workspace_page: Memo<Page>) -
             Page::Reader(_) => unreachable!("the reader has its own navigation page"),
             Page::File(id) => detail::screen(app, id),
             Page::Import => imports::screen(app),
+            Page::ImportRecovery => imports::recovery::screen(app),
             Page::Settings => settings::screen(app),
             page => admin::screen(app, page),
         })
