@@ -1,188 +1,85 @@
+mod identity;
+mod scan;
+
+pub use identity::FileIdentity;
+pub use scan::{
+    DirectoryInventory, DirectoryMember, DirectoryMemberKind, ImportMode, ScanSkip, ScanSkipReason,
+    SourceCandidate, SourceScan, scan_sources,
+};
+
 use super::*;
-/// True iff every non-hidden direct child of `dir` is an image file
-/// AND `dir` contains no subdirectories. Hidden entries are ignored.
-fn folder_is_image_leaf(dir: &std::path::Path) -> std::io::Result<bool> {
-    use crate::pipeline::archive::{is_ignorable_metadata, is_image_filename};
-    let mut saw_image = false;
-    for entry in std::fs::read_dir(dir)? {
-        let entry = entry?;
-        let name = entry.file_name();
-        let name_str = name.to_string_lossy();
-        // OS-metadata junk (dotfiles, Thumbs.db, desktop.ini) is transparent:
-        // a folder of pages plus a stray Thumbs.db is still a comic leaf.
-        if is_ignorable_metadata(&name_str) {
-            continue;
-        }
-        let p = entry.path();
-        if p.is_dir() {
-            return Ok(false);
-        }
-        if p.is_file() {
-            if !is_image_filename(&name_str) {
-                return Ok(false);
-            }
-            saw_image = true;
-        }
-    }
-    Ok(saw_image)
-}
 
-/// Recursively enumerate non-hidden files under `dir`. Image-leaf
-/// subdirectories collapse to a single directory entry (the comic
-/// pipeline zips them on commit). See `list_files_in_folder` for the
-/// rationale behind the leaf-only collapse rule.
-fn folder_walk(dir: &std::path::Path, out: &mut Vec<String>) -> std::io::Result<()> {
-    use crate::pipeline::archive::is_ignorable_metadata;
-    for entry in std::fs::read_dir(dir)? {
-        let entry = entry?;
-        let name = entry.file_name();
-        let name_str = name.to_string_lossy();
-        // Skip OS-metadata junk so it isn't emitted as a bogus standalone
-        // import path (matches the leaf detector's transparency rule).
-        if is_ignorable_metadata(&name_str) {
-            continue;
-        }
-        let path = entry.path();
-        if path.is_dir() {
-            if folder_is_image_leaf(&path)? {
-                if let Some(s) = path.to_str() {
-                    out.push(s.to_string());
-                }
-            } else {
-                folder_walk(&path, out)?;
-            }
-        } else if path.is_file() {
-            if let Some(s) = path.to_str() {
-                out.push(s.to_string());
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Scan a single folder root using the import-aware walker. Result is
-/// sorted so repeated scans produce stable ordering. If the root itself
-/// is an image leaf, the root path is the only entry returned.
-///
-/// `schema` decides folder semantics. Galgame treats the picked folder as
-/// ONE unit (a game is an opaque tree of executables/scripts/assets, not a
-/// collapsible set of leaves) — it returns `[root]` and never walks or
-/// image-leaf-tests, so `file_create` zips the whole directory on commit.
-/// Comic/novel keep the image-leaf collapse + recursive walk.
-fn scan_folder_root(
-    root: &std::path::Path,
-    schema: &str,
-) -> std::io::Result<Vec<String>> {
-    if schema == crate::schema::GALGAME {
-        // The picked folder is the game. Don't descend — there's no
-        // filesystem signal that would make walking it correct, and the
-        // commit step archives the whole tree.
-        return Ok(root
-            .to_str()
-            .map(|s| vec![s.to_string()])
-            .unwrap_or_default());
-    }
-    let mut files = Vec::new();
-    if folder_is_image_leaf(root)? {
-        if let Some(s) = root.to_str() {
-            files.push(s.to_string());
-        }
-    } else {
-        folder_walk(root, &mut files)?;
-    }
-    files.sort();
-    Ok(files)
-}
-
-/// Image-folder leaf collapse: a directory whose non-hidden direct
-/// children are all image files (and which has no subdirectories) is
-/// emitted as a single path. `file_prepare_import` routes such dir
-/// paths through the comic pipeline; `file_create` zips them on commit.
-/// The walker descends through every other directory, so a
-/// `library/[author]/[work]/*.jpg` tree resolves to one comic per
-/// `[work]` folder. Multi-level structures like
-/// `vol/chapter-1/*.jpg, vol/chapter-2/*.jpg` are split into per-chapter
-/// comics — there is no filesystem-only signal that distinguishes
-/// sibling chapters of one comic from sibling comics of one author, so
-/// this leaf-only rule errs on the side of finer-grained imports.
-/// Result is sorted so repeated folder picks produce stable ordering.
 pub async fn list_files_in_folder(
     path: String,
     schema_slug: Option<String>,
 ) -> Result<Vec<String>, String> {
-    let root = std::path::Path::new(&path);
-    if !root.exists() {
-        return Err("PATH_NOT_FOUND".to_string());
-    }
-    if !root.is_dir() {
-        return Err("NOT_A_DIRECTORY".to_string());
-    }
-    let schema = schema_slug
-        .as_deref()
-        .unwrap_or(crate::schema::NOVEL)
-        .to_ascii_lowercase();
-    scan_folder_root(root, &schema).map_err(|e| format!("Failed to scan folder: {e}"))
+    tokio::task::spawn_blocking(move || {
+        let root = PathBuf::from(path);
+        if !root.exists() {
+            return Err("PATH_NOT_FOUND".into());
+        }
+        if !root.is_dir() {
+            return Err("NOT_A_DIRECTORY".into());
+        }
+        let scanned = scan::expand_legacy(vec![root], schema_slug.as_deref())
+            .pop()
+            .expect("one result per selected root");
+        if let Some(error) = scanned.skipped.iter().find_map(|skip| match &skip.reason {
+            ScanSkipReason::ReadFailed(error) => Some(error),
+            _ => None,
+        }) {
+            return Err(format!("Failed to scan folder: {error}"));
+        }
+        Ok(scanned
+            .candidates
+            .iter()
+            .filter_map(|source| source.path().to_str().map(str::to_owned))
+            .collect())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[derive(Serialize)]
 pub struct DropExpansion {
-    /// Resolved file paths: standalone files passed through, plus the
-    /// recursive contents of every dropped folder (with image-leaf
-    /// collapse, matching `list_files_in_folder`).
     pub files: Vec<String>,
-    /// Maps each enumerated path to the folder root the user dropped.
-    /// Standalone-file drops are absent from this map — they take the
-    /// same code path as `FilePicker.handlePickFiles`.
+    /// Selected directory root for each path found during expansion.
     pub path_folder_roots: std::collections::HashMap<String, String>,
-    /// Folder roots that contained no importable entries. Reported so
-    /// the UI can surface them, mirroring `FilePicker.handlePickFolder`.
     pub empty_folders: Vec<String>,
 }
 
-/// Resolve OS-level drop paths into the same shape `FilePicker` produces.
-/// Handles a mixed batch where some paths are files and others are
-/// folders — files pass through untouched; folders are walked with the
-/// same image-leaf rules as the explicit folder picker. Missing paths
-/// are skipped silently (a stale Finder drag can race a filesystem move
-/// and a hard error would block the rest of the batch).
 pub async fn expand_drop_paths(
     paths: Vec<String>,
     schema_slug: Option<String>,
 ) -> Result<DropExpansion, String> {
-    let mut files = Vec::new();
-    let mut path_folder_roots = std::collections::HashMap::new();
-    let mut empty_folders = Vec::new();
-    let schema = schema_slug
-        .as_deref()
-        .unwrap_or(crate::schema::NOVEL)
-        .to_ascii_lowercase();
-
-    for raw in paths {
-        let p = std::path::Path::new(&raw);
-        if !p.exists() {
-            continue;
-        }
-        if p.is_file() {
-            files.push(raw);
-        } else if p.is_dir() {
-            let scanned = scan_folder_root(p, &schema)
-                .map_err(|e| format!("Failed to scan folder {raw}: {e}"))?;
-            if scanned.is_empty() {
-                empty_folders.push(raw);
-                continue;
+    tokio::task::spawn_blocking(move || {
+        let mut expansion = DropExpansion {
+            files: Vec::new(),
+            path_folder_roots: std::collections::HashMap::new(),
+            empty_folders: Vec::new(),
+        };
+        let paths = paths.into_iter().map(PathBuf::from).collect();
+        for result in scan::expand_legacy(paths, schema_slug.as_deref()) {
+            for candidate in result.candidates {
+                let Some(path) = candidate.path().to_str() else {
+                    continue;
+                };
+                if let Some(root) = candidate.folder_root().and_then(|root| root.to_str()) {
+                    expansion.path_folder_roots.insert(path.into(), root.into());
+                }
+                expansion.files.push(path.into());
             }
-            for f in scanned {
-                path_folder_roots.insert(f.clone(), raw.clone());
-                files.push(f);
+            if result.skipped.iter().any(|item| {
+                item.path == result.root && item.reason == ScanSkipReason::EmptyDirectory
+            }) && let Some(root) = result.root.to_str()
+            {
+                expansion.empty_folders.push(root.into());
             }
         }
-    }
-
-    Ok(DropExpansion {
-        files,
-        path_folder_roots,
-        empty_folders,
+        expansion
     })
+    .await
+    .map_err(|e| e.to_string())
 }
 
 /// Post-commit cleanup for folder imports. Called by the frontend after
@@ -304,3 +201,6 @@ pub async fn import_finalize(
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

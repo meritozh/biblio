@@ -81,7 +81,10 @@ impl FileKind {
     /// overlap: the chosen category already fixes the kind, so we only check
     /// the input *fits* it.
     pub fn accepts_path(self, path: &Path) -> bool {
-        let is_dir = path.is_dir();
+        self.accepts_input(path, path.is_dir())
+    }
+
+    pub(crate) fn accepts_input(self, path: &Path, is_dir: bool) -> bool {
         match self {
             // Novels are single text files, never directories.
             FileKind::Novel => !is_dir && has_ext(path, NOVEL_EXTS),
