@@ -11,6 +11,9 @@ use std::{
 };
 use tokio::sync::mpsc::{self, UnboundedReceiver};
 
+#[path = "batches_filename_tests.rs"]
+mod filename;
+
 const WAIT: Duration = Duration::from_secs(10);
 
 struct Fixture {

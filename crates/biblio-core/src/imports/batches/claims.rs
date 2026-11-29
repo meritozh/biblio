@@ -233,6 +233,7 @@ impl State {
                         issue: None,
                         draft_revision: 0,
                         edited: false,
+                        filename_fallback: false,
                         checking_title: false,
                         analysis_running: true,
                         analysis_done: CancellationToken::new(),

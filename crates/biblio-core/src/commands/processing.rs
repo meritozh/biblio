@@ -335,6 +335,7 @@ async fn analyze_attempt(app: &crate::Services, job: AnalysisJob) -> AnalysisRes
     let failure = |reason, state| AnalysisResult {
         state,
         prepared: None,
+        filename_fallback: false,
         outcomes: vec![NodeOutcome {
             name: "Source",
             step: "source",
@@ -404,6 +405,7 @@ async fn analyze_attempt(app: &crate::Services, job: AnalysisJob) -> AnalysisRes
         return AnalysisResult {
             state: AnalysisState::Failed,
             prepared: None,
+            filename_fallback: false,
             outcomes,
             missing_fields: Vec::new(),
             cover: None,
@@ -426,6 +428,7 @@ async fn analyze_attempt(app: &crate::Services, job: AnalysisJob) -> AnalysisRes
     AnalysisResult {
         state,
         prepared: Some(prepared),
+        filename_fallback: ctx.display_name.is_none(),
         outcomes,
         missing_fields,
         cover,

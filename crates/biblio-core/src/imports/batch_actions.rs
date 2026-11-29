@@ -184,6 +184,13 @@ impl ImportBatches {
             }
             row.draft_revision += 1;
             row.edited = true;
+            if row
+                .draft
+                .as_ref()
+                .is_some_and(|old| old.display_name != draft.display_name)
+            {
+                row.filename_fallback = false;
+            }
             row.checking_title = true;
             row.missing_fields = draft.missing(&row.rules, has_cover);
             row.draft = Some(Arc::new(draft));

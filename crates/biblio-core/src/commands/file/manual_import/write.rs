@@ -423,6 +423,18 @@ async fn destination_name(
         .and_then(|ext| ext.to_str())
         .map(str::to_ascii_lowercase);
     if let Some(ext @ ("txt" | "epub")) = extension.as_deref() {
+        // The generated catalog title includes the original extension for
+        // duplicate matching. The managed filename already adds its suffix.
+        let title = if review.is_some_and(|review| review.filename_fallback) {
+            source
+                .path()
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                .map(str::trim_start)
+                .unwrap_or(title)
+        } else {
+            title
+        };
         let mut authors: Vec<String> = if item.author_ids.is_empty() {
             Vec::new()
         } else {

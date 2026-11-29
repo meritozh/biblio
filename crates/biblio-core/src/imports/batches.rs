@@ -102,6 +102,7 @@ pub struct ItemView {
     pub issue: Option<String>,
     draft_revision: u64,
     edited: bool,
+    filename_fallback: bool,
     checking_title: bool,
     analysis_running: bool,
     analysis_done: CancellationToken,
@@ -738,6 +739,7 @@ impl ServiceState {
 pub(crate) struct AnalysisResult {
     pub state: AnalysisState,
     pub prepared: Option<FilePreparedImport>,
+    pub filename_fallback: bool,
     pub outcomes: Vec<NodeOutcome>,
     pub missing_fields: Vec<String>,
     pub cover: Option<StagedCover>,

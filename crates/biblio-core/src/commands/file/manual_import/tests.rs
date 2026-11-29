@@ -294,7 +294,12 @@ async fn import_interruption_child() {
             tag_ids: Vec::new(), new_tags: Vec::new(), new_authors: Vec::new(),
             cover: crate::imports::review::ReviewCover::Staged, duplicate_action: None,
         };
-        let check = ReviewCheck { draft: std::sync::Arc::new(draft), conflicts, replacement: Some(version) };
+        let check = ReviewCheck {
+            draft: std::sync::Arc::new(draft),
+            filename_fallback: false,
+            conflicts,
+            replacement: Some(version),
+        };
         commit_reviewed(&app, &target, item(id, original, "Atlas"), check).await.unwrap();
         return;
     }

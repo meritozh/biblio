@@ -212,6 +212,7 @@ impl ItemView {
         let suggested = analysis.prepared.as_ref().map(ReviewDraft::from);
         if !had_edits || self.draft.is_none() {
             self.draft = suggested.map(Arc::new);
+            self.filename_fallback = analysis.filename_fallback;
         }
         self.state = analysis.state;
         self.analysis_running = false;

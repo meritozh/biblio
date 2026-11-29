@@ -68,6 +68,7 @@ pub struct ImportTarget {
 #[derive(Clone)]
 pub(crate) struct ReviewCheck {
     pub draft: std::sync::Arc<ReviewDraft>,
+    pub filename_fallback: bool,
     pub conflicts: Vec<CatalogConflict>,
     pub replacement: Option<BookVersion>,
 }

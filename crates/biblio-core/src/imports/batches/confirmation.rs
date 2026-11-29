@@ -128,6 +128,7 @@ impl ImportBatches {
                 path: row.source.path().into(),
                 review: manual_import::ReviewCheck {
                     draft: draft.clone(),
+                    filename_fallback: row.filename_fallback,
                     conflicts,
                     replacement,
                 },
