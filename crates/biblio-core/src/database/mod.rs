@@ -158,6 +158,11 @@ fn get_migrations() -> Vec<Migration> {
             description: "text reader state",
             sql: include_str!("text_reader.sql"),
         },
+        Migration {
+            version: 9,
+            description: "import commit receipts",
+            sql: include_str!("import_commit.sql"),
+        },
     ]
 }
 
@@ -197,13 +202,15 @@ pub(crate) async fn open(directory: &std::path::Path) -> Result<sqlx::SqlitePool
 
 #[cfg(test)]
 mod tests {
+    mod import_commit;
+
     use super::{get_migrations, open};
     use sqlx::SqlitePool;
     use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
     use std::path::Path;
 
-    // SHA-384 checksums in the pre-reader migration ledger, independent of the current SQL.
-    const LEGACY_CHECKSUMS: [&str; 7] = [
+    // SHA-384 checksums from the historical ledger, independent of the current SQL.
+    const LEGACY_CHECKSUMS: [&str; 8] = [
         "E6DA0E47BB56EA628D419AB453B823D44220E6E7DE067DF1ECCF21A4588001F73A1EC334C26201372A3855D317BA6367",
         "C5B810D7A498A21C85059BAC6DDC162AAA4394DED388EECD6E7A070E5DF4C628650F8CA7E609E4AE69FEB96292EBE024",
         "70CEA11FCEBA2BDB02E42319184E8147267F1EFA0C7F8F10D28D95EE0C0E8B9A657D4B61275324FE8C6EDF17BA34EF71",
@@ -211,7 +218,9 @@ mod tests {
         "56D3A963DA0CF1FF18734A3D807BB4CDEDD38AD14C8C050BB7A72DEB3354082AD12F3C91D3368DFB88E2C22653196D0C",
         "A8496DA36544243EEF23D34F0C10C20D8A68A19FAC140608A65D3DF3C431096BAB860CA9A84C505D5896FBB0E3A7F5BF",
         "E666EB2749E0E34882AE85DC33F16A964FC6ABDCD4087C9FD94785CEDA61B37B19DE96326750293907EF8861062EFA33",
+        "02aedc34b04ea954fbbf80eddfaf6a181f20b0cfe2311598a9b9b4b03cc7cc93b7fc563d0a7515e33d6e444b055de19e",
     ];
+    const LEGACY_SOURCE_STAMP: &str = r#"{"version":1,"len":2048,"modified":{"secs_since_epoch":1700000000,"nanos_since_epoch":0},"head_digest":[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16]}"#;
 
     async fn populate_legacy_database(dir: &Path, version: usize) -> SqlitePool {
         let options = SqliteConnectOptions::new()
@@ -258,12 +267,40 @@ mod tests {
         .execute(&old)
         .await
         .unwrap();
+        if version >= 4 {
+            sqlx::raw_sql(
+                "INSERT INTO files (id,path,display_name,category_id,storage_kind,remote_provider,remote_container,remote_size)
+                     VALUES (92,'split-placeholder','Remote title',71,'remote','baidu_netdisk','bbx1-split',12884901888);
+                 INSERT INTO remote_parts (file_id,part_index,object_name,fs_id,md5,ciphertext_size,plaintext_size) VALUES
+                     (92,0,'part-zero','part-zero-id','zero-md5',10737418304,10737418240),
+                     (92,1,'part-one','part-one-id','one-md5',2147483712,2147483648);",
+            )
+            .execute(&old)
+            .await
+            .unwrap();
+        }
+        if version >= 8 {
+            sqlx::query(
+                "UPDATE reader_preferences SET size_pt=21, default_rule='classic' WHERE id=1",
+            )
+            .execute(&old)
+            .await
+            .unwrap();
+            sqlx::query(
+                "INSERT INTO reader_books (file_id,paragraph_byte,restart_byte,source_stamp,position_codec,encoding,rule_id)
+                     VALUES (91,128,192,?,'gb18030','gb18030','classic')",
+            )
+            .bind(LEGACY_SOURCE_STAMP)
+            .execute(&old)
+            .await
+            .unwrap();
+        }
         old
     }
 
     async fn assert_legacy_data(pool: &SqlitePool) {
-        let row: (String, String, String, String, bool, String) = sqlx::query_as(
-            "SELECT f.path, f.display_name, f.progress, t.name, f.is_favorite, c.view_config
+        let row: (String, String, String, String, bool, i64, String, String, String) = sqlx::query_as(
+            "SELECT f.path, f.display_name, f.progress, t.name, f.is_favorite, c.id, c.name, c.schema_slug, c.view_config
              FROM files f JOIN categories c ON f.category_id=c.id
              JOIN file_tags ft ON f.id=ft.file_id JOIN tags t ON t.id=ft.tag_id WHERE f.id=91",
         )
@@ -278,6 +315,9 @@ mod tests {
                 "完结".into(),
                 "经典".into(),
                 false,
+                71,
+                "Old library".into(),
+                "novel".into(),
                 r#"{"open_app":"TextEdit"}"#.into()
             )
         );
@@ -300,7 +340,10 @@ mod tests {
         for (i, (v, success, checksum)) in ledger.iter().enumerate() {
             assert_eq!((*v, *success), (i as i64 + 1, true));
             if let Some(expected) = LEGACY_CHECKSUMS.get(i) {
-                assert_eq!(checksum, expected, "checksum for migration {v}");
+                assert!(
+                    checksum.eq_ignore_ascii_case(expected),
+                    "checksum for migration {v}: {checksum} != {expected}"
+                );
             }
         }
     }
@@ -311,8 +354,9 @@ mod tests {
         populate_legacy_database(dir.path(), 1).await.close().await;
         for _ in 0..2 {
             let pool = open(dir.path()).await.unwrap();
-            assert_ledger(&pool, 8).await;
+            assert_ledger(&pool, 9).await;
             assert_legacy_data(&pool).await;
+            import_commit::assert_no_import_receipts(&pool).await;
             let rules: Vec<String> =
                 sqlx::query_scalar("SELECT id FROM reader_rules WHERE kind='builtin' ORDER BY id")
                     .fetch_all(&pool)
@@ -374,7 +418,7 @@ mod tests {
             .unwrap();
         old.close().await;
         let upgraded = open(dir.path()).await.unwrap();
-        assert_ledger(&upgraded, 8).await;
+        assert_ledger(&upgraded, 9).await;
         assert_legacy_data(&upgraded).await;
         upgraded.close().await;
     }
