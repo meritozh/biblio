@@ -1,12 +1,12 @@
 //! VNDB lookups for the visual novel import workflow.
 //!
-//! `vndb_search` is fired by the review dialog when a galgame row appears
-//! (seeded with the LLM-cleaned name) and again on manual re-search.
+//! A review form can search by title when the bound rules allow VNDB.
 //! `vndb_fetch_cover` pulls the chosen candidate's cover bytes so the commit
 //! reuses the existing inline-`cover_data` path — no new cover-staging
 //! machinery.
 
-use crate::providers::vndb::{self, VndbCandidate};
+pub use crate::providers::vndb::VndbCandidate;
+use crate::providers::vndb;
 
 /// Search VNDB for visual novels matching `query`. Returns up to 10 candidates
 /// best-first. Errors surface to the UI, which falls back to manual entry.

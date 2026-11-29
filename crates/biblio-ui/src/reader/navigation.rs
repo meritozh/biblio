@@ -104,7 +104,7 @@ pub fn activate(app: App, id: i64, title: &str, entry: Entry) {
                 && nav.page_epoch.with(|n| *n == epoch)
             {
                 match result {
-                    Ok(OpenTarget::Details(id)) => app.page.set(Page::File(id)),
+                    Ok(OpenTarget::Details(id)) => app.navigate(Page::File(id)),
                     Ok(OpenTarget::CategoryFile(id)) => {
                         app.job(cache::cache_open(app.db(), id), |_| {})
                     }
@@ -127,7 +127,7 @@ pub fn activate(app: App, id: i64, title: &str, entry: Entry) {
                             return_to,
                             program,
                         });
-                        app.page.set(Page::Reader(id));
+                        app.navigate(Page::Reader(id));
                     }
                     Err(error) => app.message.set(error),
                 }
@@ -139,7 +139,7 @@ pub fn activate(app: App, id: i64, title: &str, entry: Entry) {
 pub fn back(app: App) {
     if matches!(app.page.get_untracked(), Page::File(_) | Page::Reader(_)) {
         app.reader.serial.with(|n| *n += 1);
-        app.page.set(Page::Library);
+        app.navigate(Page::Library);
     }
 }
 
@@ -204,7 +204,7 @@ fn copy_screen(app: App, id: i64, serial: u64, retry: Signal<u64>, toolbar: Tool
                     CopyState::Ready(path) => {
                         if let Some(program) = &route.program {
                             services.launcher.launch(&path, Some(program))?;
-                            app.page.set(route.return_to);
+                            app.navigate(route.return_to);
                         } else {
                             status.set(Rc::new(OpenStatus::Ready(path)));
                         }

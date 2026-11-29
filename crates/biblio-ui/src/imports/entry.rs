@@ -1,0 +1,516 @@
+use crate::{
+    admin,
+    app::{App, Page, run_service},
+    ui::*,
+};
+use biblio_core::{
+    commands::{Category, category::category_list, settings},
+    imports::{
+        EntryTarget,
+        batches::{BatchId, ItemId},
+    },
+};
+use nsh_core::prelude::*;
+use std::{path::PathBuf, rc::Rc, sync::Arc};
+
+pub(super) enum SourceAction {
+    Files,
+    Folders,
+    Drop(Vec<PathBuf>, Option<String>),
+    OpenImport,
+}
+
+type Picker = Arc<dyn Fn(bool) -> Option<Vec<PathBuf>> + Send + Sync>;
+type BeforeCompletion = Arc<dyn Fn(&[PathBuf]) + Send + Sync>;
+
+/// Platform boundaries used by the desktop harness.
+#[doc(hidden)]
+#[derive(Clone, Default)]
+pub struct ImportOptions {
+    pub pick_sources: Option<Picker>,
+    pub before_completion: Option<BeforeCompletion>,
+    pub vndb_endpoint: Option<String>,
+}
+
+#[derive(Clone, Copy)]
+pub struct State {
+    pub changes: Signal<u64>,
+    pub sequence: Stored<u64>,
+    pub setup: Signal<bool>,
+    pub returning: Signal<bool>,
+    pub focus_add: Stored<bool>,
+    pub error: Signal<String>,
+    pub checking: Signal<bool>,
+    pub options: Stored<ImportOptions>,
+    pub last_batches: Stored<std::collections::HashMap<i64, BatchId>>,
+    pub selected: Signal<std::collections::HashMap<BatchId, ItemId>>,
+    configuration: Signal<Option<Rc<Configuration>>>,
+    opened_target: Stored<Option<(u64, EntryTarget)>>,
+}
+
+struct Configuration {
+    category: Option<i64>,
+    revision: u64,
+    categories: Vec<Category>,
+    storage: Option<String>,
+    writable: bool,
+    target: Result<EntryTarget, String>,
+}
+
+impl State {
+    pub fn new(changes: Signal<u64>, options: ImportOptions) -> Self {
+        Self {
+            changes,
+            sequence: stored(0),
+            setup: signal(false),
+            returning: signal(false),
+            focus_add: stored(false),
+            error: signal(String::new()),
+            checking: signal(false),
+            options: stored(options),
+            last_batches: stored(Default::default()),
+            selected: signal(Default::default()),
+            configuration: signal_with(None, SignalEquals::Never),
+            opened_target: stored(None),
+        }
+    }
+
+    pub fn track_configuration(self, app: App) {
+        effect(move || {
+            let category = app.category.get();
+            let revision = app.revision.get();
+            let db = app.db();
+            let task = run_service(async move {
+                let categories = category_list(db.clone()).await?;
+                let storage = settings::storage_get_path(db.clone())
+                    .await?
+                    .filter(|p| !p.is_empty());
+                let target = match category {
+                    Some(id) => db.imports().capture_target(id).await,
+                    None => Err("Choose a category".into()),
+                };
+                let writable = match (&target, &storage) {
+                    (Ok(_), _) => true,
+                    (Err(_), Some(path)) => settings::probe_storage_path(path.into()).await.is_ok(),
+                    _ => false,
+                };
+                Ok::<_, String>(Configuration {
+                    category,
+                    revision,
+                    categories,
+                    storage,
+                    writable,
+                    target,
+                })
+            });
+            let abort = task.abort_handle();
+            cleanup(move || abort.abort());
+            spawn(async move {
+                let result = task.await;
+                if category != app.category.get_untracked()
+                    || revision != app.revision.get_untracked()
+                {
+                    return;
+                }
+                match result {
+                    Ok(Ok(config)) => self.configuration.set(Some(Rc::new(config))),
+                    Ok(Err(error)) => self.error.set(error),
+                    Err(_) => {}
+                }
+            });
+        });
+    }
+
+    pub fn next_intent(self) -> u64 {
+        self.sequence.with(|serial| {
+            *serial += 1;
+            *serial
+        })
+    }
+
+    pub(super) fn current(self, intent: u64) -> bool {
+        self.sequence.with(|serial| *serial == intent)
+    }
+
+    fn target(self, app: App) -> Option<Result<EntryTarget, String>> {
+        let category = app.category.get_untracked()?;
+        let revision = app.revision.get_untracked();
+        if let Some(target) = self.opened_target.with(|opened| {
+            opened
+                .as_ref()
+                .filter(|(version, target)| *version == revision && target.category() == category)
+                .map(|(_, target)| target.clone())
+        }) {
+            return Some(Ok(target));
+        }
+        self.configuration.with_untracked(|config| {
+            config
+                .as_ref()
+                .filter(|c| c.category == Some(category) && c.revision == revision)
+                .map(|c| c.target.clone())
+        })
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AddAvailability {
+    Checking,
+    NeedsSetup,
+    Ready,
+}
+
+pub fn add_menu(app: App) -> AnyElement {
+    let available = computed(move || {
+        let current = app.category.get();
+        if current.is_none() {
+            return AddAvailability::NeedsSetup;
+        }
+        let revision = app.revision.get();
+        app.import_entry.configuration.with(|config| {
+            match config
+                .as_ref()
+                .filter(|c| c.category == current && c.revision == revision)
+            {
+                Some(config) if config.target.is_ok() => AddAvailability::Ready,
+                Some(_) => AddAvailability::NeedsSetup,
+                None => AddAvailability::Checking,
+            }
+        })
+    });
+    dynamic(move || {
+        let availability = available.get();
+        if availability == AddAvailability::Ready {
+            let focus = element_ref();
+            if app
+                .import_entry
+                .focus_add
+                .with(|pending| std::mem::take(pending))
+            {
+                spawn(async move {
+                    focus.focus();
+                });
+            }
+            menu(
+                primary_trigger("Add", Icon::Plus)
+                    .element_ref(&focus)
+                    .label("Add files"),
+            )
+            .child(menu_item("Choose files…", None, move || {
+                begin_import(app, SourceAction::Files)
+            }))
+            .child(menu_item("Choose folders…", None, move || {
+                begin_import(app, SourceAction::Folders)
+            }))
+            .into_element()
+        } else {
+            control(
+                "Add",
+                Variant::Primary,
+                ButtonSize::Md,
+                Some(Icon::Plus),
+                move || begin_import(app, SourceAction::OpenImport),
+            )
+            .accessibility_label("Add files")
+            .disabled(availability == AddAvailability::Checking)
+            .into_element()
+        }
+    })
+    .into_element()
+}
+
+pub fn open(app: App) {
+    begin_import(app, SourceAction::OpenImport)
+}
+
+pub fn drop_urls(app: App, urls: &[String]) {
+    let mut paths = Vec::new();
+    let mut unreadable = Vec::new();
+    for uri in urls {
+        match url::Url::parse(uri)
+            .ok()
+            .and_then(|url| url.to_file_path().ok())
+        {
+            Some(path) => paths.push(path),
+            None => unreadable.push(uri.as_str()),
+        }
+    }
+    let warning =
+        (!unreadable.is_empty()).then(|| format!("Cannot read source · {}", unreadable.join(", ")));
+    if !paths.is_empty() {
+        begin_import(app, SourceAction::Drop(paths, warning));
+    } else if let Some(warning) = warning {
+        app.import_entry.error.set(warning);
+    }
+}
+
+pub(super) fn begin_import(app: App, action: SourceAction) {
+    let state = app.import_entry;
+    let intent = state.next_intent();
+    state.error.set(String::new());
+    state.checking.set(false);
+    let Some(category) = app.category.get_untracked() else {
+        show_setup(app, "Choose a target category, then add the sources again.");
+        return;
+    };
+    if let SourceAction::Drop(paths, warning) = action {
+        match state.target(app) {
+            Some(Ok(target)) => register(app, intent, target, paths, warning),
+            Some(Err(reason)) => show_setup(
+                app,
+                &format!("{} Add the sources again.", explanation(&reason)),
+            ),
+            None => state.error.set(
+                "Checking the import configuration. Add the sources again when it is ready.".into(),
+            ),
+        }
+        return;
+    }
+
+    let imports = app.db().imports();
+    let revision = app.revision.get_untracked();
+    let task = run_service(async move { imports.capture_target(category).await });
+    app.owner.run(|| {
+        spawn(async move {
+            let target = task.await.map_err(|e| e.to_string()).and_then(|r| r);
+            if !state.current(intent) {
+                return;
+            }
+            let target = match target {
+                Ok(target) => target,
+                Err(reason) => {
+                    show_setup(app, explanation(&reason));
+                    return;
+                }
+            };
+            let folders = match action {
+                SourceAction::OpenImport => {
+                    state
+                        .opened_target
+                        .with(|opened| *opened = Some((revision, target)));
+                    app.navigate(Page::Import);
+                    return;
+                }
+                SourceAction::Folders => true,
+                SourceAction::Files => false,
+                SourceAction::Drop(..) => unreachable!(),
+            };
+            let pick = state.options.with(|options| options.pick_sources.clone());
+            let paths = match pick {
+                Some(pick) => pick(folders),
+                None if folders => rfd::FileDialog::new().pick_folders(),
+                None => rfd::FileDialog::new().pick_files(),
+            };
+            if let Some(paths) = paths.filter(|p| !p.is_empty()) {
+                register(app, intent, target, paths, None);
+            }
+        })
+    });
+}
+
+fn register(
+    app: App,
+    intent: u64,
+    target: EntryTarget,
+    paths: Vec<PathBuf>,
+    warning: Option<String>,
+) {
+    let state = app.import_entry;
+    let imports = app.db().imports();
+    let before = state
+        .options
+        .with(|options| options.before_completion.clone());
+    let fixture_paths = before.as_ref().map(|_| paths.clone());
+    let category = target.category();
+    state.checking.set(true);
+    let ticket = imports.register(target, paths);
+    let task = run_service(async move {
+        let checked = imports.validate(&ticket).await;
+        if let Some((before, paths)) = before.zip(fixture_paths) {
+            if let Err(e) = tokio::task::spawn_blocking(move || before(&paths)).await {
+                imports.cancel_gesture(&ticket);
+                return Err(e.to_string());
+            }
+        }
+        imports.complete_validation(ticket, checked)
+    });
+    app.owner.run(|| {
+        spawn(async move {
+            let result = task.await.map_err(|e| e.to_string()).and_then(|r| r);
+            if let Ok(batch) = result.as_ref() {
+                state
+                    .last_batches
+                    .with(|batches| batches.insert(category, *batch));
+                state.changes.update(|n| *n += 1);
+            }
+            if !state.current(intent) {
+                return;
+            }
+            state.checking.set(false);
+            match result {
+                Ok(_) => {
+                    if app.page.get_untracked() != Page::Import {
+                        app.navigate(Page::Import);
+                    }
+                    if let Some(warning) = warning {
+                        state.error.set(warning);
+                    }
+                }
+                Err(reason) => {
+                    app.refresh();
+                    state
+                        .error
+                        .set(format!("{} Add the sources again.", explanation(&reason)));
+                }
+            }
+        })
+    });
+}
+
+fn explanation(reason: &str) -> &str {
+    match reason {
+        "IMPORT_STORAGE_UNCONFIGURED" => "Choose a writable storage folder in Settings.",
+        "IMPORT_CATEGORY_UNAVAILABLE" | "IMPORT_RULES_CHANGED" | "IMPORT_GESTURE_SETTLED" => {
+            "The target category or its schema changed. Check the target category."
+        }
+        "STORAGE_ROOT_CHANGED" | "IMPORT_TARGET_CHANGED" => {
+            "The storage folder or its volume changed. Check the storage folder in Settings."
+        }
+        _ => reason,
+    }
+}
+
+fn show_setup(app: App, feedback: &str) {
+    app.navigate(Page::Library);
+    app.import_entry.setup.set(true);
+    app.import_entry.error.set(feedback.to_owned());
+}
+
+fn open_settings(app: App) {
+    app.navigate(Page::Settings);
+    app.import_entry.returning.set(true);
+}
+
+pub fn return_from_settings(app: App) {
+    app.refresh();
+    app.navigate(Page::Library);
+    app.import_entry
+        .setup
+        .set(app.category.get_untracked().is_none());
+    app.import_entry.focus_add.with(|pending| *pending = true);
+}
+
+pub fn feedback(app: App) -> AnyElement {
+    dynamic(move || {
+        let message = app.import_entry.error.get();
+        if app.import_entry.checking.get() {
+            caption("Checking sources…").into_element()
+        } else if message.is_empty() {
+            view().into_element()
+        } else {
+            notice(message).into_element()
+        }
+    })
+    .into_element()
+}
+
+pub fn setup(app: App, empty_library: bool) -> AnyElement {
+    let create = signal(false);
+    let config = dynamic(move || {
+        let Some(config) = app.import_entry.configuration.get() else {
+            return caption("Checking import settings…").into_element();
+        };
+        let category = app.category.get();
+        let known = config.categories.iter().any(|c| Some(c.id) == category);
+        let storage_label = match (&config.storage, config.writable) {
+            (None, _) => "Choose a writable folder for your library files.".into(),
+            (Some(path), true) => path.clone(),
+            (Some(path), false) => format!("Storage folder unavailable · {path}"),
+        };
+        let writable = config.writable;
+        let mut categories = row().gap_2();
+        if !config.categories.is_empty() {
+            categories = categories.child(select(
+                "Category",
+                config
+                    .categories
+                    .iter()
+                    .map(|c| (c.id.to_string(), c.name.clone()))
+                    .collect(),
+                move || app.category.get().map(|id| id.to_string()),
+                move |value| {
+                    if let Ok(id) = value.parse() {
+                        choose_category(app, id, writable);
+                    }
+                },
+            ));
+        }
+        categories = categories.child(control(
+            "New category",
+            if config.writable && !known {
+                Variant::Primary
+            } else {
+                Variant::Default
+            },
+            ButtonSize::Md,
+            Some(Icon::Plus),
+            move || create.set(true),
+        ));
+        view()
+            .gap_3()
+            .child(setting(
+                "Storage folder",
+                Some(&storage_label),
+                control(
+                    if config.writable {
+                        "Change storage folder…"
+                    } else {
+                        "Choose storage folder…"
+                    },
+                    if config.writable {
+                        Variant::Default
+                    } else {
+                        Variant::Primary
+                    },
+                    ButtonSize::Md,
+                    None,
+                    move || open_settings(app),
+                ),
+            ))
+            .child(setting(
+                "Category",
+                (!known).then_some("Choose an existing category or create a shelf."),
+                categories,
+            ))
+            .into_element()
+    });
+    let dialog = admin::new_import_category(app, create, move |id| {
+        let writable = app
+            .import_entry
+            .configuration
+            .get_untracked()
+            .is_some_and(|c| c.writable);
+        choose_category(app, id, writable);
+    });
+    page_scroll(
+        740.,
+        view()
+            .gap_4()
+            .child(empty(
+                if empty_library {
+                    "Your library is empty"
+                } else {
+                    "Set up import"
+                },
+                "Choose where to store your files and which category to import them into.",
+            ))
+            .child(config)
+            .child(dialog),
+    )
+    .into_element()
+}
+
+fn choose_category(app: App, category: i64, writable: bool) {
+    app.open_shelf(Some(category));
+    app.import_entry.setup.set(!writable);
+    app.import_entry.focus_add.with(|pending| *pending = true);
+}

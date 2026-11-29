@@ -227,6 +227,15 @@ impl ImportBatches {
     }
 
     async fn edit(&self, attempt: Attempt, draft: ReviewDraft) -> Result<(), String> {
+        self.update_draft(attempt, draft)?.await
+    }
+
+    /// Publish the user's edit in input order, then check catalog conflicts off the UI thread.
+    pub fn update_draft(
+        &self,
+        attempt: Attempt,
+        draft: ReviewDraft,
+    ) -> Result<impl std::future::Future<Output = Result<(), String>> + Send + 'static + use<>, String> {
         let mut changes = Changes::default();
         let (category, draft_revision) = {
             let mut state = self.app.imports.state.lock().unwrap();
@@ -250,6 +259,16 @@ impl ImportBatches {
             (category, revision)
         };
         self.publish(changes);
+        let imports = self.clone();
+        Ok(async move { imports.check_edited_title(attempt, category, draft_revision).await })
+    }
+
+    async fn check_edited_title(
+        &self,
+        attempt: Attempt,
+        category: i64,
+        draft_revision: u64,
+    ) -> Result<(), String> {
         let titles = async {
             let mut db = self.app.pool.acquire().await.map_err(|e| e.to_string())?;
             CatalogTitles::load(&mut db, category).await
@@ -946,6 +965,13 @@ fn stale() -> String {
 impl ItemView {
     fn is_editable(&self) -> bool {
         matches!(self.state, AnalysisState::Ready | AnalysisState::Review)
+    }
+
+    pub fn can_submit_review(&self) -> bool {
+        self.is_editable() && !self.checking_title && self.missing_fields.is_empty()
+            && self.draft.as_ref().is_some_and(|draft| {
+                crate::commands::validation::validate_display_name(&draft.display_name).is_ok()
+            })
     }
 
     pub(super) fn is_terminal(&self) -> bool {

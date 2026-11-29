@@ -286,7 +286,7 @@ pub(super) fn file_table(
                         let closed = popup_menu_at(
                             vec![
                                 MenuItem::new("View details")
-                                    .on_select(move || app.page.set(Page::File(id))),
+                                    .on_select(move || app.navigate(Page::File(id))),
                             ],
                             point(hit.x, hit.y),
                         );
@@ -572,7 +572,7 @@ fn file_menu(app: App, file: &FileListItem, selection: Selection, about: View) -
     let path = file.path.clone();
     context_menu(about)
         .child(menu_item("View details", Some(Icon::Open), move || {
-            app.page.set(Page::File(id))
+            app.navigate(Page::File(id))
         }))
         .child(menu_item(
             if on { "Unfavorite" } else { "Favorite" },

@@ -1,7 +1,8 @@
 use crate::{admin, catalog, detail, imports, reader, settings, ui::*};
 use biblio_core::{
     Library,
-    commands::{category::category_list, processing::FilePreparedImport},
+    commands::category::category_list,
+    imports::batches::{AnalysisState, BatchId},
 };
 use nsh_core::{
     desktop::{MenuRole, TitleBarStyle},
@@ -52,10 +53,7 @@ pub struct App {
     pub revision: Signal<u64>,
     pub message: Signal<String>,
     pub busy: Signal<bool>,
-    pub pending: Signal<Vec<FilePreparedImport>>,
-    pub analyzing: Signal<Vec<String>>,
-    pub sources: Signal<Vec<String>>,
-    pub roots: Stored<std::collections::HashMap<String, String>>,
+    pub import_entry: imports::entry::State,
     pub browse: catalog::BrowseState,
     /// Bumped to ask the library's search field for the keyboard focus.
     pub find: Signal<u64>,
@@ -69,6 +67,19 @@ pub struct App {
 impl App {
     pub fn db(self) -> Library {
         self.service.with(|s| s.clone())
+    }
+    pub fn navigate(self, page: Page) {
+        self.import_entry.next_intent();
+        self.import_entry.setup.set(false);
+        self.import_entry.returning.set(false);
+        self.import_entry.focus_add.with(|pending| *pending = false);
+        self.import_entry.error.set(String::new());
+        self.import_entry.checking.set(false);
+        self.page.set(page);
+    }
+    pub fn open_shelf(self, category: Option<i64>) {
+        self.category.set(category);
+        self.navigate(Page::Library);
     }
     pub fn refresh(self) {
         self.revision.update(|n| *n += 1);
@@ -183,6 +194,14 @@ impl App {
 }
 
 pub fn start(dir: PathBuf, writes: reader::writes::ReaderWrites) -> AnyElement {
+    start_with_import_options(dir, writes, imports::entry::ImportOptions::default())
+}
+
+pub fn start_with_import_options(
+    dir: PathBuf,
+    writes: reader::writes::ReaderWrites,
+    options: imports::entry::ImportOptions,
+) -> AnyElement {
     stored(reader::writes::WindowWriter(writes.clone()));
     let writes = stored(writes);
     let (tx, mut rx) = mpsc::unbounded_channel();
@@ -207,30 +226,30 @@ pub fn start(dir: PathBuf, writes: reader::writes::ReaderWrites) -> AnyElement {
     spawn(async move {
         ready.set(Some(open.await.map_err(|e| e.to_string()).and_then(|r| r)));
     });
-    let pending = signal_with(Vec::<FilePreparedImport>::new(), SignalEquals::Never);
-    let analyzing = signal(Vec::<String>::new());
-    let sources = signal(Vec::<String>::new());
+    let batch_changes = signal(0u64);
     let revision = signal(0u64);
     let message = signal(String::new());
     spawn(async move {
+        let mut receipts = std::collections::HashMap::new();
         while let Some((name, data)) = rx.recv().await {
-            if name == "file-prepared" {
-                match serde_json::from_value::<FilePreparedImport>(data) {
-                    Ok(file) if analyzing.get_untracked().contains(&file.path) => {
-                        analyzing.update(|paths| paths.retain(|p| p != &file.path));
-                        pending.update(|items| items.push(file));
+            if name == "import-batch-changed" {
+                if let Ok(id) = serde_json::from_value::<BatchId>(data["batch"].clone()) {
+                    let view = ready.with_untracked(|state| match state {
+                        Some(Ok((db, _, _))) => db.imports().snapshot(id),
+                        _ => None,
+                    });
+                    if let Some(view) = view {
+                        let count = view
+                            .items
+                            .iter()
+                            .filter(|row| matches!(row.state, AnalysisState::Imported(_)))
+                            .count();
+                        if count > 0 && receipts.insert(id, count) != Some(count) {
+                            revision.update(|n| *n += 1);
+                        }
                     }
-                    Err(e) => message.set(e.to_string()),
-                    _ => {}
                 }
-            } else if name == "import-analysis-failed" {
-                let status = data["status"].as_str().unwrap_or_default();
-                if let Some(path) = data["current_file"].as_str() {
-                    if analyzing.get_untracked().iter().any(|p| p == path) {
-                        analyzing.update(|paths| paths.retain(|p| p != path));
-                        message.set(format!("{path} · {status}"));
-                    }
-                }
+                batch_changes.update(|n| *n += 1);
             } else if name.starts_with("remote-") {
                 let status = data["status"].as_str().unwrap_or_default();
                 message.set(format!(
@@ -267,10 +286,7 @@ pub fn start(dir: PathBuf, writes: reader::writes::ReaderWrites) -> AnyElement {
                     revision,
                     message,
                     busy: signal(false),
-                    pending,
-                    analyzing,
-                    sources,
-                    roots: stored(std::collections::HashMap::new()),
+                    import_entry: imports::entry::State::new(batch_changes, options.clone()),
                     reader: reader::navigation::Navigation::new(),
                     writes,
                     owner: Owner::current(),
@@ -289,7 +305,7 @@ fn chrome(app: App, menu: Signal<bool>) {
     set_title_bar(TitleBarStyle::Hidden, Some(px(52.)));
     let go = move |page: Page| {
         menu.set(false);
-        app.page.set(page);
+        app.navigate(page);
     };
     set_application_menu(vec![
         MenuItem::submenu(
@@ -313,7 +329,10 @@ fn chrome(app: App, menu: Signal<bool>) {
             [
                 MenuItem::new("Import Files…")
                     .shortcut("mod+i")
-                    .on_select(move || go(Page::Import)),
+                    .on_select(move || {
+                        menu.set(false);
+                        imports::entry::open(app);
+                    }),
                 MenuItem::separator(),
                 MenuItem::role(MenuRole::Close),
             ],
@@ -340,8 +359,8 @@ fn chrome(app: App, menu: Signal<bool>) {
                 MenuItem::new("All Files")
                     .shortcut("mod+1")
                     .on_select(move || {
-                        app.category.set(None);
-                        go(Page::Library);
+                        menu.set(false);
+                        app.open_shelf(None);
                     }),
                 MenuItem::new("Back to Library")
                     .shortcut("mod+[")
@@ -372,7 +391,7 @@ fn chrome(app: App, menu: Signal<bool>) {
 fn find(app: App, menu: Signal<bool>) {
     menu.set(false);
     if !matches!(app.page.get_untracked(), Page::Library) {
-        app.page.set(Page::Library);
+        app.navigate(Page::Library);
     }
     app.find.update(|n| *n += 1);
 }
@@ -389,15 +408,18 @@ fn find_on_current_page(app: App, menu: Signal<bool>) {
 fn shortcuts(app: App, menu: Signal<bool>) {
     let go = move |page: Page| {
         menu.set(false);
-        app.page.set(page);
+        app.navigate(page);
     };
     on_key("mod+k", move |_| find(app, menu));
     on_key("mod+f", move |_| find_on_current_page(app, menu));
-    on_key("mod+i", move |_| go(Page::Import));
+    on_key("mod+i", move |_| {
+        menu.set(false);
+        imports::entry::open(app);
+    });
     on_key("mod+,", move |_| go(Page::Settings));
     on_key("mod+1", move |_| {
-        app.category.set(None);
-        go(Page::Library);
+        menu.set(false);
+        app.open_shelf(None);
     });
     on_key("mod+[", move |_| {
         menu.set(false);
@@ -429,6 +451,7 @@ fn status_bar(app: App) -> View {
 }
 
 fn workspace(app: App) -> AnyElement {
+    app.import_entry.track_configuration(app);
     let menu = signal(false);
     shortcuts(app, menu);
     chrome(app, menu);
@@ -545,6 +568,22 @@ fn nav_group(name: &str) -> Text {
 }
 
 fn navigation(app: App, menu: Signal<bool>, narrow: Memo<bool>) -> View {
+    let categories = app.resource(move || {
+        app.revision.get();
+        category_list(app.db())
+    });
+    let categories = computed(move || {
+        categories.with(|result| {
+            result
+                .as_deref()
+                .and_then(|result| result.as_ref().ok())
+                .map(|list| {
+                    list.iter()
+                        .map(|category| (category.id, category.name.clone()))
+                        .collect::<Vec<_>>()
+                })
+        })
+    });
     let library = view()
         .gap(px(2.))
         .child(nav_group("Library"))
@@ -557,21 +596,21 @@ fn navigation(app: App, menu: Signal<bool>, narrow: Memo<bool>) -> View {
             None,
         ))
         .child(dynamic(move || {
-            app.revision.get();
-            app.load(category_list(app.db()), move |categories| {
-                let mut list = view().gap(px(2.));
-                for cat in categories {
-                    list = list.child(nav_item(
-                        app,
-                        menu,
-                        &cat.name,
-                        Icon::Book,
-                        Page::Library,
-                        Some(cat.id),
-                    ));
-                }
-                list.into_element()
-            })
+            let Some(categories) = categories.get() else {
+                return caption("Loading…").into_element();
+            };
+            let mut list = view().gap(px(2.));
+            for (id, name) in categories {
+                list = list.child(nav_item(
+                    app,
+                    menu,
+                    &name,
+                    Icon::Book,
+                    Page::Library,
+                    Some(id),
+                ));
+            }
+            list.into_element()
         }));
     let group = |name: &str, items: &[(Page, &str, Icon)]| {
         let mut list = view().gap(px(2.)).child(nav_group(name));
@@ -721,9 +760,10 @@ fn nav_item(
     };
     nav_button(name, glyph, selected, move || {
         if target == Page::Library {
-            app.category.set(category);
+            app.open_shelf(category);
+        } else {
+            app.navigate(target);
         }
-        app.page.set(target);
         menu.set(false);
     })
 }

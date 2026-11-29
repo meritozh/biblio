@@ -172,7 +172,7 @@ fn categories(app: App) -> AnyElement {
                         let cat = editing
                             .get()
                             .and_then(|id| cats.iter().find(|c| c.id == id));
-                        category_form(app, cat, schemas_of(schemas).as_slice(), open)
+                        category_form(app, cat, schemas_of(schemas).as_slice(), open, |_| {})
                     }
                     Some(Err(e)) => label(e.clone()).into_element(),
                     None => view().into_element(),
@@ -220,11 +220,29 @@ fn view_defaults(config: Option<&str>) -> String {
     format!("{name} {}", if desc { "↓" } else { "↑" })
 }
 
+pub fn new_import_category(
+    app: App,
+    open: Signal<bool>,
+    created: impl Fn(i64) + Copy + 'static,
+) -> AnyElement {
+    modal(
+        open,
+        || "New category".to_owned(),
+        560.,
+        move || {
+            app.load(api::schemas::schema_list(app.db()), move |schemas| {
+                category_form(app, None, schemas, open, created)
+            })
+        },
+    )
+}
+
 fn category_form(
     app: App,
     cat: Option<&api::Category>,
     schemas: &[api::schemas::SchemaDefinition],
     open: Signal<bool>,
+    created: impl Fn(i64) + Copy + 'static,
 ) -> AnyElement {
     let id = cat.map(|c| c.id);
     let name = signal(cat.map(|c| c.name.clone()).unwrap_or_default());
@@ -273,9 +291,14 @@ fn category_form(
                     close,
                 );
             } else {
-                app.save_then(
+                app.local_job(
                     category::category_create(app.db(), name, desc, slug, cfg),
-                    close,
+                    move |category| {
+                        close();
+                        app.message.set("Saved".into());
+                        app.refresh();
+                        created(category.id);
+                    },
                 );
             }
         },
@@ -480,7 +503,7 @@ fn duplicate_groups(app: App) -> AnyElement {
                                         Variant::Ghost,
                                         ButtonSize::Sm,
                                         Some(Icon::Open),
-                                        move || app.page.set(Page::File(id)),
+                                        move || app.navigate(Page::File(id)),
                                     )
                                     .justify_start(),
                                 );

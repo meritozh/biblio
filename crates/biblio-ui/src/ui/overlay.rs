@@ -89,6 +89,32 @@ pub fn trigger(name: &str, glyph: Option<Icon>, show_caption: bool, chevron: boo
     face
 }
 
+/// The primary face for a page's creating command when it opens a menu.
+pub fn primary_trigger(name: &str, glyph: Icon) -> View {
+    view()
+        .label(name.to_owned())
+        .flex_row()
+        .items_center()
+        .gap(px(6.))
+        .min_h(px(32.))
+        .px(px(12.))
+        .rounded(px(RADIUS))
+        .bg(accent)
+        .hover(|s| s.opacity(0.9))
+        .active(|s| s.opacity(0.8).scale(press_scale(0.97)))
+        .focus(|s| {
+            s.outline(px(2.))
+                .outline_color(accent)
+                .outline_offset(px(1.))
+        })
+        .child(icon(glyph, on_accent))
+        .child(
+            label(name.to_owned())
+                .text_color(on_accent)
+                .font_weight(FontWeight::MEDIUM),
+        )
+}
+
 /// A menu opened by `opener`.
 pub fn menu(opener: View) -> nsh_base::MenuElement {
     nsh_base::menu()

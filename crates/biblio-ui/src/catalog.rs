@@ -297,16 +297,7 @@ fn browse(app: App, category: Option<&Category>) -> AnyElement {
                     Some(Icon::Shuffle),
                     move || lucky.set(true),
                 ))
-                .child(
-                    control(
-                        "Add",
-                        Variant::Primary,
-                        ButtonSize::Md,
-                        Some(Icon::Plus),
-                        move || app.page.set(Page::Import),
-                    )
-                    .accessibility_label("Add files"),
-                )
+                .child(imports::entry::add_menu(app))
                 .into_element(),
         ),
     );
@@ -421,8 +412,14 @@ fn browse(app: App, category: Option<&Category>) -> AnyElement {
     });
     let results = dynamic(move || {
         let (kind, is_grid, _) = state.get();
+        if app.import_entry.setup.get() {
+            return untracked(|| {
+                imports::entry::setup(app, kind == 1 && cat_id.is_none() && !filtered())
+            });
+        }
         untracked(|| match kind {
             0 => view().px(inset).child(caption("Loading…")).into_element(),
+            1 if !filtered() && cat_id.is_none() => imports::entry::setup(app, true),
             1 => shelf_empty(filtered(), cat_id.is_some()),
             3 => match groups.get().as_deref() {
                 Some(Err(e)) => view().px(inset).child(label(e.clone())).into_element(),
@@ -450,13 +447,14 @@ fn browse(app: App, category: Option<&Category>) -> AnyElement {
             .flex_1()
             .min_h_0()
             .child(toolbar)
+            .child(imports::entry::feedback(app))
             .child(view().px(inset).child(search::chips(chips)))
             .child(view().px(inset).child(selection.bar(app, shown)))
             .child(breadcrumb)
             .child(view().flex_1().min_h_0().child(results))
             .child(picks),
     )
-    .on_file_drop(move |e: &FileDropEvent| imports::drop_urls(app, &e.uris))
+    .on_file_drop(move |e: &FileDropEvent| imports::entry::drop_urls(app, &e.uris))
     .into_element()
 }
 

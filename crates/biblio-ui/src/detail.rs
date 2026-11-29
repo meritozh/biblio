@@ -244,7 +244,7 @@ fn actions(app: App, file: &api::FileWithDetails) -> impl IntoElement {
                 true,
                 move || {
                     app.job(file::delete_move::file_delete(app.db(), id), move |_| {
-                        app.page.set(Page::Library);
+                        app.navigate(Page::Library);
                         app.refresh();
                     })
                 },

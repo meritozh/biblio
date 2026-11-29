@@ -1,4 +1,4 @@
-use biblio_ui::root;
+use biblio_ui::{ImportOptions, root, root_with_import_options};
 use nsh_core::prelude::{px, size};
 use nsh_engine::EngineConfig;
 use nsh_testing::Headless;
@@ -71,6 +71,10 @@ fn shelf(dir: &Path, names: Vec<String>) -> PathBuf {
 
 fn window(config: &Path) -> Headless {
     let root = root(config).unwrap();
+    headless(root)
+}
+
+fn headless(root: nsh_core::element::Root) -> Headless {
     Headless::start(EngineConfig {
         environment: nsh_core::platform::Environment {
             os: nsh_core::platform::Os::MacOs,
@@ -80,6 +84,37 @@ fn window(config: &Path) -> Headless {
         ..EngineConfig::new(root)
     })
     .unwrap()
+}
+
+/// Closing the desktop engine drops the library handles. Service workers
+/// finish asynchronously, so wait for the fixture's profile lock to close.
+fn wait_for_profile_closed(config: &Path) -> Result<(), String> {
+    use std::{
+        fs::{OpenOptions, TryLockError},
+        time::Instant,
+    };
+
+    let path = config.join("transfer-work/library.lock");
+    let lock = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&path)
+        .map_err(|error| format!("Open profile lock {}: {error}", path.display()))?;
+    let deadline = Instant::now() + WAIT;
+    loop {
+        match lock.try_lock() {
+            Ok(()) => return Ok(()),
+            Err(TryLockError::WouldBlock) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(error) => {
+                return Err(format!(
+                    "Profile did not close at {}: {error}",
+                    path.display()
+                ));
+            }
+        }
+    }
 }
 
 fn grid_details(app: &mut Headless, card: &str) -> Result<(), String> {
@@ -120,18 +155,19 @@ fn import_search_favorite_edit_and_reopen() -> Result<(), String> {
     app.wait_for("label:Edit Books")?;
     app.press("id:navigation >> label:Books")?;
     app.wait_for("This category is empty")?;
-    app.press("label:Add files")?;
-    app.wait_for("label:Analyze selected files")?;
+    app.press_key("mod+i")?;
+    app.wait_for("label:Choose files")?;
     app.drop_files(
-        "label:Analyze selected files",
+        "label:Choose files",
         vec![url::Url::from_file_path(&source).unwrap().to_string()],
     )?;
-    app.wait_for("1 selected · 0 analyzing · 0 ready for review")?;
-    app.press("label:Analyze selected files")?;
     app.wait_for("label:Import this file")?;
     app.clear("label:Title")?;
     app.type_text("label:Title", "Autumn catalogue")?;
+    app.wait_for("Autumn catalogue.txt · Ready for review")?;
     app.press("label:Import this file")?;
+    app.wait_for("1 file into Books")?;
+    app.press("label:Confirm import")?;
     app.wait_for("Imported")?;
     assert!(source.is_file(), "copy mode retains the source");
     app.press("label:All files")?;
@@ -148,6 +184,7 @@ fn import_search_favorite_edit_and_reopen() -> Result<(), String> {
     app.press("label:Save file")?;
     app.wait_for("Autumn shelves")?;
     drop(app);
+    wait_for_profile_closed(&config)?;
     let mut reopened = window(&config);
     reopened.wait_for("label:Autumn shelves")?;
     reopened.wait_for("label:Unfavorite")?;
@@ -256,14 +293,16 @@ fn file_menu_asks_before_deleting() -> Result<(), String> {
     app.wait_for("id:navigation >> label:Ledgers")?;
     app.press("id:navigation >> label:Ledgers")?;
     app.wait_for("This category is empty")?;
-    app.press("label:Add files")?;
+    app.press_key("mod+i")?;
+    app.wait_for("label:Choose files")?;
     app.drop_files(
-        "label:Analyze selected files",
+        "label:Choose files",
         vec![url::Url::from_file_path(&source).unwrap().to_string()],
     )?;
-    app.press("label:Analyze selected files")?;
     app.wait_for("label:Import this file")?;
     app.press("label:Import this file")?;
+    app.wait_for("1 file into Ledgers")?;
+    app.press("label:Confirm import")?;
     app.wait_for("Imported")?;
     app.press("id:navigation >> label:Ledgers")?;
     grid_details(&mut app, "label:Winter ledger.txt")?;
@@ -566,4 +605,701 @@ fn grouped_view_opens_a_group_and_selects_what_is_shown() -> Result<(), String> 
     app.wait_for("This category is empty")?;
     app.press("label:Select all shown")?;
     app.wait_for("0 selected")
+}
+
+fn drop_path(app: &mut Headless, onto: &str, source: &Path) -> Result<(), String> {
+    app.drop_files(
+        onto,
+        vec![url::Url::from_file_path(source).unwrap().to_string()],
+    )
+}
+
+fn wait_for_add(app: &mut Headless) -> Result<(), String> {
+    app.wait_until("the shelf's Add button is ready", WAIT, |screen| {
+        screen
+            .press_target("label:Add files")
+            .is_ok_and(|target| target.is_some())
+    })
+}
+
+fn add_menu(app: &mut Headless, choice: &str) -> Result<(), String> {
+    wait_for_add(app)?;
+    app.press("label:Add files")?;
+    let choice = format!("label:{choice}");
+    app.wait_for(&choice)?;
+    app.press(&choice)
+}
+
+fn native_import_menu(app: &mut Headless) -> Result<(), String> {
+    use nsh_core::{
+        Command, EventKind, EventPayload, PayloadValue, ROOT_ID,
+        desktop::{DesktopCommand, MenuItem},
+    };
+    let id = app
+        .screen()
+        .commands()
+        .iter()
+        .rev()
+        .find_map(|(_, command)| {
+            let Command::Desktop(command) = command else {
+                return None;
+            };
+            let DesktopCommand::SetMenu(Some(items)) = command.as_ref() else {
+                return None;
+            };
+            items.iter().find_map(|item| match item {
+                MenuItem::Submenu { label, items, .. } if label == "File" => {
+                    items.iter().find_map(|item| match item {
+                        MenuItem::Action(item) if item.label == "Import Files…" => Some(item.id),
+                        _ => None,
+                    })
+                }
+                _ => None,
+            })
+        })
+        .ok_or("The File menu has no Import Files command")?;
+    app.engine().control().dispatch_event(
+        ROOT_ID,
+        EventKind::Menu,
+        EventPayload::Map(vec![("id", PayloadValue::Number(f64::from(id)))]),
+    );
+    Ok(())
+}
+
+#[test]
+fn setup_and_source_entry_points() -> Result<(), String> {
+    use std::{
+        collections::VecDeque,
+        fs,
+        sync::{Arc, Mutex},
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("config");
+    let storage = dir.path().join("books");
+    let sources = dir.path().join("sources");
+    let folder = sources.join("Folder");
+    fs::create_dir_all(&folder).unwrap();
+    fs::create_dir(&storage).unwrap();
+    let probe = storage.join(".biblio_test");
+    fs::write(&probe, "Keep this pre-existing file").unwrap();
+    let solo = sources.join("Picked.txt");
+    fs::write(&solo, "The picker source has an independent body.").unwrap();
+    let folder_book = folder.join("Folder member.txt");
+    fs::write(&folder_book, "The folder source has an independent body.").unwrap();
+    let dropped = sources.join("Dropped.txt");
+    fs::write(&dropped, "FIRST LIBRARY DROP BODY").unwrap();
+    let refused = sources.join("Unavailable.txt");
+    fs::write(&refused, "This selection should not be queued").unwrap();
+
+    let picks = Arc::new(Mutex::new(VecDeque::from([
+        (false, None),
+        (false, Some(vec![solo.clone()])),
+        (true, Some(vec![folder.clone()])),
+        (false, Some(vec![refused.clone()])),
+    ])));
+    let selected = picks.clone();
+    let replace_storage = storage.clone();
+    let original = dir.path().join("original-books");
+    let older = original.clone();
+    let mut app = headless(
+        root_with_import_options(
+            &config,
+            ImportOptions {
+                pick_sources: Some(Arc::new(move |folders| {
+                    let (expected, paths) = selected
+                        .lock()
+                        .unwrap()
+                        .pop_front()
+                        .expect("expected source chooser");
+                    assert_eq!(folders, expected);
+                    if paths
+                        .as_ref()
+                        .is_some_and(|paths| paths[0].ends_with("Unavailable.txt"))
+                    {
+                        fs::rename(&replace_storage, &older).unwrap();
+                        fs::create_dir(&replace_storage).unwrap();
+                    }
+                    paths
+                })),
+                ..Default::default()
+            },
+        )
+        .unwrap(),
+    );
+
+    app.wait_for("Your library is empty")?;
+    app.wait_for("label:Choose storage folder…")?;
+    drop_path(&mut app, "Your library is empty", &dropped)?;
+    app.wait_for("Choose a target category, then add the sources again.")?;
+    app.press("label:Choose storage folder…")?;
+    app.wait_for("label:Storage folder")?;
+    app.type_text("label:Storage folder", storage.to_str().unwrap())?;
+    app.press("label:Save storage folder")?;
+    app.wait_for("Saved")?;
+    app.press("label:Copy")?;
+    app.wait_for(
+        "Copies imported files into the storage folder and leaves the originals in place.",
+    )?;
+    app.press("label:Back to import setup")?;
+    app.wait_for(storage.to_str().unwrap())?;
+    app.press("label:New category")?;
+    app.wait_for("label:Category name")?;
+    app.type_text("label:Category name", "Novels")?;
+    app.press("label:Create category")?;
+    app.wait_for("This category is empty")?;
+    assert!(dropped.is_file(), "setup never consumes a rejected drop");
+    assert_eq!(
+        fs::read_to_string(&probe).unwrap(),
+        "Keep this pre-existing file"
+    );
+
+    add_menu(&mut app, "Choose files…")?;
+    app.wait_for("This category is empty")?;
+    native_import_menu(&mut app)?;
+    app.wait_for("label:Choose files")?;
+    assert!(!app.shows("Ready for review"));
+    app.press("id:navigation >> label:Novels")?;
+    app.wait_for("This category is empty")?;
+    add_menu(&mut app, "Choose files…")?;
+    app.wait_for("Picked.txt · Ready for review")?;
+    app.press("label:Choose folders")?;
+    app.wait_for("Folder member.txt · Ready for review")?;
+
+    app.press("id:navigation >> label:Novels")?;
+    app.wait_for("This category is empty")?;
+    wait_for_add(&mut app)?;
+    drop_path(&mut app, "This category is empty", &dropped)?;
+    app.wait_for("Dropped.txt · Ready for review")?;
+    app.press("label:Choose files")?;
+    app.wait_for("The storage folder or its volume changed. Check the storage folder in Settings. Add the sources again.")?;
+    assert!(refused.is_file());
+    assert!(!app.shows("Unavailable.txt · Ready for review"));
+    assert!(picks.lock().unwrap().is_empty());
+    fs::remove_dir(&storage).unwrap();
+    fs::rename(original, &storage).unwrap();
+
+    for source in [&solo, &folder_book, &dropped] {
+        assert!(source.is_file(), "analysis retains each source");
+    }
+    assert!(
+        fs::read_dir(storage.join("Novels"))
+            .unwrap()
+            .next()
+            .is_none()
+    );
+    app.press("label:Dropped.txt · Ready for review")?;
+    app.clear("label:Title")?;
+    app.type_text("label:Title", "Retitled from review")?;
+    app.wait_for("Dropped.txt · Ready for review")?;
+    app.press("label:Import 3 files")?;
+    app.wait_for("3 files into Novels")?;
+    app.wait_for("Retitled from review")?;
+    app.wait_for("Copy · Keep the source files")?;
+    app.press("label:Confirm import")?;
+    app.wait_for("label:Retitled from review")?;
+    app.press("label:Retitled from review")?;
+    app.wait_for("FIRST LIBRARY DROP BODY")?;
+    assert!(dropped.is_file(), "confirmed Copy retains the source");
+    assert!(
+        refused.is_file(),
+        "the stale picker selection was never accepted"
+    );
+    assert_eq!(fs::read_dir(storage.join("Novels")).unwrap().count(), 3);
+    Ok(())
+}
+
+/// A local, read-only fixture server for the model and VNDB boundaries.
+struct ImportResponses {
+    address: std::net::SocketAddr,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
+impl ImportResponses {
+    fn start(
+        mut response: impl FnMut(&str, &[u8]) -> (u16, &'static str, Vec<u8>) + Send + 'static,
+    ) -> Self {
+        use std::{
+            io::{BufRead, BufReader, Read, Write},
+            net::TcpListener,
+            sync::{
+                Arc,
+                atomic::{AtomicBool, Ordering},
+            },
+        };
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let address = listener.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let quit = stop.clone();
+        let worker = std::thread::spawn(move || {
+            while !quit.load(Ordering::Relaxed) {
+                let mut stream = match listener.accept() {
+                    Ok((stream, _)) => stream,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(2));
+                        continue;
+                    }
+                    Err(e) => panic!("import fixture listener: {e}"),
+                };
+                stream.set_nonblocking(false).unwrap();
+                stream.set_read_timeout(Some(WAIT)).unwrap();
+                let mut reader = BufReader::new(&mut stream);
+                let mut line = String::new();
+                if !reader.read_line(&mut line).is_ok_and(|len| len > 0) {
+                    continue;
+                }
+                let request = line.trim().to_owned();
+                let mut length = 0;
+                loop {
+                    line.clear();
+                    if !reader.read_line(&mut line).is_ok_and(|len| len > 0) || line == "\r\n" {
+                        break;
+                    }
+                    if let Some((key, value)) = line.split_once(':')
+                        && key.eq_ignore_ascii_case("content-length")
+                    {
+                        length = value.trim().parse().unwrap();
+                    }
+                }
+                let mut body = vec![0; length];
+                reader.read_exact(&mut body).unwrap();
+                let (status, mime, body) = response(&request, &body);
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {status} Fixture\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len(),
+                );
+                let _ = stream.write_all(&body);
+            }
+        });
+        Self {
+            address,
+            stop,
+            worker: Some(worker),
+        }
+    }
+
+    fn endpoint(&self, path: &str) -> String {
+        format!("http://{}{path}", self.address)
+    }
+}
+
+impl Drop for ImportResponses {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        self.worker.take().unwrap().join().unwrap();
+    }
+}
+
+#[test]
+fn late_sources_keep_the_active_editor_and_page() -> Result<(), String> {
+    use biblio_core::commands::{category, llm, settings};
+    use serde_json::json;
+    use std::{
+        fs,
+        sync::{Arc, Mutex, mpsc},
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("config");
+    let storage = dir.path().join("books");
+    fs::create_dir(&storage).unwrap();
+    let earlier = dir.path().join("Earlier.txt");
+    let later = dir.path().join("Later.txt");
+    let background = dir.path().join("Background.txt");
+    for source in [&earlier, &later, &background] {
+        fs::write(source, "Independent source").unwrap();
+    }
+    let (sent, received) = mpsc::channel();
+    let model = ImportResponses::start(move |request, body| {
+        assert!(request.starts_with("POST /v1/chat/completions "));
+        let request = std::str::from_utf8(body).unwrap();
+        let title = ["Earlier", "Later", "Background"]
+            .into_iter()
+            .find(|title| request.contains(&format!("{title}.txt")))
+            .expect("filename in model request");
+        sent.send(title).unwrap();
+        let body = json!({
+            "id": "fixture", "object": "chat.completion", "created": 0,
+            "model": "fixture", "choices": [{
+                "index": 0, "finish_reason": "tool_calls",
+                "message": {"role": "assistant", "content": "", "tool_calls": [{
+                    "id": "fixture-submit", "type": "function", "function": {
+                        "name": "submit", "arguments": json!({"display_name": title}).to_string()
+                    }
+                }]}
+            }],
+            "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}
+        });
+        (200, "application/json", body.to_string().into_bytes())
+    });
+    seed(&config, |db| async {
+        settings::settings_set(
+            db.clone(),
+            "storage_path".into(),
+            storage.display().to_string(),
+        )
+        .await?;
+        for name in ["First shelf", "Second shelf"] {
+            category::category_create(db.clone(), name.into(), None, "novel".into(), None).await?;
+        }
+        llm::llm_config_set(
+            db,
+            llm::LlmConfig {
+                enabled: true,
+                analyze_content: false,
+                base_url: model.endpoint("/v1"),
+                ..Default::default()
+            },
+        )
+        .await?;
+        Ok(())
+    });
+    let (began, wait_began) = mpsc::channel();
+    let (release, pending) = mpsc::channel();
+    let pending = Mutex::new(pending);
+    let mut app = headless(
+        root_with_import_options(
+            &config,
+            ImportOptions {
+                before_completion: Some(Arc::new(move |paths| {
+                    let source = paths[0].file_stem().unwrap().to_string_lossy();
+                    if source != "Later" {
+                        began.send(source.into_owned()).unwrap();
+                        pending
+                            .lock()
+                            .unwrap()
+                            .recv_timeout(Duration::from_secs(20))
+                            .unwrap();
+                    }
+                })),
+                ..Default::default()
+            },
+        )
+        .unwrap(),
+    );
+
+    app.wait_for("id:navigation >> label:First shelf")?;
+    app.press("id:navigation >> label:First shelf")?;
+    app.wait_for("This category is empty")?;
+    wait_for_add(&mut app)?;
+    app.press("label:Add files")?;
+    app.wait_for("label:Choose files…")?;
+    app.press_key("escape")?;
+    drop_path(&mut app, "This category is empty", &earlier)?;
+    assert_eq!(wait_began.recv_timeout(WAIT).unwrap(), "Earlier");
+
+    app.press("id:navigation >> label:Second shelf")?;
+    app.wait_for("This category is empty")?;
+    app.press_key("mod+i")?;
+    app.wait_for("label:Choose files")?;
+    drop_path(&mut app, "label:Choose files", &later)?;
+    app.wait_for("Later.txt · Ready for review")?;
+    assert_eq!(received.recv_timeout(WAIT).unwrap(), "Later");
+    app.clear("label:Title")?;
+    app.type_text("label:Title", "Alph")?;
+
+    release.send(()).unwrap();
+    assert_eq!(received.recv_timeout(WAIT).unwrap(), "Earlier");
+    app.idle(Duration::from_millis(100))?;
+    app.press_key("a")?;
+    assert_eq!(app.screen().input_text("label:Title")?, Some("Alpha"));
+    assert!(app.shows("Later.txt · Ready for review"));
+    assert!(!app.shows("Earlier.txt · Ready for review"));
+
+    app.press("id:navigation >> label:First shelf")?;
+    app.wait_for("This category is empty")?;
+    app.press_key("mod+i")?;
+    app.wait_for("Earlier.txt · Ready for review")?;
+    drop_path(&mut app, "label:Choose files", &background)?;
+    assert_eq!(wait_began.recv_timeout(WAIT).unwrap(), "Background");
+    app.press("id:navigation >> label:Settings")?;
+    app.wait_for("label:Save storage folder")?;
+    release.send(()).unwrap();
+    assert_eq!(received.recv_timeout(WAIT).unwrap(), "Background");
+    app.idle(Duration::from_millis(100))?;
+    assert!(app.screen().matches("label:Save storage folder")?);
+    app.press_key("mod+i")?;
+    app.wait_for("Background.txt · Ready for review")?;
+    assert!(app.shows("Earlier.txt · Ready for review"));
+    Ok(())
+}
+
+#[test]
+fn vndb_review_obeys_the_bound_rules_and_retries_cover() -> Result<(), String> {
+    use base64::Engine;
+    use biblio_core::commands::{
+        category, cover,
+        file::listing::file_list,
+        schema_admin::{SchemaStepInput, SchemaUpsertPayload, save_definition},
+        settings,
+    };
+    use serde_json::{Value, json};
+    use std::{
+        fs,
+        io::Cursor,
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("config");
+    let storage = dir.path().join("books");
+    fs::create_dir(&storage).unwrap();
+    let without = dir.path().join("Without query");
+    let stale = dir.path().join("Stale candidate");
+    let selected = dir.path().join("Selected source");
+    for source in [&without, &stale, &selected] {
+        fs::create_dir(source).unwrap();
+        fs::write(source.join("fixture.txt"), "A distinct game member").unwrap();
+    }
+    seed(&config, |db| async move {
+        settings::settings_set(
+            db.clone(),
+            "storage_path".into(),
+            storage.display().to_string(),
+        )
+        .await?;
+        settings::settings_set(db.clone(), "import_mode".into(), "copy".into()).await?;
+        for (id, name, category, enabled) in [
+            ("with_lookup", "Search games", "With VNDB", true),
+            ("without_lookup", "Manual games", "Without VNDB", false),
+        ] {
+            save_definition(
+                db.clone(),
+                id.into(),
+                SchemaUpsertPayload {
+                    name: name.into(),
+                    icon: None,
+                    description: None,
+                    accepted_extensions: vec!["zip".into()],
+                    pipeline_template: "galgame".into(),
+                    fields: vec![],
+                },
+                false,
+                Some(vec![SchemaStepInput {
+                    step_key: "vndb".into(),
+                    label: "Use VNDB".into(),
+                    enabled,
+                    order_index: 0,
+                }]),
+            )
+            .await?;
+            category::category_create(db.clone(), category.into(), None, id.into(), None).await?;
+        }
+        Ok(())
+    });
+
+    let mut cover_png = Cursor::new(Vec::new());
+    image::DynamicImage::ImageRgb8(image::RgbImage::from_fn(32, 24, |x, _| {
+        if x < 16 {
+            image::Rgb([224, 40, 28])
+        } else {
+            image::Rgb([26, 177, 205])
+        }
+    }))
+    .write_to(&mut cover_png, image::ImageFormat::Png)
+    .unwrap();
+    let cover_png = cover_png.into_inner();
+    let searches = Arc::new(AtomicUsize::new(0));
+    let covers = Arc::new(AtomicUsize::new(0));
+    let count_searches = searches.clone();
+    let count_covers = covers.clone();
+    let cover_url = Arc::new(std::sync::OnceLock::new());
+    let fixture_url = cover_url.clone();
+    let http = ImportResponses::start(move |request, body| {
+        if request.starts_with("POST /kana/vn ") {
+            let body: Value = serde_json::from_slice(body).unwrap();
+            let term = body["filters"][2].as_str().unwrap();
+            let count = count_searches.fetch_add(1, Ordering::SeqCst);
+            assert!(matches!(term, "Retry this title" | "Final title"), "{term}");
+            if count == 0 {
+                return (503, "application/json", Vec::new());
+            }
+            let title = if term == "Final title" {
+                "Curated Game"
+            } else {
+                "Edited while enabled"
+            };
+            let body = json!({"results": [{
+                "id": "v13", "title": "Fixture candidate", "alttitle": title,
+                "developers": [{"name": "Studio romanized", "original": "Fixture Studio"}],
+                "image": {"url": fixture_url.get().unwrap(), "thumbnail": null}
+            }]});
+            return (200, "application/json", body.to_string().into_bytes());
+        }
+        assert!(request.starts_with("GET /cover.png "), "{request}");
+        match count_covers.fetch_add(1, Ordering::SeqCst) {
+            0 => (503, "image/png", Vec::new()),
+            _ => (200, "image/png", cover_png.clone()),
+        }
+    });
+    cover_url.set(http.endpoint("/cover.png")).unwrap();
+    let mut app = headless(
+        root_with_import_options(
+            &config,
+            ImportOptions {
+                vndb_endpoint: Some(http.endpoint("/kana/vn")),
+                ..Default::default()
+            },
+        )
+        .unwrap(),
+    );
+
+    app.wait_for("id:navigation >> label:Without VNDB")?;
+    app.press("id:navigation >> label:Without VNDB")?;
+    app.wait_for("This category is empty")?;
+    app.press_key("mod+i")?;
+    app.wait_for("label:Choose folders")?;
+    drop_path(&mut app, "label:Choose folders", &without)?;
+    app.wait_for("Without query · Ready for review")?;
+    assert!(!app.screen().matches("label:Search VNDB")?);
+    assert!(!app.screen().matches("label:VNDB search")?);
+    app.submit("label:Title")?;
+    assert_eq!(searches.load(Ordering::SeqCst), 0);
+
+    app.press("id:navigation >> label:With VNDB")?;
+    app.wait_for("This category is empty")?;
+    app.press_key("mod+i")?;
+    app.wait_for("label:Choose folders")?;
+    drop_path(&mut app, "label:Choose folders", &stale)?;
+    app.wait_for("label:Search VNDB")?;
+    app.clear("label:VNDB search")?;
+    app.type_text("label:VNDB search", "Retry this title")?;
+    app.submit("label:VNDB search")?;
+    app.wait_for("label:Retry VNDB search")?;
+    assert_eq!(
+        app.screen().input_text("label:VNDB search")?,
+        Some("Retry this title")
+    );
+    assert_eq!(
+        app.screen().input_text("label:Title")?,
+        Some("Stale candidate")
+    );
+    app.press("label:Retry VNDB search")?;
+    app.wait_for("label:Fixture candidate")?;
+    app.press("label:Fixture candidate")?;
+    app.wait_for("Selected VNDB cover")?;
+    assert_eq!(
+        app.screen().input_text("label:Title")?,
+        Some("Edited while enabled")
+    );
+    assert_eq!(
+        app.screen().input_text("label:Additional authors")?,
+        Some("Fixture Studio")
+    );
+
+    let toggle_lookup = |app: &mut Headless| -> Result<(), String> {
+        app.press("id:navigation >> label:Schemas")?;
+        app.wait_for("label:Edit Search games")?;
+        app.press("label:Edit Search games")?;
+        app.wait_for("label:Use VNDB")?;
+        app.press("label:Use VNDB")?;
+        app.press("label:Save schema")?;
+        app.wait_for_gone("label:Use VNDB", WAIT)
+    };
+    toggle_lookup(&mut app)?;
+    app.press_key("mod+i")?;
+    app.wait_for("Stale candidate · Re-analyze")?;
+    assert!(!app.screen().matches("label:Search VNDB")?);
+    app.press("label:Re-analyze")?;
+    app.wait_for("Stale candidate · Ready for review")?;
+    assert_eq!(
+        app.screen().input_text("label:Title")?,
+        Some("Edited while enabled")
+    );
+    assert_eq!(
+        app.screen().input_text("label:Additional authors")?,
+        Some("Fixture Studio")
+    );
+    assert!(!app.shows("Selected VNDB cover"));
+    assert!(!app.screen().matches("label:Search VNDB")?);
+    app.press("label:Import 1 file")?;
+    app.wait_for("1 file into With VNDB")?;
+    app.press("label:Confirm import")?;
+    app.wait_for("label:Edited while enabled")?;
+    assert_eq!(searches.load(Ordering::SeqCst), 2);
+    assert_eq!(covers.load(Ordering::SeqCst), 0);
+
+    toggle_lookup(&mut app)?;
+    app.press_key("mod+i")?;
+    app.wait_for("label:Choose folders")?;
+    drop_path(&mut app, "label:Choose folders", &selected)?;
+    app.wait_for("label:Search VNDB")?;
+    app.clear("label:VNDB search")?;
+    app.type_text("label:VNDB search", "Final title")?;
+    app.press("label:Search VNDB")?;
+    app.wait_for("label:Fixture candidate")?;
+    app.press("label:Fixture candidate")?;
+    app.wait_for("Selected VNDB cover")?;
+    app.wait_for("Selected source · Ready for review")?;
+    app.press("label:Import this file")?;
+    app.wait_for("1 file into With VNDB")?;
+    app.press("label:Confirm import")?;
+    app.wait_for("Selected source · Needs review")?;
+    app.wait_for("Selected VNDB cover")?;
+    assert_eq!(covers.load(Ordering::SeqCst), 1);
+    assert!(selected.is_dir());
+    app.press("id:navigation >> label:With VNDB")?;
+    app.wait_for("label:Edited while enabled")?;
+    assert!(
+        !app.screen().matches("label:Curated Game")?,
+        "failed cover fetch did not create a record"
+    );
+    app.press_key("mod+i")?;
+    app.wait_for("Selected VNDB cover")?;
+    app.press("label:Import this file")?;
+    app.wait_for("1 file into With VNDB")?;
+    app.press("label:Confirm import")?;
+    app.wait_for("Imported")?;
+    drop(app);
+    wait_for_profile_closed(&config)?;
+
+    let mut reopened = window(&config);
+    reopened.wait_for("label:Curated Game")?;
+    drop(reopened);
+    wait_for_profile_closed(&config)?;
+    assert_eq!(searches.load(Ordering::SeqCst), 3);
+    assert_eq!(covers.load(Ordering::SeqCst), 2);
+    seed(&config, |db| async move {
+        let listed = file_list(
+            db.clone(),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some("Curated Game".into()),
+            None,
+            None,
+        )
+        .await?;
+        assert_eq!(listed.total, 1);
+        let game = &listed.files[0];
+        assert_eq!(game.display_name, "Curated Game");
+        assert_eq!(
+            game.authors
+                .iter()
+                .map(|author| author.name.as_str())
+                .collect::<Vec<_>>(),
+            ["Fixture Studio"]
+        );
+        let cover = cover::cover_get(db, game.id).await?;
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(cover.data)
+            .unwrap();
+        let pixels = image::load_from_memory(&bytes).unwrap().to_rgb8();
+        assert_eq!(pixels.dimensions(), (32, 24));
+        let red = pixels.get_pixel(4, 8).0;
+        let blue = pixels.get_pixel(28, 8).0;
+        assert!(red[0] > 200 && red[2] < 50, "{red:?}");
+        assert!(blue[0] < 50 && blue[2] > 175, "{blue:?}");
+        Ok(())
+    });
+    Ok(())
 }

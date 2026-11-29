@@ -7,7 +7,7 @@ use std::{
     },
 };
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -32,7 +32,7 @@ mod actions;
 pub use actions::{BatchAction, Confirmation, ConfirmationItem, DuplicateConfirmation, ReviewAction, SubmitScope};
 pub use crate::pipeline::{Cover as StagedCover, InputVariant, NodeOutcome, NodeStatus};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize, Serialize)]
 pub struct BatchId(pub Uuid);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
@@ -43,6 +43,14 @@ pub struct Attempt {
     pub batch: BatchId,
     pub item: ItemId,
     pub revision: u64,
+}
+
+/// An individual VNDB query may populate only the draft that started it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VndbReview {
+    attempt: Attempt,
+    draft_revision: u64,
+    rule_revision: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -743,6 +751,56 @@ impl ImportBatches {
         }
         self.publish(changes);
         true
+    }
+
+    pub fn active_batch(&self, category: i64) -> Option<BatchId> {
+        self.app.imports.state.lock().unwrap().by_category.get(&category).copied()
+    }
+
+    pub fn vndb_review(&self, attempt: Attempt) -> Option<VndbReview> {
+        let state = self.app.imports.state.lock().unwrap();
+        let batch = state.batches.get(&attempt.batch)?;
+        let row = batch.items.iter().find(|row| row.attempt == attempt)?;
+        (!batch.cancelled
+            && matches!(row.state, AnalysisState::Ready | AnalysisState::Review)
+            && row.rules.allows_vndb())
+            .then(|| VndbReview {
+                attempt,
+                draft_revision: row.draft_revision,
+                rule_revision: state.target_revision(batch.category, &row.rules.schema.id),
+            })
+    }
+
+    pub async fn search_vndb(
+        &self,
+        review: VndbReview,
+        query: String,
+        endpoint: Option<String>,
+    ) -> Result<Vec<crate::commands::vndb::VndbCandidate>, String> {
+        let stale = || "IMPORT_VNDB_REVIEW_CHANGED".to_owned();
+        let batch = self.snapshot(review.attempt.batch).ok_or_else(stale)?;
+        let row = batch.items.iter().find(|row| row.attempt == review.attempt).ok_or_else(stale)?;
+        let rules = target::rules_for(&self.app, batch.category).await?;
+        if rules != *row.rules || !rules.allows_vndb()
+            || self.vndb_review(review.attempt) != Some(review)
+        {
+            return Err(stale());
+        }
+        let query = async {
+            match endpoint {
+                Some(endpoint) => crate::providers::vndb::search_at(&endpoint, &query).await,
+                None => crate::commands::vndb::vndb_search(query).await,
+            }
+        };
+        let result = tokio::select! {
+            biased;
+            _ = row.interrupt.cancelled() => return Err(stale()),
+            result = query => result,
+        };
+        if self.vndb_review(review.attempt) != Some(review) {
+            return Err("IMPORT_VNDB_REVIEW_CHANGED".into());
+        }
+        result
     }
 
     pub fn snapshot(&self, batch: BatchId) -> Option<Arc<BatchView>> {

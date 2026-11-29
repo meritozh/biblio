@@ -101,7 +101,22 @@ pub fn screen(app: App) -> AnyElement {
         )
     });
     page(
-        heading(Icon::Settings, "Settings"),
+        page_header(
+            Icon::Settings,
+            "Settings",
+            None,
+            Some(
+                when(
+                    move || app.import_entry.returning.get(),
+                    move || {
+                        button("Back to import setup", move || {
+                            crate::imports::entry::return_from_settings(app)
+                        })
+                    },
+                )
+                .into_element(),
+            ),
+        ),
         page_scroll(MEASURE, view().gap_5().child(tab_strip(tab)).child(body)),
     )
     .into_element()

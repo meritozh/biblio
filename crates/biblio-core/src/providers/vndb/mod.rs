@@ -96,6 +96,10 @@ impl VnProducer {
 /// best-first (the API's `searchrank` order). An empty query short-circuits to
 /// an empty list so a blank filename doesn't fire a useless request.
 pub async fn search(query: &str) -> Result<Vec<VndbCandidate>, String> {
+    search_at(VNDB_VN_ENDPOINT, query).await
+}
+
+pub(crate) async fn search_at(endpoint: &str, query: &str) -> Result<Vec<VndbCandidate>, String> {
     let trimmed = query.trim();
     if trimmed.is_empty() {
         return Ok(Vec::new());
@@ -114,7 +118,7 @@ pub async fn search(query: &str) -> Result<Vec<VndbCandidate>, String> {
         .map_err(|e| format!("VNDB client build failed: {e}"))?;
 
     let resp = client
-        .post(VNDB_VN_ENDPOINT)
+        .post(endpoint)
         .json(&body)
         .send()
         .await
