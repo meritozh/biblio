@@ -319,9 +319,10 @@ fn schema_fields(
         }
         metadata.with_untracked(|values| {
             for (key, field) in values {
-                fields
-                    .entry(key.clone())
-                    .or_insert_with(|| (key.clone(), field.data_type.clone()));
+                fields.entry(key.clone()).or_insert_with(|| {
+                    let label = if key == "mime_type" { "File type" } else { key };
+                    (label.to_owned(), field.data_type.clone())
+                });
             }
         });
         let mut rows = stack();

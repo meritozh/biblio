@@ -169,6 +169,8 @@ fn import_search_favorite_edit_and_reopen() -> Result<(), String> {
         vec![url::Url::from_file_path(&source).unwrap().to_string()],
     )?;
     app.wait_for("label:Import this file")?;
+    app.wait_for("label:File type")?;
+    assert!(!app.shows("label:mime_type"));
     app.clear("label:Title")?;
     app.type_text("label:Title", "Autumn catalogue")?;
     app.wait_for("Autumn catalogue.txt · Ready for review")?;
