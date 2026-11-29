@@ -5,7 +5,7 @@ use super::*;
 /// member sorts first by display_name — gives the card a stable preview.
 /// `schema_slug` tells the frontend which renderer to use for the cover
 /// preview (comic uses stored cover bytes; novel uses procedural NovelCover).
-#[derive(Serialize)]
+#[derive(Clone, PartialEq, Serialize)]
 pub struct Collection {
     pub mode: String,
     pub key: String,
@@ -172,7 +172,7 @@ where
                 return None;
             }
             // Stable preview cover: pick the alphabetically-first member.
-            members.sort_by(|a, b| a.1.cmp(&b.1));
+            members.sort_by(|a, b| a.1.cmp(&b.1).then(a.0.cmp(&b.0)));
             let cover_file_id = members.first().map(|(id, _)| *id);
             let file_ids: Vec<i64> = members.iter().map(|(id, _)| *id).collect();
             Some(Collection {
@@ -190,6 +190,7 @@ where
             .len()
             .cmp(&a.file_ids.len())
             .then(a.title.cmp(&b.title))
+            .then(a.key.cmp(&b.key))
     });
     out
 }

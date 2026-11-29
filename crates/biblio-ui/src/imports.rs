@@ -411,7 +411,11 @@ pub fn screen(app: App) -> AnyElement {
         };
         let mut actions = wrap().gap_2();
         if imported > 0 {
-            actions = actions.child(small("View shelf", move || app.open_shelf(Some(category))));
+            actions = actions.child(small("View shelf", move || {
+                if let Some(file) = results::first_imported(app, id) {
+                    crate::catalog::reveal_import(app, category, file);
+                }
+            }));
         }
         if cancelled && can_dismiss {
             actions = actions.child(caption("Batch discarded"));

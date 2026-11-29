@@ -72,7 +72,14 @@ impl App {
         self.service.with(|s| s.clone())
     }
     pub fn navigate(self, page: Page) {
+        if self.page.get_untracked() == Page::Library {
+            self.browse.save();
+        }
+        self.show_page(page);
+    }
+    fn show_page(self, page: Page) {
         self.import_entry.next_intent();
+        self.browse.cancel_reveal();
         self.import_entry.setup.set(false);
         self.import_entry.returning.set(false);
         self.import_entry.focus_add.with(|pending| *pending = false);
@@ -81,8 +88,16 @@ impl App {
         self.page.set(page);
     }
     pub fn open_shelf(self, category: Option<i64>) {
-        self.category.set(category);
-        self.navigate(Page::Library);
+        batch(|| {
+            self.navigate(Page::Library);
+            self.category.set(category);
+        });
+    }
+    pub(crate) fn show_shelf(self, category: i64) {
+        batch(|| {
+            self.show_page(Page::Library);
+            self.category.set(Some(category));
+        });
     }
     fn back(self) {
         match self.page.get_untracked() {
@@ -409,6 +424,8 @@ fn find(app: App, menu: Signal<bool>) {
     if !matches!(app.page.get_untracked(), Page::Library) {
         app.navigate(Page::Library);
     }
+    app.import_entry.next_intent();
+    app.browse.cancel_reveal();
     app.find.update(|n| *n += 1);
 }
 

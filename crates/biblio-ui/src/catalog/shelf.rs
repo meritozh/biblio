@@ -26,35 +26,57 @@ pub(super) fn file_grid(
     selection: Selection,
     anchor: Stored<usize>,
 ) -> AnyElement {
+    let visible = signal(None);
     let list = virtual_list(
-        move || files.len(),
+        move || files.count(),
         move |at: Position| {
-            // A cell shows another file as it is recycled; it is made again
-            // only when the file it shows changes.
-            let item = computed(move || files.at(at.index()).map(Same));
+            let item = computed(move || {
+                let index = at.index();
+                files.at(index).map(|item| (index, Same(item)))
+            });
             dynamic(move || match item.get() {
-                Some(Same(item)) => untracked(|| slip(app, &item, selection)),
-                None => view().into_element(),
+                Some((index, Same(item))) => {
+                    untracked(|| slip(app, &item, selection, index, visible))
+                }
+                None => view()
+                    .gap(px(4.))
+                    .child(view().w_full().aspect_ratio(0.75))
+                    .child(view().h(px(25.)))
+                    .into_element(),
             })
         },
     )
-    .keys(move || {
-        files
-            .rows
-            .with(|r| r.iter().map(|s| s.file.id).collect::<Vec<_>>())
-    })
-    .on_load_more(move || files.more())
     .test_id("shelf")
-    .footer(loading_more(files));
-    slip_grid(list, files.len(), anchor)
+    .footer(when(
+        move || files.loading.get() && files.count() > 0,
+        || view().items_center().py_4().child(caption("Loading…")),
+    ));
+    let focus = app.browse.current_focus(app);
+    slip_grid(
+        list,
+        files.count(),
+        anchor,
+        move || focus.is_none_or(|target| app.browse.current_focus(app) == Some(target)),
+        move |first, last| {
+            visible.set(Some((first, last)));
+            files.load_visible(first, last);
+        },
+    )
 }
 
-/// Apply the saved index after layout gives the grid its real column count.
-fn slip_grid(list: VirtualList, count: usize, anchor: Stored<usize>) -> AnyElement {
+/// Scroll by file index after layout gives the grid its column count.
+fn slip_grid(
+    list: VirtualList,
+    count: usize,
+    anchor: Stored<usize>,
+    restore: impl Fn() -> bool + Copy + 'static,
+    on_visible: impl Fn(usize, usize) + 'static,
+) -> AnyElement {
     let width = signal(0f32);
     let start = anchor.get().min(count.saturating_sub(1));
     let pending = stored(start > 0);
     let handle = element_ref();
+    let owner = Owner::current();
     let list = list
         .element_ref(&handle)
         .columns(move || columns_for(width.get() - inset().0 * 2.))
@@ -64,10 +86,11 @@ fn slip_grid(list: VirtualList, count: usize, anchor: Stored<usize>) -> AnyEleme
         .content_padding_top(px(4.))
         .content_padding_bottom(px(32.))
         .on_viewable_items_change(move |v: &ViewableItems| {
-            if let Some((first, _)) = v.viewable
+            if let Some((first, last)) = v.viewable
                 && !pending.get()
             {
                 anchor.replace(first);
+                on_visible(first, last);
             }
         })
         .flex_1()
@@ -81,8 +104,12 @@ fn slip_grid(list: VirtualList, count: usize, anchor: Stored<usize>) -> AnyEleme
             if first_layout && pending.get() {
                 spawn(async move {
                     next_frame().await;
-                    pending.replace(false);
-                    handle.scroll_to_index(start as u32, Percentage(0.), px(0.), false);
+                    if owner.is_live() {
+                        pending.replace(false);
+                        if restore() {
+                            handle.scroll_to_index(start as u32, Percentage(0.), px(0.), false);
+                        }
+                    }
                 });
             }
         })
@@ -90,13 +117,39 @@ fn slip_grid(list: VirtualList, count: usize, anchor: Stored<usize>) -> AnyEleme
         .into_element()
 }
 
-/// "Loading…" under the last row while the next files are on their way.
-fn loading_more(files: Paged<Shelved>) -> AnyElement {
-    when(
-        move || files.loading.get() && files.len() > 0,
-        || view().items_center().py_4().child(caption("Loading…")),
-    )
-    .into_element()
+fn focus_file(
+    app: App,
+    id: i64,
+    index: usize,
+    visible: Signal<Option<(usize, usize)>>,
+) -> ElementRef {
+    let handle = element_ref();
+    let owner = Owner::current();
+    effect(move || {
+        let Some(target) = app.browse.focus.get() else {
+            return;
+        };
+        if target.id != id
+            || target.index != index
+            || !visible
+                .with(|range| range.is_some_and(|(first, last)| (first..=last).contains(&index)))
+        {
+            return;
+        }
+        spawn(async move {
+            next_frame().await;
+            if owner.is_live()
+                && app.browse.current_focus(app) == Some(target)
+                && visible
+                    .get_untracked()
+                    .is_some_and(|(first, last)| (first..=last).contains(&index))
+            {
+                app.browse.focus.set(None);
+                handle.focus();
+            }
+        });
+    });
+    handle
 }
 
 /// An item compared by identity: a reload makes new ones, a chunk loaded
@@ -120,6 +173,8 @@ fn remember_rows(
     handle: ComponentRef<DataTable>,
     anchor: Stored<usize>,
     count: impl Fn() -> usize + 'static,
+    restore_requested: impl Fn() -> bool + 'static,
+    on_visible: impl Fn(usize, usize) + 'static,
 ) -> DataTableElement {
     let restore = stored(anchor.get() > 0);
     table
@@ -129,13 +184,19 @@ fn remember_rows(
                 return;
             }
             if restore.replace(false)
+                && restore_requested()
                 && let Some(api) = handle.api::<DataTableApi>()
             {
                 let row = anchor.get().min(count().saturating_sub(1));
                 api.scroll_to_row(row as u32, Some(false));
-                anchor.replace(api.visible_rows().start as usize);
+                let range = api.visible_rows();
+                anchor.replace(range.start as usize);
+                if range.end > range.start {
+                    on_visible(range.start as usize, range.end as usize - 1);
+                }
             } else {
                 anchor.replace(range.start as usize);
+                on_visible(range.start as usize, range.end as usize - 1);
             }
         })
 }
@@ -156,77 +217,89 @@ pub(super) fn file_table(
         Col::custom("favorite", "", Some(44.)),
     ];
     let keys: Rc<Vec<&'static str>> = Rc::new(cols.iter().map(|c| c.key).collect());
+    let visible = signal(None);
     let rows = move || {
-        files.rows.with(|rows| {
-            nsh_base::DataTableRows::new(rows.len())
-                .texts("title", rows.iter().map(|s| s.file.display_name.as_str()))
-                .texts("authors", rows.iter().map(|s| authors_of(&s.file)))
-                .texts("format", rows.iter().map(|s| format_of(&s.file)))
-                .texts("status", rows.iter().map(|s| status_of(&s.file)))
-                .texts("added", rows.iter().map(|s| date_of(&s.file.created_at)))
-                .texts(
-                    "favorite",
-                    rows.iter().map(|s| {
-                        if s.file.is_favorite {
-                            "Unfavorite"
-                        } else {
-                            "Favorite"
-                        }
-                    }),
-                )
-        })
+        let count = files.count();
+        let mut titles = vec![String::new(); count];
+        let mut authors = vec![String::new(); count];
+        let mut formats = vec![String::new(); count];
+        let mut statuses = vec![String::new(); count];
+        let mut dates = vec![String::new(); count];
+        let mut favorites = vec![""; count];
+        files.loaded(|rows| {
+            for (index, item) in rows.filter(|(index, _)| *index < count) {
+                let file = &item.file;
+                titles[index] = file.display_name.clone();
+                authors[index] = authors_of(file);
+                formats[index] = format_of(file);
+                statuses[index] = status_of(file);
+                dates[index] = date_of(&file.created_at);
+                favorites[index] = if file.is_favorite {
+                    "Unfavorite"
+                } else {
+                    "Favorite"
+                };
+            }
+        });
+        nsh_base::DataTableRows::new(count)
+            .texts("title", titles)
+            .texts("authors", authors)
+            .texts("format", formats)
+            .texts("status", statuses)
+            .texts("added", dates)
+            .texts("favorite", favorites)
     };
     let cell = move |c: &nsh_base::DataTableCell| -> AnyElement {
         let at = c.row as usize;
-        if c.key.as_str() == "favorite" {
-            let on = files.at(at).is_some_and(|s| s.file.is_favorite);
-            return view()
-                .label(c.text.to_string())
-                .role(AccessibilityRole::Button)
-                .w(px(28.))
-                .h(px(28.))
-                .items_center()
-                .justify_center()
-                .child(favorite_mark(on))
-                .into_element();
-        }
-        let id = files.at(at).map(|s| s.file.id);
-        let mut line = row().gap_3().min_w_0();
-        if let Some(id) = id {
-            line = line.child(when(
-                move || selection.active.get(),
-                move || {
-                    let on = move || selection.ids.with(|s| s.contains(&id));
-                    view()
-                        .w(px(16.))
-                        .h(px(16.))
-                        .flex_shrink_0()
-                        .items_center()
-                        .justify_center()
-                        .rounded(px(RADIUS_SM))
-                        .border_1()
-                        .border_color(move || if on() { accent() } else { keyline() })
-                        .bg(move || if on() { accent() } else { sheet() })
-                        .child(
-                            icon(
-                                Icon::Check,
-                                move || if on() { on_accent() } else { clear() },
-                            )
-                            .w(px(12.))
-                            .h(px(12.)),
-                        )
-                },
-            ));
-        }
-        line.child(
-            label(c.text.to_string())
-                .font_weight(FontWeight::MEDIUM)
-                .number_of_lines(1)
-                .flex_shrink(1.),
-        )
+        let item = computed(move || files.at(at).map(Same));
+        let favorite = c.key.as_str() == "favorite";
+        dynamic(move || {
+            let Some(Same(item)) = item.get() else {
+                return view().into_element();
+            };
+            if favorite {
+                let on = item.file.is_favorite;
+                return view()
+                    .label(if on { "Unfavorite" } else { "Favorite" })
+                    .role(AccessibilityRole::Button)
+                    .w(px(28.))
+                    .h(px(28.))
+                    .items_center()
+                    .justify_center()
+                    .child(favorite_mark(on))
+                    .into_element();
+            }
+            let id = item.file.id;
+            let title = item.file.display_name.clone();
+            let handle = focus_file(app, id, at, visible);
+            let focused = signal(false);
+            effect(move || {
+                if focused.get() {
+                    let title = title.clone();
+                    on_key("enter", move |_| press_file(app, id, &title, selection));
+                }
+            });
+            row()
+                .gap_3()
+                .min_w_0()
+                .focusable(true)
+                .element_ref(&handle)
+                .on_focus(move || focused.set(true))
+                .on_blur(move || focused.set(false))
+                .focus(|s| s.outline(px(2.)).outline_color(accent))
+                .child(selection.control(id, &item.file.display_name))
+                .child(
+                    label(item.file.display_name.clone())
+                        .font_weight(FontWeight::MEDIUM)
+                        .number_of_lines(1)
+                        .flex_shrink(1.),
+                )
+                .into_element()
+        })
         .into_element()
     };
     let handle = component_ref::<DataTable>();
+    let focus = app.browse.current_focus(app);
     view()
         .flex_1()
         .min_h_0()
@@ -235,68 +308,80 @@ pub(super) fn file_table(
         .child(table(
             "Files",
             cols,
-            move || files.len(),
+            move || files.count(),
             rows,
             cell,
             move |t| {
-                remember_rows(t, handle, anchor, move || files.len())
-                    .has_more(move || files.has_more())
-                    .loading(move || files.loading.get())
-                    .on_load_more(move || files.more())
-                    .row_classes(move || {
-                        let picked = hex(colors().tint);
-                        files.rows.with(|rows| {
-                            selection.ids.with(|ids| {
-                                rows.iter()
-                                    .map(|s| {
-                                        if selection.active.get() && ids.contains(&s.file.id) {
-                                            format!("bg-[{picked}]").into()
-                                        } else {
-                                            SharedString::default()
-                                        }
-                                    })
-                                    .collect::<Vec<SharedString>>()
-                            })
-                        })
-                    })
-                    .on_row_press(move |p: &nsh_base::DataTablePress| {
-                        let Some(item) = files.at(p.row as usize) else {
-                            return;
-                        };
-                        let id = item.file.id;
-                        if pressed_key(&keys, p) == Some("favorite") {
-                            app.save(file::update_favorite::file_set_favorite(
-                                app.db(),
-                                id,
-                                !item.file.is_favorite,
-                            ));
-                        } else {
-                            press_file(app, id, &item.file.display_name, selection);
-                        }
-                    })
-                    .on_context_menu(move |hit: &DataTableContextMenu| {
-                        let Some(api) = handle.api::<DataTableApi>() else {
-                            return;
-                        };
-                        let Some(item) = hit.row.and_then(|row| files.at(row as usize)) else {
-                            api.clear_menu_target();
-                            return;
-                        };
-                        let id = item.file.id;
-                        let closed = popup_menu_at(
-                            vec![
-                                MenuItem::new("View details")
-                                    .on_select(move || app.navigate(Page::File(id))),
-                            ],
-                            point(hit.x, hit.y),
-                        );
-                        spawn(async move {
-                            closed.await;
-                            if let Some(api) = handle.api::<DataTableApi>() {
-                                api.clear_menu_target();
+                remember_rows(
+                    t,
+                    handle,
+                    anchor,
+                    move || files.count(),
+                    move || {
+                        focus.is_none_or(|target| app.browse.current_focus(app) == Some(target))
+                    },
+                    move |first, last| {
+                        visible.set(Some((first, last)));
+                        files.load_visible(first, last);
+                    },
+                )
+                .row_classes(move || {
+                    if !selection.active.get() {
+                        return Vec::new();
+                    }
+                    let mut classes = vec![SharedString::default(); files.count()];
+                    let picked: SharedString = format!("bg-[{}]", hex(colors().tint)).into();
+                    selection.ids.with(|ids| {
+                        files.loaded(|rows| {
+                            for (index, item) in rows {
+                                if let Some(class) = classes.get_mut(index)
+                                    && ids.contains(&item.file.id)
+                                {
+                                    *class = picked.clone();
+                                }
                             }
                         });
-                    })
+                    });
+                    classes
+                })
+                .on_row_press(move |p: &nsh_base::DataTablePress| {
+                    let Some(item) = files.at(p.row as usize) else {
+                        return;
+                    };
+                    let id = item.file.id;
+                    if pressed_key(&keys, p) == Some("favorite") {
+                        app.save(file::update_favorite::file_set_favorite(
+                            app.db(),
+                            id,
+                            !item.file.is_favorite,
+                        ));
+                    } else {
+                        press_file(app, id, &item.file.display_name, selection);
+                    }
+                })
+                .on_context_menu(move |hit: &DataTableContextMenu| {
+                    let Some(api) = handle.api::<DataTableApi>() else {
+                        return;
+                    };
+                    let Some(item) = hit.row.and_then(|row| files.at(row as usize)) else {
+                        api.clear_menu_target();
+                        return;
+                    };
+                    let id = item.file.id;
+                    let closed = popup_menu_at(
+                        vec![
+                            MenuItem::new("View details")
+                                .on_select(move || app.navigate(Page::File(id))),
+                        ],
+                        point(hit.x, hit.y),
+                    );
+                    spawn(async move {
+                        closed.await;
+                        if let Some(api) = handle.api::<DataTableApi>() {
+                            api.clear_menu_target();
+                        }
+                    });
+                })
             },
         ))
         .into_element()
@@ -306,8 +391,8 @@ pub(super) fn file_table(
 /// opens one.
 pub(super) fn group_shelf(
     app: App,
-    groups: Signal<Option<Rc<Result<Vec<Collection>, String>>>>,
-    opened: Signal<Option<Opened>>,
+    groups: Memo<Option<Rc<Result<Vec<Collection>, String>>>>,
+    opened: Signal<Option<String>>,
     grid: bool,
     anchor: Stored<usize>,
 ) -> AnyElement {
@@ -315,25 +400,24 @@ pub(super) fn group_shelf(
     let Some(Ok(list)) = list.as_deref() else {
         return view().into_element();
     };
-    let items: Rc<Vec<(Opened, Option<i64>)>> = Rc::new(
+    let items = Rc::new(
         list.iter()
             .map(|g| {
                 (
-                    Opened {
-                        title: g.title.clone(),
-                        ids: Rc::new(g.file_ids.clone()),
-                    },
+                    g.key.clone(),
+                    g.title.clone(),
+                    g.file_ids.len(),
                     g.cover_file_id.or_else(|| g.file_ids.first().copied()),
                 )
             })
-            .collect(),
+            .collect::<Vec<_>>(),
     );
     let n = items.len();
     if !grid {
         let open_row = items.clone();
         let rows = nsh_base::DataTableRows::new(n)
-            .texts("title", items.iter().map(|(g, _)| g.title.as_str()))
-            .texts("files", items.iter().map(|(g, _)| g.ids.len().to_string()));
+            .texts("title", items.iter().map(|(_, title, _, _)| title.as_str()))
+            .texts("files", items.iter().map(|(_, _, n, _)| n.to_string()));
         return view()
             .flex_1()
             .min_h_0()
@@ -349,13 +433,19 @@ pub(super) fn group_shelf(
                 move || rows.clone(),
                 |_| view().into_element(),
                 move |t| {
-                    remember_rows(t, component_ref::<DataTable>(), anchor, move || n).on_row_press(
-                        move |p: &nsh_base::DataTablePress| {
-                            if let Some((g, _)) = open_row.get(p.row as usize) {
-                                opened.set(Some(g.clone()));
-                            }
-                        },
+                    remember_rows(
+                        t,
+                        component_ref::<DataTable>(),
+                        anchor,
+                        move || n,
+                        || true,
+                        |_, _| {},
                     )
+                    .on_row_press(move |p: &nsh_base::DataTablePress| {
+                        if let Some((key, _, _, _)) = open_row.get(p.row as usize) {
+                            opened.set(Some(key.clone()));
+                        }
+                    })
                 },
             ))
             .into_element();
@@ -363,17 +453,16 @@ pub(super) fn group_shelf(
     let list = virtual_list(n, move |at: Position| {
         let items = items.clone();
         dynamic(move || {
-            let Some((group, cover)) = items.get(at.index()).cloned() else {
+            let Some((key, title_text, n, cover)) = items.get(at.index()).cloned() else {
                 return view().into_element();
             };
-            let count = counted(group.ids.len() as i64, "file", "files");
-            let title_text = group.title.clone();
+            let count = counted(n as i64, "file", "files");
             view()
                 .gap(px(6.))
                 .child(
                     nsh_base::button()
                         .accessibility_label(title_text.clone())
-                        .on_press(move || opened.set(Some(group.clone())))
+                        .on_press(move || opened.set(Some(key.clone())))
                         .w_full()
                         .aspect_ratio(0.75)
                         .rounded(px(RADIUS_SM))
@@ -407,7 +496,7 @@ pub(super) fn group_shelf(
                 .into_element()
         })
     });
-    slip_grid(list, n, anchor)
+    slip_grid(list, n, anchor, || true, |_, _| {})
 }
 
 /// Three files picked at random from what the shelf answers, with Shuffle
@@ -600,16 +689,24 @@ fn file_menu(app: App, file: &FileListItem, selection: Selection, about: View) -
 
 /// One file on the grid: its cover (or typeset slip) with the favourite
 /// and storage marks, the title and the authors under it.
-fn slip(app: App, item: &Shelved, selection: Selection) -> AnyElement {
+fn slip(
+    app: App,
+    item: &Shelved,
+    selection: Selection,
+    index: usize,
+    visible: Signal<Option<(usize, usize)>>,
+) -> AnyElement {
     let file = &item.file;
     let id = file.id;
     let title = file.display_name.clone();
     let authors = authors_of(file);
+    let handle = focus_file(app, id, index, visible);
     let cover = view()
         .w_full()
-        .child(detail::card_face(app, file, move || {
-            press_file(app, id, &title, selection)
-        }))
+        .child(
+            detail::card_face(app, file, move || press_file(app, id, &title, selection))
+                .element_ref(&handle),
+        )
         .child(view().absolute().top(px(8.)).left(px(8.)).child(favorite(
             app,
             id,

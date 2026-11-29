@@ -1,6 +1,7 @@
 use super::entry;
 use crate::{
     app::{App, Page},
+    catalog,
     ui::*,
 };
 use biblio_core::{
@@ -51,12 +52,13 @@ pub(crate) fn footer(app: App) -> AnyElement {
                             && item.submission == Some(SubmitScope::Ordinary)
                             && item.issue.is_none()
                     });
-                if all_ordinary {
-                    imports.mark_batch_viewed(summary.id);
-                    auto_opened.set(Some(summary.id));
+                if all_ordinary && let Some(id) = first_imported(app, summary.id) {
                     let category = category_name(categories, summary.category);
                     app.message.set(imported_text(summary.imported, &category));
-                    app.open_shelf(Some(summary.category));
+                    catalog::reveal_after(app, summary.category, id, move || {
+                        imports.mark_batch_viewed(summary.id);
+                        auto_opened.set(Some(summary.id));
+                    });
                 }
             });
         }
@@ -92,8 +94,12 @@ pub(crate) fn footer(app: App) -> AnyElement {
             let mut line = wrap().gap_2().items_center().child(caption(text));
             if batch.imported != 0 {
                 line = line.child(
-                    small("View shelf", move || app.open_shelf(Some(batch.category)))
-                        .accessibility_label(format!("View shelf · {category}")),
+                    small("View shelf", move || {
+                        if let Some(id) = first_imported(app, batch.id) {
+                            catalog::reveal_import(app, batch.category, id);
+                        }
+                    })
+                    .accessibility_label(format!("View shelf · {category}")),
                 );
             }
             line = line.child(
@@ -142,4 +148,16 @@ fn imported_text(count: usize, category: &str) -> String {
         "{} imported into {category}",
         counted(count as i64, "file", "files")
     )
+}
+
+pub(super) fn first_imported(app: App, batch: BatchId) -> Option<i64> {
+    app.db()
+        .imports()
+        .snapshot(batch)?
+        .items
+        .iter()
+        .find_map(|item| match &item.state {
+            AnalysisState::Imported(receipt) => Some(receipt.file_id),
+            _ => None,
+        })
 }

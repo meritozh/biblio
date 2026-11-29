@@ -1,10 +1,137 @@
 use super::*;
 
-/// Paginated file list with optional free-text `query`.
-///
-/// Blank / absent `query` → plain list. Non-blank applies the FTS5 / LIKE
-/// filter from [`prepare_search_filter`]. A non-blank query that sanitizes
-/// to nothing (all punctuation) returns an empty page.
+const SELECT_COLS: &str = "f.id, f.path, f.display_name, f.category_id, f.file_status, \
+    f.in_storage, f.original_path, f.progress, f.storage_kind, f.remote_provider, \
+    f.local_cache_path, f.is_favorite, f.created_at, f.updated_at";
+
+/// A filtered, ordered shelf. The same scope supplies pages and file positions.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct FileScope {
+    pub category_id: Option<i64>,
+    pub status: Option<String>,
+    pub sort_by: Option<String>,
+    pub sort_desc: Option<bool>,
+    pub conditions: Vec<FilterCondition>,
+    pub query: Option<String>,
+}
+
+struct ScopeSql {
+    from_where: String,
+    order: String,
+    binds: Vec<String>,
+}
+
+impl FileScope {
+    async fn sql(&self, pool: &sqlx::SqlitePool) -> Result<ScopeSql, String> {
+        let by = self.sort_by.as_deref();
+        let desc = self.sort_desc.unwrap_or(true);
+        let (sort_join, mut order) = match by {
+            Some(key) if key.starts_with("field:") => {
+                custom_sort_clause(pool, key, desc, "f").await
+            }
+            _ => None,
+        }
+        .unwrap_or_else(|| (String::new(), order_by_clause(by, desc, "f")));
+        order.push_str(", f.id ASC");
+
+        let mut binds = Vec::new();
+        let q = self.query.as_deref().unwrap_or_default().trim();
+        let (text_join, predicate) = match prepare_search_filter(q) {
+            Some(SearchFilter::Fts(expr)) => {
+                binds.push(expr);
+                (
+                    " JOIN files_fts ON files_fts.rowid = f.id",
+                    "files_fts MATCH ?",
+                )
+            }
+            Some(SearchFilter::Like(pattern)) => {
+                binds.extend([pattern.clone(), pattern]);
+                (
+                    "",
+                    "(f.display_name LIKE ? ESCAPE '\\' OR f.path LIKE ? ESCAPE '\\')",
+                )
+            }
+            None if q.is_empty() => ("", "1 = 1"),
+            None => {
+                return Ok(ScopeSql {
+                    from_where: "FROM files f WHERE 0".into(),
+                    order: "ORDER BY f.id".into(),
+                    binds,
+                });
+            }
+        };
+        let mut from_where = format!("FROM files f{text_join}{sort_join} WHERE {predicate}");
+        if let Some(id) = self.category_id {
+            from_where.push_str(&format!(" AND f.category_id = {id}"));
+        }
+        if let Some(status) = &self.status {
+            if !matches!(status.as_str(), "available" | "missing" | "moved") {
+                return Err(format!("Invalid file_status filter: {status}"));
+            }
+            from_where.push_str(" AND f.file_status = ?");
+            binds.push(status.clone());
+        }
+        let (filter_sql, filter_binds) = build_filter_sql(&self.conditions, "f");
+        from_where.push_str(&filter_sql);
+        binds.extend(filter_binds);
+        Ok(ScopeSql {
+            from_where,
+            order,
+            binds,
+        })
+    }
+
+    pub async fn page(
+        &self,
+        app: &Library,
+        offset: i64,
+        limit: i64,
+    ) -> Result<FileListResponse, String> {
+        let sql = self.sql(&app.pool).await?;
+        let mut tx = app.pool.begin().await.map_err(|e| e.to_string())?;
+        let rows_sql = format!(
+            "SELECT {SELECT_COLS} {} {} LIMIT ? OFFSET ?",
+            sql.from_where, sql.order
+        );
+        let count_sql = format!("SELECT COUNT(*) {}", sql.from_where);
+        let mut rows = sqlx::query_as::<_, FileEntry>(&rows_sql);
+        let mut count = sqlx::query_scalar::<_, i64>(&count_sql);
+        for bind in &sql.binds {
+            rows = rows.bind(bind);
+            count = count.bind(bind);
+        }
+        let files = rows
+            .bind(limit)
+            .bind(offset)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(|e| e.to_string())?;
+        let total = count.fetch_one(&mut *tx).await.map_err(|e| e.to_string())?;
+        tx.commit().await.map_err(|e| e.to_string())?;
+        Ok(FileListResponse {
+            files: hydrate_file_items(&app.pool, files).await?,
+            total,
+        })
+    }
+
+    /// The current total and the zero-based file index, if the file matches.
+    pub async fn locate(&self, app: &Library, id: i64) -> Result<(i64, Option<i64>), String> {
+        let sql = self.sql(&app.pool).await?;
+        let rank = format!(
+            "SELECT COUNT(*), MAX(CASE WHEN id = ? THEN idx END) FROM (
+                SELECT f.id, ROW_NUMBER() OVER ({}) - 1 AS idx {}
+            )",
+            sql.order, sql.from_where
+        );
+        let mut query = sqlx::query_as::<_, (i64, Option<i64>)>(&rank).bind(id);
+        for bind in &sql.binds {
+            query = query.bind(bind);
+        }
+        query.fetch_one(&app.pool).await.map_err(|e| e.to_string())
+    }
+}
+
+/// Paginated file list with optional free-text query.
 pub async fn file_list(
     app: Library,
     category_id: Option<i64>,
@@ -17,160 +144,16 @@ pub async fn file_list(
     limit: Option<i32>,
     offset: Option<i32>,
 ) -> Result<FileListResponse, String> {
-    let pool = app.pool.clone();
-    let limit = limit.unwrap_or(50);
-    let offset = offset.unwrap_or(0);
-    // Always alias `files` as `f` so the list path and the FTS join path
-    // share one SQL shape — `field:<key>` sorts and filter SQL both need it.
-    // Default mirrors the previous hardcoded `ORDER BY created_at DESC`.
-    let sort_desc = sort_desc.unwrap_or(true);
-    let (sort_join, order_by) = match sort_by.as_deref() {
-        Some(s) if s.starts_with("field:") => {
-            match custom_sort_clause(&pool, s, sort_desc, "f").await {
-                Some((join, order)) => (join, order),
-                None => (
-                    String::new(),
-                    order_by_clause(sort_by.as_deref(), sort_desc, "f"),
-                ),
-            }
-        }
-        _ => (
-            String::new(),
-            order_by_clause(sort_by.as_deref(), sort_desc, "f"),
-        ),
-    };
-    let (filter_sql, filter_binds) = build_filter_sql(conditions.as_deref().unwrap_or(&[]), "f");
-
-    // Text filter resolution:
-    //   - None / whitespace → no text predicate (plain list)
-    //   - non-blank that sanitizes to nothing → empty result set
-    //   - otherwise → FTS or LIKE from prepare_search_filter
-    let text_filter = match query.as_deref().map(str::trim).filter(|q| !q.is_empty()) {
-        None => None,
-        Some(q) => match prepare_search_filter(q) {
-            None => {
-                return Ok(FileListResponse {
-                    files: Vec::new(),
-                    total: 0,
-                });
-            }
-            Some(f) => Some(f),
-        },
-    };
-
-    // Shared WHERE tail for both the row query and the count query so
-    // `total` matches what's loadable (pagination "N remaining" correctness).
-    let mut where_tail = String::new();
-    if let Some(cat_id) = category_id {
-        where_tail.push_str(&format!(" AND f.category_id = {}", cat_id));
+    FileScope {
+        category_id,
+        status,
+        sort_by,
+        sort_desc,
+        conditions: conditions.unwrap_or_default(),
+        query,
     }
-    if let Some(s) = &status {
-        // Allow-list before interpolating — crosses the IPC boundary as an
-        // arbitrary String (the TS `FileStatus` union is compile-time only).
-        if !matches!(s.as_str(), "available" | "missing" | "moved") {
-            return Err(format!("Invalid file_status filter: {s}"));
-        }
-        where_tail.push_str(&format!(" AND f.file_status = '{}'", s));
-    }
-    where_tail.push_str(&filter_sql);
-
-    const SELECT_COLS: &str = "f.id, f.path, f.display_name, f.category_id, f.file_status, \
-        f.in_storage, f.original_path, f.progress, f.storage_kind, f.remote_provider, \
-        f.local_cache_path, f.is_favorite, f.created_at, f.updated_at";
-
-    let (files, total) = match &text_filter {
-        Some(SearchFilter::Fts(expr)) => {
-            let row_query = format!(
-                "SELECT {SELECT_COLS} FROM files f \
-                 JOIN files_fts ON files_fts.rowid = f.id{sort_join} \
-                 WHERE files_fts MATCH ?{where_tail} \
-                 {order_by} LIMIT {limit} OFFSET {offset}"
-            );
-            let count_query = format!(
-                "SELECT COUNT(*) FROM files f \
-                 JOIN files_fts ON files_fts.rowid = f.id \
-                 WHERE files_fts MATCH ?{where_tail}"
-            );
-            let mut row_stmt = sqlx::query_as::<_, FileEntry>(&row_query).bind(expr);
-            for b in &filter_binds {
-                row_stmt = row_stmt.bind(b);
-            }
-            let files: Vec<FileEntry> =
-                row_stmt.fetch_all(&pool).await.map_err(|e| e.to_string())?;
-
-            let mut count_stmt = sqlx::query_as::<_, (i64,)>(&count_query).bind(expr);
-            for b in &filter_binds {
-                count_stmt = count_stmt.bind(b);
-            }
-            let total: (i64,) = count_stmt
-                .fetch_one(&pool)
-                .await
-                .map_err(|e| e.to_string())?;
-            (files, total.0)
-        }
-        Some(SearchFilter::Like(pattern)) => {
-            let row_query = format!(
-                "SELECT {SELECT_COLS} FROM files f{sort_join} \
-                 WHERE (f.display_name LIKE ? ESCAPE '\\' OR f.path LIKE ? ESCAPE '\\'){where_tail} \
-                 {order_by} LIMIT {limit} OFFSET {offset}"
-            );
-            let count_query = format!(
-                "SELECT COUNT(*) FROM files f \
-                 WHERE (f.display_name LIKE ? ESCAPE '\\' OR f.path LIKE ? ESCAPE '\\'){where_tail}"
-            );
-            let mut row_stmt = sqlx::query_as::<_, FileEntry>(&row_query)
-                .bind(pattern)
-                .bind(pattern);
-            for b in &filter_binds {
-                row_stmt = row_stmt.bind(b);
-            }
-            let files: Vec<FileEntry> =
-                row_stmt.fetch_all(&pool).await.map_err(|e| e.to_string())?;
-
-            let mut count_stmt = sqlx::query_as::<_, (i64,)>(&count_query)
-                .bind(pattern)
-                .bind(pattern);
-            for b in &filter_binds {
-                count_stmt = count_stmt.bind(b);
-            }
-            let total: (i64,) = count_stmt
-                .fetch_one(&pool)
-                .await
-                .map_err(|e| e.to_string())?;
-            (files, total.0)
-        }
-        None => {
-            let row_query = format!(
-                "SELECT {SELECT_COLS} FROM files f{sort_join} \
-                 WHERE 1=1{where_tail} \
-                 {order_by} LIMIT {limit} OFFSET {offset}"
-            );
-            let count_query = format!("SELECT COUNT(*) FROM files f WHERE 1=1{where_tail}");
-            let mut row_stmt = sqlx::query_as::<_, FileEntry>(&row_query);
-            for b in &filter_binds {
-                row_stmt = row_stmt.bind(b);
-            }
-            let files: Vec<FileEntry> =
-                row_stmt.fetch_all(&pool).await.map_err(|e| e.to_string())?;
-
-            let mut count_stmt = sqlx::query_as::<_, (i64,)>(&count_query);
-            for b in &filter_binds {
-                count_stmt = count_stmt.bind(b);
-            }
-            let total: (i64,) = count_stmt
-                .fetch_one(&pool)
-                .await
-                .map_err(|e| e.to_string())?;
-            (files, total.0)
-        }
-    };
-
-    let file_items = hydrate_file_items(&pool, files).await?;
-
-    Ok(FileListResponse {
-        files: file_items,
-        total,
-    })
+    .page(&app, offset.unwrap_or(0).into(), limit.unwrap_or(50).into())
+    .await
 }
 
 #[derive(Serialize)]

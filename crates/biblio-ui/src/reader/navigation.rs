@@ -80,6 +80,7 @@ impl Navigation {
 }
 
 pub fn activate(app: App, id: i64, title: &str, entry: Entry) {
+    let intent = app.import_entry.next_intent();
     let nav = app.reader;
     let serial = nav.serial.with(|n| {
         *n += 1;
@@ -99,7 +100,8 @@ pub fn activate(app: App, id: i64, title: &str, entry: Entry) {
     app.owner.run(|| {
         spawn(async move {
             let result = task.await.map_err(|e| e.to_string()).and_then(|r| r);
-            if nav.serial.with(|n| *n == serial)
+            if app.import_entry.current(intent)
+                && nav.serial.with(|n| *n == serial)
                 && app.page.get_untracked() == source
                 && nav.page_epoch.with(|n| *n == epoch)
             {

@@ -18,7 +18,9 @@ use nsh_core::prelude::*;
 use serde_json::Value;
 use shelf::{file_grid, file_table, group_shelf, lucky_picks};
 use std::rc::Rc;
+mod browse;
 mod shelf;
+pub(crate) use browse::{BrowseState, reveal_after, reveal_import};
 
 /// Files loaded at a time.
 const CHUNK: i64 = 60;
@@ -33,53 +35,22 @@ pub struct Shelved {
     pub fields: Vec<(String, String)>,
 }
 
-/// A group the grouped view opened: its title and its files.
-#[derive(Clone, PartialEq)]
-pub struct Opened {
-    title: String,
-    ids: Rc<Vec<i64>>,
-}
-
-#[derive(Clone, Copy)]
-pub struct BrowseState {
-    category: Stored<Option<Option<i64>>>,
-    query: Signal<String>,
-    chips: Signal<Vec<search::Chip>>,
-    sort: Signal<String>,
-    desc: Signal<bool>,
-    mode: Signal<String>,
-    /// The group open in a grouped view.
-    opened: Signal<Option<Opened>>,
-    selection: Selection,
-    grid: Signal<bool>,
-    /// The first file in view, so the shelf comes back to it from a file.
-    anchor: Stored<usize>,
-}
-impl BrowseState {
-    pub fn new() -> Self {
-        Self {
-            category: stored(None),
-            query: signal(String::new()),
-            chips: signal(vec![]),
-            sort: signal("name".into()),
-            desc: signal(false),
-            mode: signal("flat".into()),
-            opened: signal(None),
-            selection: Selection::new(),
-            grid: signal(true),
-            anchor: stored(0),
-        }
-    }
-}
 pub fn screen(app: App) -> AnyElement {
     dynamic(move || {
         let category = app.category.get();
-        if let Some(id) = category {
-            app.load(category::category_get(app.db(), id), move |c| {
-                browse(app, Some(c))
+        let render = move |category: Option<Category>| {
+            app.browse.show(category.as_ref());
+            dynamic(move || {
+                let mount = app.browse.mount.get();
+                untracked(|| browse(app, category.as_ref(), mount))
             })
-        } else {
-            untracked(|| browse(app, None))
+            .into_element()
+        };
+        match category {
+            Some(id) => app.load(category::category_get(app.db(), id), move |c| {
+                render(Some(c.clone()))
+            }),
+            None => untracked(|| render(None)),
         }
     })
     .into_element()
@@ -88,26 +59,19 @@ pub fn screen(app: App) -> AnyElement {
 /// What the shelf shows.
 #[derive(Clone, PartialEq)]
 enum Shelf {
-    /// Files answering the search, filters and sort.
     Files,
-    /// The groups of a grouped view.
-    Groups(String),
-    /// The files of one group.
-    Group(Opened),
+    Groups,
+    Group(usize),
+    LoadingGroup,
 }
 
-fn browse(app: App, category: Option<&Category>) -> AnyElement {
-    let config = category
-        .and_then(|c| c.view_config.as_deref())
-        .and_then(|s| serde_json::from_str::<Value>(s).ok())
-        .unwrap_or_default();
+fn browse(app: App, category: Option<&Category>, mount: u64) -> AnyElement {
     let cat_id = category.map(|c| c.id);
     let schema = category
         .map(|c| c.schema_slug.clone())
         .unwrap_or_else(|| "novel".into());
     let title_text = category.map(|c| c.name.as_str()).unwrap_or("All files");
     let BrowseState {
-        category: seen,
         query,
         chips,
         sort,
@@ -117,20 +81,9 @@ fn browse(app: App, category: Option<&Category>) -> AnyElement {
         selection,
         grid,
         anchor,
+        ..
     } = app.browse;
-    if seen.with(|p| *p) != Some(cat_id) {
-        seen.with(|p| *p = Some(cat_id));
-        query.set(String::new());
-        let defaults: Vec<FilterCondition> =
-            serde_json::from_value(config["conditions"].clone()).unwrap_or_default();
-        chips.set(defaults.into_iter().map(crate::filters::chip).collect());
-        sort.set(config["sort"]["by"].as_str().unwrap_or("name").to_owned());
-        desc.set(config["sort"]["desc"].as_bool().unwrap_or(false));
-        mode.set(config["view_mode"].as_str().unwrap_or("flat").to_owned());
-        opened.set(None);
-        selection.clear();
-        anchor.with(|a| *a = 0);
-    }
+
     let previous = stored((
         query.get_untracked(),
         chips.get_untracked(),
@@ -138,6 +91,7 @@ fn browse(app: App, category: Option<&Category>) -> AnyElement {
         desc.get_untracked(),
         mode.get_untracked(),
         opened.get_untracked(),
+        grid.get_untracked(),
     ));
     effect(move || {
         let next = (
@@ -147,25 +101,24 @@ fn browse(app: App, category: Option<&Category>) -> AnyElement {
             desc.get(),
             mode.get(),
             opened.get(),
+            grid.get(),
         );
-        previous.with(|last| {
-            if *last != next {
-                if last.4 != next.4 {
-                    opened.set(None);
-                }
-                *last = next;
-                anchor.with(|a| *a = 0);
+        if app.browse.mount.get_untracked() != mount || app.category.get_untracked() != cat_id {
+            return;
+        }
+        let old = previous.replace(next.clone());
+        if old != next {
+            app.import_entry.next_intent();
+            app.browse.cancel_reveal();
+            if old.4 != next.4 {
+                opened.set(None);
+            }
+            if (old.0, old.1, old.2, old.3, old.4, old.5)
+                != (next.0, next.1, next.2, next.3, next.4, next.5)
+            {
+                anchor.replace(0);
                 selection.clear();
             }
-        });
-    });
-    let shelf = computed(move || {
-        let searching = !query.with(|q| q.trim().is_empty()) || !chips.with(Vec::is_empty);
-        let group = mode.get();
-        match opened.get() {
-            _ if group == "flat" || searching => Shelf::Files,
-            Some(open) => Shelf::Group(open),
-            None => Shelf::Groups(group),
         }
     });
     let imported = computed(move || {
@@ -174,102 +127,118 @@ fn browse(app: App, category: Option<&Category>) -> AnyElement {
             None => changes.values().sum(),
         })
     });
-    let files = Paged::<Shelved>::new(app, CHUNK, anchor.with(|a| *a) as i64, move || {
-        app.revision.get();
-        imported.get();
-        let db = app.db();
-        match shelf.get() {
-            Shelf::Group(open) => {
-                let key = (
-                    open.title.clone(),
-                    String::new(),
-                    vec![],
-                    String::new(),
-                    false,
-                );
-                let ids = open.ids.clone();
-                let fetch = paged::fetcher(move |offset, limit| {
-                    let db = db.clone();
-                    let start = (offset as usize).min(ids.len());
-                    let end = (start + limit as usize).min(ids.len());
-                    let page = ids[start..end].to_vec();
-                    let total = ids.len() as i64;
-                    async move {
-                        // The ID lookup returns a set. Keep the group's order
-                        // whether these rows arrive in chunks or all at once
-                        // when restoring a deep scroll position.
-                        let order: std::collections::HashMap<_, _> =
-                            page.iter().enumerate().map(|(i, &id)| (id, i)).collect();
-                        let mut found = file::listing::file_list_by_ids(db.clone(), page).await?;
-                        found.sort_unstable_by_key(|row| order[&row.id]);
-                        Ok((with_fields(db, found).await?, total))
-                    }
-                });
-                (key, fetch)
-            }
-            // The groups load on their own; this list stays empty.
-            Shelf::Groups(group) => {
-                let key = (
-                    group,
-                    String::from("\0groups"),
-                    vec![],
-                    String::new(),
-                    false,
-                );
-                (key, paged::fetcher(|_, _| async { Ok((Vec::new(), 0)) }))
-            }
-            Shelf::Files => {
-                let q = query.get();
-                let filters = chips.get().into_iter().map(|c| c.1).collect::<Vec<_>>();
-                let key = (
-                    q.clone(),
-                    sort.get(),
-                    filters.clone(),
-                    String::new(),
-                    desc.get(),
-                );
-                let (by, reverse) = (key.1.clone(), key.4);
-                let fetch = paged::fetcher(move |offset, limit| {
-                    let (db, q, filters, by) = (db.clone(), q.clone(), filters.clone(), by.clone());
-                    async move {
-                        let page = file::listing::file_list(
-                            db.clone(),
-                            cat_id,
-                            None,
-                            None,
-                            Some(by),
-                            Some(reverse),
-                            Some(filters),
-                            Some(q),
-                            Some(limit as i32),
-                            Some(offset as i32),
-                        )
-                        .await?;
-                        Ok((with_fields(db, page.files).await?, page.total))
-                    }
-                });
-                (key, fetch)
-            }
-        }
-    });
-    let groups = app.resource(move || {
-        app.revision.get();
-        imported.get();
-        let wanted = match shelf.get() {
-            Shelf::Groups(group) => Some(group),
-            _ => None,
-        };
+    let group_version = computed(move || (mode.get(), app.revision.get(), imported.get()));
+    let group_data = app.resource(move || {
+        let version = group_version.get();
         let (db, schema) = (app.db(), schema.clone());
         async move {
-            match wanted {
-                Some(group) => file::collections::collection_list(db, group, schema, cat_id).await,
-                None => Ok(Vec::new()),
-            }
+            let result = if version.0 == "flat" {
+                Ok(Vec::new())
+            } else {
+                file::collections::collection_list(db, version.0.clone(), schema, cat_id).await
+            };
+            Ok((version, result))
         }
     });
+    let groups = computed(move || {
+        let loaded = group_data.get()?;
+        let (version, groups) = loaded.as_ref().as_ref().ok()?;
+        (*version == group_version.get()).then(|| Rc::new(groups.clone()))
+    });
+    let shelf = computed(move || {
+        let searching = !query.with(|q| q.trim().is_empty()) || !chips.with(Vec::is_empty);
+        if mode.with(|m| m == "flat") || searching {
+            return Shelf::Files;
+        }
+        match opened.get() {
+            None => Shelf::Groups,
+            Some(key) => match groups.get().as_deref() {
+                Some(Ok(list)) => list
+                    .iter()
+                    .position(|g| g.key == key)
+                    .map_or(Shelf::Groups, Shelf::Group),
+                _ => Shelf::LoadingGroup,
+            },
+        }
+    });
+    effect(move || {
+        if let Some(key) = opened.get()
+            && let Some(Ok(list)) = groups.get().as_deref()
+            && !mode.with(|mode| mode == "flat")
+            && !list.iter().any(|g| g.key == key)
+        {
+            app.message
+                .set("The previous group is no longer available.".into());
+            opened.set(None);
+        }
+    });
+    let files = Paged::<Shelved>::at_offset(
+        app,
+        CHUNK,
+        move || anchor.get(),
+        move || {
+            app.revision.get();
+            imported.get();
+            let db = app.db();
+            match shelf.get() {
+                Shelf::Group(index) => {
+                    let groups = groups.get().expect("loaded group");
+                    let ids = Rc::new(
+                        groups.as_ref().as_ref().expect("successful group query")[index]
+                            .file_ids
+                            .clone(),
+                    );
+                    let key = (None, Some(ids.clone()));
+                    let fetch = paged::fetcher(move |offset, limit| {
+                        let db = db.clone();
+                        let start = (offset as usize).min(ids.len());
+                        let end = (start + limit as usize).min(ids.len());
+                        let page = ids[start..end].to_vec();
+                        let total = ids.len() as i64;
+                        async move {
+                            let mut found =
+                                file::listing::file_list_by_ids(db.clone(), page.clone()).await?;
+                            // Keep each group's committed member order in every offset page.
+                            let mut by_id: std::collections::HashMap<_, _> =
+                                found.drain(..).map(|row| (row.id, row)).collect();
+                            let ordered = page
+                                .into_iter()
+                                .filter_map(|id| by_id.remove(&id))
+                                .collect();
+                            Ok((with_fields(db, ordered).await?, total))
+                        }
+                    });
+                    (key, fetch)
+                }
+                Shelf::Groups | Shelf::LoadingGroup => (
+                    (None, None),
+                    paged::fetcher(|_, _| async { Ok((Vec::new(), 0)) }),
+                ),
+                Shelf::Files => {
+                    let scope = browse::file_scope(
+                        cat_id,
+                        &query.get(),
+                        &chips.get(),
+                        &sort.get(),
+                        desc.get(),
+                    );
+                    let key = (Some(scope.clone()), None);
+                    let fetch = paged::fetcher(move |offset, limit| {
+                        let (db, scope) = (db.clone(), scope.clone());
+                        async move {
+                            let page = scope.page(&db, offset, limit).await?;
+                            Ok((with_fields(db, page.files).await?, page.total))
+                        }
+                    });
+                    (key, fetch)
+                }
+            }
+        },
+    );
+    app.browse.check_reveal(app, cat_id, shelf, files);
     let lucky = signal(false);
     let count = count_caption(move || match shelf.get() {
-        Shelf::Groups(_) => match groups.get().as_deref() {
+        Shelf::Groups => match groups.get().as_deref() {
             Some(Ok(list)) if !list.is_empty() => {
                 let n: usize = list.iter().map(|g| g.file_ids.len()).sum();
                 format!(
@@ -379,7 +348,7 @@ fn browse(app: App, category: Option<&Category>) -> AnyElement {
                 ),
         );
     let breadcrumb = dynamic(move || match shelf.get() {
-        Shelf::Group(open) => row()
+        Shelf::Group(index) => row()
             .gap_2()
             .px(inset)
             .pb_3()
@@ -392,9 +361,17 @@ fn browse(app: App, category: Option<&Category>) -> AnyElement {
             ))
             .child(caption("/"))
             .child(
-                label(open.title)
-                    .font_weight(FontWeight::MEDIUM)
-                    .number_of_lines(1),
+                label(
+                    groups
+                        .get()
+                        .as_deref()
+                        .and_then(|result| result.as_ref().ok())
+                        .and_then(|groups| groups.get(index))
+                        .map(|group| group.title.clone())
+                        .unwrap_or_default(),
+                )
+                .font_weight(FontWeight::MEDIUM)
+                .number_of_lines(1),
             )
             .into_element(),
         _ => view().hidden().into_element(),
@@ -404,22 +381,26 @@ fn browse(app: App, category: Option<&Category>) -> AnyElement {
     // inside follows the rows as they load.
     let state = computed(move || {
         let kind = match shelf.get() {
-            Shelf::Groups(_) => match groups.get().as_deref() {
+            Shelf::Groups | Shelf::LoadingGroup => match groups.get().as_deref() {
                 None => 0,
                 Some(Ok(list)) if list.is_empty() => 1,
                 Some(Err(_)) => 3,
                 Some(Ok(_)) => 4,
             },
+            _ if files.error.get().is_some() => 5,
             _ => match files.total.get() {
                 None => 0,
                 Some(0) => 1,
                 Some(_) => 2,
             },
         };
-        (kind, grid.get(), matches!(shelf.get(), Shelf::Groups(_)))
+        (kind, grid.get(), matches!(shelf.get(), Shelf::Groups))
     });
     let results = dynamic(move || {
-        let (kind, is_grid, _) = state.get();
+        let (kind, is_grid, grouped) = state.get();
+        if grouped && kind == 4 {
+            groups.get();
+        }
         if app.import_entry.setup.get() {
             return untracked(|| {
                 imports::entry::setup(app, kind == 1 && cat_id.is_none() && !filtered())
@@ -430,19 +411,24 @@ fn browse(app: App, category: Option<&Category>) -> AnyElement {
             1 if !filtered() && cat_id.is_none() => imports::entry::setup(app, true),
             1 => shelf_empty(filtered(), cat_id.is_some()),
             3 => match groups.get().as_deref() {
-                Some(Err(e)) => view().px(inset).child(label(e.clone())).into_element(),
+                Some(Err(e)) => view()
+                    .px(inset)
+                    .child(label(e.clone()))
+                    .child(small("Reload groups", move || app.refresh()))
+                    .into_element(),
                 _ => view().into_element(),
             },
             4 => group_shelf(app, groups, opened, is_grid, anchor),
+            5 => view()
+                .px(inset)
+                .child(label(files.error.get_untracked().unwrap_or_default()))
+                .child(small("Reload files", move || app.refresh()))
+                .into_element(),
             _ if is_grid => file_grid(app, files, selection, anchor),
             _ => file_table(app, files, selection, anchor),
         })
     });
-    let shown = move || {
-        files
-            .rows
-            .with(|r| r.iter().map(|s| s.file.id).collect::<Vec<_>>())
-    };
+    let shown = move || files.loaded(|rows| rows.map(|(_, item)| item.file.id).collect());
     let picks = modal(
         lucky,
         || "Lucky picks".to_owned(),
@@ -455,6 +441,7 @@ fn browse(app: App, category: Option<&Category>) -> AnyElement {
             .flex_1()
             .min_h_0()
             .child(toolbar)
+            .child(app.browse.controls(app, cat_id))
             .child(imports::entry::feedback(app))
             .child(imports::recovery::shelf_entry(app))
             .child(view().px(inset).child(search::chips(chips)))

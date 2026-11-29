@@ -379,6 +379,216 @@ fn scroll_forward(app: &mut Headless, scroller: &str, points: f32) -> Result<boo
 }
 
 #[test]
+fn new_txt_opens_from_target_shelf_after_reopen() -> Result<(), String> {
+    use biblio_core::commands::{category::category_create, settings};
+    use std::fs;
+
+    fn import(
+        app: &mut Headless,
+        root: &Path,
+        title: &str,
+        body: &str,
+        author: Option<&str>,
+    ) -> Result<(), String> {
+        let source = root.join(format!("{title}.txt"));
+        fs::write(&source, body).unwrap();
+        app.press_key("mod+i")?;
+        app.wait_for("label:Choose files")?;
+        drop_path(app, "label:Choose files", &source)?;
+        app.wait_for(&format!("{title}.txt · Ready for review"))?;
+        app.clear("label:Title")?;
+        app.type_text("label:Title", title)?;
+        if let Some(author) = author {
+            app.type_text("label:Additional authors", author)?;
+        }
+        app.press("label:Import 1 file")?;
+        app.wait_for("1 file into Shelf")?;
+        app.press("label:Confirm import")?;
+        app.wait_for_gone("label:Choose files", WAIT)?;
+        assert_eq!(fs::read_to_string(&source).unwrap(), body);
+        Ok(())
+    }
+
+    fn read_focused(app: &mut Headless, title: &str, body: &str) -> Result<(), String> {
+        app.wait_for(title)?;
+        app.idle(Duration::from_millis(100))?;
+        app.press_key("enter")?;
+        app.wait_for(body)?;
+        app.press("label:Back to library")?;
+        app.wait_for(title)
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let config = shelf(dir.path(), vec![]);
+    let fixture = dir.path().join("fixture");
+    fs::create_dir(&fixture).unwrap();
+    let database = config.join("biblio.db");
+    seed(&config, |db| async move {
+        use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+
+        settings::settings_set(db.clone(), "import_mode".into(), "copy".into()).await?;
+        category_create(db, "Other shelf".into(), None, "novel".into(), None).await?;
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(SqliteConnectOptions::new().filename(database))
+            .await
+            .map_err(|e| e.to_string())?;
+        let mut tx = pool.begin().await.map_err(|e| e.to_string())?;
+        for n in (0..400).chain(410..422).rev() {
+            let title = format!("Saga {n:03}");
+            let path = fixture.join(format!("{title}.txt"));
+            fs::write(&path, format!("Preexisting body of {title}")).unwrap();
+            sqlx::query(
+                "INSERT INTO files (display_name, path, category_id)
+                 VALUES (?, ?, (SELECT id FROM categories WHERE name = 'Shelf'))",
+            )
+            .bind(title)
+            .bind(path.to_str().unwrap())
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| e.to_string())?;
+        }
+        sqlx::query("INSERT INTO authors (name) VALUES ('Novelist')")
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| e.to_string())?;
+        sqlx::query(
+            "INSERT INTO file_authors (file_id, author_id)
+             SELECT id, (SELECT id FROM authors WHERE name = 'Novelist') FROM files",
+        )
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?;
+        tx.commit().await.map_err(|e| e.to_string())?;
+        pool.close().await;
+        Ok(())
+    });
+    let mut app = window(&config);
+    // 1,140 points leaves room for four shelf columns beside the sidebar.
+    app.set_viewport(size(px(1140.), px(800.)))?;
+    app.wait_for("id:navigation >> label:Shelf")?;
+    app.press("id:navigation >> label:Shelf")?;
+    app.wait_for("label:Saga 000")?;
+    app.type_text("label:Search library", "Saga")?;
+    app.submit("label:Search library")?;
+    app.wait_for("412 files")?;
+    let first = "Four-column imported body with a distinct ending";
+    import(&mut app, dir.path(), "Saga 400", first, None)?;
+    app.wait_for("label:Search library")?;
+    assert_eq!(
+        app.screen().input_text("label:Search library")?,
+        Some("Saga")
+    );
+    assert!(!app.shows("Restore previous view"));
+    read_focused(&mut app, "id:shelf >> label:Saga 400", first)?;
+
+    app.set_viewport(size(px(925.), px(800.)))?;
+    app.press("label:Clear")?;
+    app.press("label:View")?;
+    app.press("label:By title")?;
+    app.wait_for("label:Saga")?;
+    app.press("label:Saga")?;
+    app.wait_for("label:All groups")?;
+    let second = "Three-column group import from the same series";
+    import(&mut app, dir.path(), "Saga 401", second, None)?;
+    app.wait_for("label:All groups")?;
+    read_focused(&mut app, "id:shelf >> label:Saga 401", second)?;
+    app.press("label:List")?;
+    let third = "Table row opens the exact imported TXT";
+    import(&mut app, dir.path(), "Saga 402", third, None)?;
+    app.wait_for("label:All groups")?;
+    read_focused(&mut app, "id:table:Files >> Saga 402", third)?;
+
+    app.type_text("label:Search library", "Saga 010")?;
+    app.submit("label:Search library")?;
+    app.wait_for("id:table:Files >> Saga 010")?;
+    app.press("label:Favorites only")?;
+    app.wait_for("No matching files")?;
+    let fourth = "The filter excluded this imported TXT";
+    import(&mut app, dir.path(), "An isolated title", fourth, None)?;
+    app.wait_for("label:Restore previous view")?;
+    read_focused(&mut app, "id:table:Files >> An isolated title", fourth)?;
+    app.press("label:Restore previous view")?;
+    app.wait_for("No matching files")?;
+    assert_eq!(
+        app.screen().input_text("label:Search library")?,
+        Some("Saga 010")
+    );
+    assert!(app.shows("Favorited"));
+    app.press("label:Favorites only")?;
+    app.press("label:Clear")?;
+    app.wait_for("label:All groups")?;
+
+    app.press("id:navigation >> label:Other shelf")?;
+    app.wait_for("This category is empty")?;
+    app.type_text("label:Search library", "Other scoped query")?;
+    app.submit("label:Search library")?;
+    app.press("id:navigation >> label:Shelf")?;
+    app.wait_for("label:All groups")?;
+    app.wait_for("id:table:Files >> Saga 000")?;
+    app.press("id:navigation >> label:Other shelf")?;
+    app.wait_for("No matching files")?;
+    assert_eq!(
+        app.screen().input_text("label:Search library")?,
+        Some("Other scoped query")
+    );
+
+    app.press("id:navigation >> label:Shelf")?;
+    app.wait_for("label:All groups")?;
+    app.press("label:View")?;
+    app.press("label:By author")?;
+    app.wait_for("id:table:Groups >> Novelist")?;
+    app.press("id:table:Groups >> Novelist")?;
+    app.wait_for("label:All groups")?;
+    let author_member = "The author's newly added book";
+    import(
+        &mut app,
+        dir.path(),
+        "Saga 403",
+        author_member,
+        Some("Novelist"),
+    )?;
+    app.wait_for("label:All groups")?;
+    read_focused(&mut app, "id:table:Files >> Saga 403", author_member)?;
+    let outside_group = "This book belongs to a different author";
+    import(
+        &mut app,
+        dir.path(),
+        "Saga 404",
+        outside_group,
+        Some("Someone Else"),
+    )?;
+    app.wait_for("label:Restore previous view")?;
+    read_focused(&mut app, "id:table:Files >> Saga 404", outside_group)?;
+
+    app.press("id:navigation >> label:Authors")?;
+    app.wait_for("label:Edit Novelist")?;
+    app.press("label:Edit Novelist")?;
+    app.clear("label:Name")?;
+    app.type_text("label:Name", "Renamed Novelist")?;
+    app.press("label:Save")?;
+    app.wait_for("label:Edit Renamed Novelist")?;
+    app.press("id:navigation >> label:Shelf")?;
+    app.press("label:Restore previous view")?;
+    app.wait_for("label:All groups")?;
+    app.wait_for("Renamed Novelist")?;
+    app.wait_for("id:table:Files >> Saga 403")?;
+    assert!(!app.shows("id:table:Files >> Saga 404"));
+
+    drop(app);
+    wait_for_profile_closed(&config)?;
+    let mut reopened = window(&config);
+    reopened.wait_for("id:navigation >> label:Shelf")?;
+    reopened.press("id:navigation >> label:Shelf")?;
+    reopened.wait_for("label:Saga 000")?;
+    reopened.type_text("label:Search library", "An isolated title")?;
+    reopened.submit("label:Search library")?;
+    reopened.wait_for("id:shelf >> label:An isolated title")?;
+    reopened.press("id:shelf >> label:An isolated title")?;
+    reopened.wait_for(fourth)
+}
+
+#[test]
 fn the_shelf_loads_more_files_as_it_scrolls() -> Result<(), String> {
     let dir = tempfile::tempdir().unwrap();
     let names: Vec<String> = (1..=75).map(|n| format!("File {n:02}")).collect();
@@ -478,8 +688,8 @@ fn opens_from_grid_table_group_and_detail_and_restores_shelf() -> Result<(), Str
     app.wait_for("label:All groups")?;
     app.press("id:navigation >> label:All files")?;
     app.wait_for_gone("label:All groups", WAIT)?;
-    app.wait_for("id:table:Files >> Map.pdf")?;
-    app.press("id:table:Files >> Map.pdf")?;
+    app.wait_for("id:shelf >> label:Map.pdf")?;
+    app.press("id:shelf >> label:Map.pdf")?;
     app.wait_for("label:Save file")
 }
 
@@ -603,8 +813,12 @@ fn grouped_view_opens_a_group_and_selects_what_is_shown() -> Result<(), String> 
     app.wait_for("2 selected")?;
     app.press("id:navigation >> label:Empty")?;
     app.wait_for("This category is empty")?;
+    assert!(!app.shows("Select all shown"));
+    app.press("label:Select files")?;
     app.press("label:Select all shown")?;
-    app.wait_for("0 selected")
+    app.wait_for("0 selected")?;
+    app.press("id:navigation >> label:Shelf")?;
+    app.wait_for("2 selected")
 }
 
 fn drop_path(app: &mut Headless, onto: &str, source: &Path) -> Result<(), String> {
@@ -887,6 +1101,11 @@ fn mixed_and_background_results_keep_current_page() -> Result<(), String> {
     app.wait_for("label:Held for writing.txt · Imported")?;
     app.wait_for("label:Stopped.txt · Cancelled")?;
     app.press("label:View shelf")?;
+    app.wait_for("label:Accepted.txt")?;
+    app.idle(Duration::from_millis(100))?;
+    app.press_key("enter")?;
+    app.wait_for("Independent source text in Accepted.txt")?;
+    app.press("label:Back to library")?;
     app.wait_for("label:Held for writing.txt")?;
     app.press("label:Held for writing.txt")?;
     app.wait_for("Independent source text in Held for writing.txt")?;

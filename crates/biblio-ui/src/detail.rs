@@ -92,7 +92,11 @@ pub(crate) fn slip_face(
 }
 
 /// The shelf's slip: pressing it opens the file.
-pub fn card_face(app: App, file: &api::FileListItem, press: impl Fn() + 'static) -> AnyElement {
+pub fn card_face(
+    app: App,
+    file: &api::FileListItem,
+    press: impl Fn() + 'static,
+) -> nsh_base::ButtonElement {
     let id = file.id;
     nsh_base::button()
         .accessibility_label(file.display_name.clone())
@@ -117,7 +121,6 @@ pub fn card_face(app: App, file: &api::FileListItem, press: impl Fn() + 'static)
             file.progress.clone().unwrap_or_default(),
             false,
         ))
-        .into_element()
 }
 
 pub fn screen(app: App, id: i64) -> AnyElement {

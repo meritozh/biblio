@@ -178,8 +178,12 @@ impl State {
         })
     }
 
-    pub(super) fn current(self, intent: u64) -> bool {
-        self.sequence.with(|serial| *serial == intent)
+    pub(crate) fn intent(self) -> u64 {
+        self.sequence.get()
+    }
+
+    pub(crate) fn current(self, intent: u64) -> bool {
+        self.intent() == intent
     }
 
     fn target_category(self, app: App) -> Option<i64> {
