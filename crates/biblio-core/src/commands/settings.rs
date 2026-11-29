@@ -56,6 +56,11 @@ pub async fn settings_set(app: Library, key: String, value: String) -> Result<()
         return super::file::manual_import::locations::save_root(&app, &value).await;
     }
 
+    let _position = if matches!(key.as_str(), "import_mode" | "remote_app_root") {
+        Some(app.positions.lock().await)
+    } else {
+        None
+    };
     sqlx::query("INSERT OR REPLACE INTO app_settings (key, value) VALUES (?, ?)")
         .bind(&key)
         .bind(&value)

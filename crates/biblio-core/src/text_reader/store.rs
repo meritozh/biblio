@@ -241,6 +241,7 @@ impl ReaderStore {
                 make_default,
             } => (id, draft, make_default),
             RuleEdit::Remove(id) => {
+                let _position = self.db.positions.lock().await;
                 let removed =
                     sqlx::query("DELETE FROM reader_rules WHERE id = ? AND kind = 'custom'")
                         .bind(&id)
@@ -288,6 +289,7 @@ impl ReaderStore {
     }
 
     pub async fn edit_book(&self, file: i64, change: BookEdit) -> Result<(), StoreError> {
+        let _book = self.db.book_locks.lock(file).await;
         let update = match change {
             BookEdit::Position(checkpoint) => {
                 let offset = |n| {

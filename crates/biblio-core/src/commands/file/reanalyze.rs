@@ -274,6 +274,7 @@ pub async fn file_reanalyze_missing_tags(app: Library) -> Result<ReanalyzeRespon
             }
         }
 
+        let _book = app.book_locks.lock(c.id).await;
         for tid in &tag_ids {
             let _ = sqlx::query("INSERT OR IGNORE INTO file_tags (file_id, tag_id) VALUES (?, ?)")
                 .bind(c.id)
@@ -356,6 +357,7 @@ pub async fn file_assign_author_to_authorless(
     category_id: Option<i64>,
     author_id: i64,
 ) -> Result<AssignAuthorResponse, String> {
+    let _position = app.positions.lock().await;
     let pool = app.pool.clone();
 
     let result = sqlx::query(
@@ -607,6 +609,7 @@ pub async fn file_regenerate_missing_covers(
             continue;
         };
 
+        let _book = app.book_locks.lock(file_id).await;
         if let Err(e) =
             sqlx::query("INSERT OR REPLACE INTO covers (file_id, data, mime_type) VALUES (?, ?, ?)")
                 .bind(file_id)

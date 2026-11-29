@@ -271,6 +271,29 @@ async fn import_interruption_child() {
     let category = make_category(&app, &schema).await;
     let target = target(&app, category).await.unwrap();
     let original = legacy_source(&target, source).await.unwrap();
+    if phase == "duplicate-isolated" {
+        let old = prior_book(&app, category, original.path()).await;
+        *app.test_platform_disposal.lock().unwrap() = Some(std::sync::Arc::new(|_| panic!("child must stop before platform handoff")));
+        let review = duplicate_review(&app, target, original, old).await;
+        dispose_duplicate(&app, review).await.unwrap();
+        return;
+    }
+    if phase == "replacement-recorded" {
+        let old = prior_book(&app, category, original.path()).await;
+        crate::commands::metadata::metadata_set(app.clone(), old, "publisher".into(), "Inherited".into(), Some("text".into())).await.unwrap();
+        let mut tx = app.pool.begin().await.unwrap();
+        let version = replacement_version(&mut tx, old).await.unwrap();
+        let conflicts = CatalogTitles::load(&mut tx, category).await.unwrap().conflicts("Atlas");
+        tx.commit().await.unwrap();
+        let draft = ReviewDraft {
+            display_name: "Atlas".into(), progress: None, metadata: Vec::new(), author_ids: Vec::new(),
+            tag_ids: Vec::new(), new_tags: Vec::new(), new_authors: Vec::new(),
+            cover: crate::imports::review::ReviewCover::Staged, duplicate_action: None,
+        };
+        let check = ReviewCheck { draft: std::sync::Arc::new(draft), conflicts, replacement: Some(version) };
+        commit_reviewed(&app, &target, item(id, original, "Atlas"), check).await.unwrap();
+        return;
+    }
     let receipt = commit(&app, &target, item(id, original.clone(), "Sample"))
         .await
         .unwrap();
@@ -694,3 +717,132 @@ async fn move_preserves_source_changed_after_the_catalog_commit() {
     );
     assert_eq!(fixture.artifacts(), [published]);
 }
+
+async fn prior_book(app: &Library, category: i64, source: &Path) -> i64 {
+    let older = source.with_file_name("earlier.txt");
+    fs::write(&older, b"The previous curated book").unwrap();
+    import(app, category, &older, "Atlas").await
+}
+
+async fn duplicate_review(app: &Library, target: ImportTarget, source: SourceCandidate, old: i64) -> DuplicateReview {
+    let mut tx = app.pool.begin().await.unwrap();
+    let version = replacement_version(&mut tx, old).await.unwrap();
+    tx.commit().await.unwrap();
+    DuplicateReview { title: "Atlas".into(), old, digest: version.edit, source, target }
+}
+
+#[tokio::test]
+async fn duplicate_disposal_reopens_without_handing_off_the_source() {
+    for occupied in [false, true] {
+        let fixture = Fixture::new("Atlas.txt");
+        fs::write(&fixture.source, BODY).unwrap();
+        let id = Uuid::new_v4();
+        let mut child = fixture.child("duplicate-isolated", "novel", false, id);
+        let isolated = fixture.wait_for_stage(&mut child).await;
+        assert!(!fixture.source.exists());
+        assert_eq!(fs::read(&isolated).unwrap(), BODY);
+        child.0.kill().unwrap();
+        child.0.wait().unwrap();
+        if occupied {
+            fs::write(&fixture.source, b"Unrelated occupant of the original path").unwrap();
+        }
+        let app = fixture.open().await;
+        let result = recover(&app, RecoveryScope::Pending).await.unwrap();
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0].catalog, CatalogPhase::NoRecordExpected);
+        assert_eq!(result[0].source, fixture.source);
+        if occupied {
+            assert!(matches!(&result[0].state, RecoveryState::NeedsInspection { paths, .. } if paths == &[fixture.source.clone(), isolated.clone()]));
+            assert_eq!(fs::read(&fixture.source).unwrap(), b"Unrelated occupant of the original path");
+            assert_eq!(fs::read(&isolated).unwrap(), BODY);
+        } else {
+            assert_eq!(result[0].state, RecoveryState::SourceRestored);
+            assert_eq!(fs::read(&fixture.source).unwrap(), BODY);
+            assert!(!isolated.exists());
+        }
+        let ids = file_ids(&app).await;
+        assert_eq!(ids.len(), 1);
+        assert_book(&app, ids[0], &fixture.storage.join("shelf/Atlas.txt"), b"The previous curated book").await;
+    }
+}
+
+#[tokio::test]
+async fn entire_directory_disposal_protects_a_hidden_catalog_member() {
+    let fixture = Fixture::new("Game");
+    fs::create_dir_all(fixture.source.join(".hold")).unwrap();
+    let hidden = fixture.source.join(".hold/Atlas.txt");
+    let member = fixture.source.join("Game.exe");
+    fs::write(&hidden, b"The only managed reference inside this directory").unwrap();
+    fs::write(&member, BODY).unwrap();
+    let app = fixture.open().await;
+    set_root(&app, &fixture.storage).await.unwrap();
+    let category = make_category(&app, "galgame").await;
+    let old: i64 = sqlx::query(
+        "INSERT INTO files (path, display_name, category_id, in_storage) VALUES (?, 'Atlas', ?, 1)"
+    ).bind(path_string(&hidden).unwrap()).bind(category).execute(&app.pool).await.unwrap().last_insert_rowid();
+    let target = target(&app, category).await.unwrap();
+    let source = legacy_source(&target, fixture.source.clone()).await.unwrap();
+    assert!(source.directory().is_some());
+    assert!(source.directory().unwrap().members().iter().all(|entry| !entry.path.starts_with(".hold")));
+    let failed_move = check_source(&app, &target, &source).await.unwrap_err();
+    assert!(failed_move.contains("Atlas") && failed_move.contains(path_string(&hidden).unwrap()));
+    *app.test_platform_disposal.lock().unwrap() = Some(std::sync::Arc::new(|_| panic!("managed directory must never reach platform disposal")));
+    let review = duplicate_review(&app, target, source, old).await;
+    let failed_disposal = dispose_duplicate(&app, review).await.unwrap_err();
+    assert!(failed_disposal.contains("Atlas") && failed_disposal.contains(path_string(&hidden).unwrap()));
+    assert_eq!(file_ids(&app).await, [old]);
+    assert_eq!(fs::read(&member).unwrap(), BODY);
+    assert!(fixture.artifacts().is_empty());
+    assert_eq!(fs::read_dir(fixture.source.parent().unwrap()).unwrap().count(), 1);
+    drop(app);
+    let app = fixture.open().await;
+    assert_book(&app, old, &hidden, b"The only managed reference inside this directory").await;
+}
+
+#[tokio::test]
+async fn replacement_reopen_preserves_both_records_and_ends_a_stale_authorization() {
+    use crate::commands::metadata::metadata_set;
+
+    for delete_new in [false, true] {
+        let fixture = Fixture::new("NewAtlas.txt");
+        fs::write(&fixture.source, BODY).unwrap();
+        let attempt = Uuid::new_v4();
+        let mut child = fixture.child("replacement-recorded", "novel", false, attempt);
+        let new_path = fixture.wait_for_stage(&mut child).await;
+        child.0.kill().unwrap();
+        child.0.wait().unwrap();
+        let app = fixture.open().await;
+        let ids = file_ids(&app).await;
+        assert_eq!(ids.len(), 2);
+        let (old, new) = (ids[0], ids[1]);
+        assert_book(&app, old, &fixture.storage.join("shelf/Atlas.txt"), b"The previous curated book").await;
+        assert_book(&app, new, &new_path, BODY).await;
+        let initial = recover(&app, RecoveryScope::Retry(attempt)).await.unwrap();
+        let confirmation = initial[0].actions.iter().find_map(|action| match action {
+            RecoveryAction::ConfirmOldBookRemoval(confirmation) => Some(confirmation.clone()),
+            _ => None,
+        }).unwrap();
+        assert_eq!((confirmation.old_file_id(), confirmation.new_file_id()), (old, new));
+        if delete_new {
+            file_delete(app.clone(), new).await.unwrap();
+        } else {
+            metadata_set(app.clone(), old, "publisher".into(), "Corrected".into(), Some("text".into())).await.unwrap();
+        }
+        drop(app);
+        let app = fixture.open().await;
+        let result = recover(&app, RecoveryScope::Pending).await.unwrap();
+        assert!(matches!(result.as_slice(), [RecoveryItem {state: RecoveryState::ReplacementEnded {old_id, reason}, ..}]
+            if *old_id == old && reason.contains(if delete_new { "new book was deleted" } else { "previous book was edited" })));
+        assert!(recover(&app, RecoveryScope::FinishReplacement(confirmation)).await.is_err());
+        assert_book(&app, old, &fixture.storage.join("shelf/Atlas.txt"), b"The previous curated book").await;
+        if !delete_new {
+            let old = file_get(app.clone(), old).await.unwrap();
+            let new = file_get(app.clone(), new).await.unwrap();
+            assert!(old.metadata.iter().any(|row| row.key == "publisher" && row.value == "Corrected"));
+            assert!(new.metadata.iter().any(|row| row.key == "publisher" && row.value == "Inherited"));
+        }
+    }
+}
+
+#[path = "remote_tests.rs"]
+mod remote;

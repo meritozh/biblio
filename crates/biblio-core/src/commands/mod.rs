@@ -128,7 +128,7 @@ pub struct FileListItem {
     pub authors: Vec<Author>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct MetadataInput {
     pub key: String,
     pub value: String,

@@ -221,34 +221,32 @@ pub async fn file_replace(
     cover_mime_type: Option<String>,
     staged_cover_path: Option<String>,
 ) -> Result<FileCreateResponse, String> {
-    // Commit the new copy before retiring the old one. A validation, copy,
-    // cover or database error must leave the curated library entry intact.
-    let mut created = file_create(
-        app.clone(),
-        path,
-        display_name,
-        category_id,
-        tag_ids,
-        author_ids,
-        metadata,
-        progress,
-        is_favorite,
-        cover_data,
-        cover_mime_type,
-        staged_cover_path,
-    )
-    .await?;
-    if let Err(error) = super::delete_move::file_delete(app, existing_file_id).await {
-        let mut warning = format!(
-            "Imported replacement #{}; remove previous file #{} separately: {}",
-            created.id, existing_file_id, error
-        );
-        if let Some(source_warning) = created.warning.take() {
-            warning = format!("{warning}\n{source_warning}");
-        }
-        created.warning = Some(warning);
+    use super::manual_import::{self, ReviewedItem};
+
+    let category = category_id.ok_or("CATEGORY_REQUIRED")?;
+    let target = manual_import::target(&app, category).await?;
+    let source = manual_import::legacy_source(&target, PathBuf::from(path)).await?;
+    let mut tx = app.pool.begin().await.map_err(|e| e.to_string())?;
+    let version = manual_import::replacement_version(&mut tx, existing_file_id).await?;
+    tx.commit().await.map_err(|e| e.to_string())?;
+    let cover = cover_data.or_else(|| {
+        staged_cover_path.as_deref().and_then(|path| app.covers.get(path).map(|(bytes, _)| bytes))
+    });
+    let _ = cover_mime_type;
+    let id = uuid::Uuid::new_v4();
+    let receipt = manual_import::commit_replacement(&app, &target, ReviewedItem {
+        attempt: id, confirmation: id, item: id, source, display_name, progress,
+        is_favorite: is_favorite.unwrap_or(false),
+        tag_ids: tag_ids.unwrap_or_default(),
+        author_ids: author_ids.unwrap_or_default(),
+        metadata: metadata.unwrap_or_default(),
+        cover,
+    }, version).await?;
+    let normalize_warning = manual_import::finish_confirmation(&app, std::slice::from_ref(&receipt)).await.err();
+    if let Some(path) = staged_cover_path {
+        app.covers.take(&path);
     }
-    Ok(created)
+    Ok(FileCreateResponse { id: receipt.file_id, warning: receipt.warning.or(receipt.source_retained).or(normalize_warning) })
 }
 
 /// Rename a file on disk to match current metadata, updating DB atomically.
@@ -321,6 +319,9 @@ pub async fn rename_file_to_match_metadata(
     let new_path = get_unique_destination(&parent.join(&sanitized));
     if new_path == current_path {
         return Ok(());
+    }
+    for path in [&current_path, &new_path] {
+        super::manual_import::locations::guard_source_location(pool, path, false).await?;
     }
     let new_path_str = new_path.to_string_lossy().to_string();
     let new_stored = crate::path_resolve::to_relative_local(&new_path_str, &roots.storage_path);
@@ -413,6 +414,9 @@ async fn relocate_file_to_category_folder(
         .ok_or("Invalid filename")?;
 
     let dest_path = dest_folder.join(filename);
+    for path in [&current_pb, &dest_path] {
+        super::manual_import::locations::guard_source_location(pool, path, false).await?;
+    }
     let final_path = move_file(&current_pb, &dest_path)?;
     let final_path_str = final_path.to_string_lossy().to_string();
     let new_stored =

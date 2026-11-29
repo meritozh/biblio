@@ -19,7 +19,7 @@ mod content_llm;
 mod content_sample;
 mod cover_candidates_llm;
 mod cover_compress;
-mod duplicate_detect;
+pub(crate) mod duplicate_detect;
 mod filename_llm;
 mod mime;
 mod parent_dir_author;

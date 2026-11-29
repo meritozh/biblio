@@ -317,13 +317,18 @@ fn pipeline_for(kind: pipeline::nodes::FileKind) -> pipeline::runner::PipelineBu
 
 pub(crate) async fn process_batch_attempt(app: &crate::Services, job: AnalysisJob) {
     let attempt = job.attempt;
+    let _done = job.done.clone().drop_guard();
     let interrupt = job.interrupt.clone();
-    let analysis = tokio::select! {
-        biased;
-        _ = interrupt.cancelled() => return,
-        result = analyze_attempt(app, job) => result,
-    };
-    app.analysis_finished(attempt, analysis);
+    if interrupt.is_cancelled() {
+        app.analysis_stopped(attempt);
+        return;
+    }
+    let analysis = analyze_attempt(app, job).await;
+    if interrupt.is_cancelled() {
+        app.analysis_stopped(attempt);
+    } else {
+        app.analysis_finished(attempt, analysis).await;
+    }
 }
 
 async fn analyze_attempt(app: &crate::Services, job: AnalysisJob) -> AnalysisResult {
@@ -407,7 +412,7 @@ async fn analyze_attempt(app: &crate::Services, job: AnalysisJob) -> AnalysisRes
 
     let cover = ctx.cover.take();
     let prepared = prepared_from(&ctx, cover.as_ref().map(|cover| cover.mime_type.clone()));
-    let missing_fields = required_fields_missing(&job.rules, &prepared);
+    let missing_fields = crate::imports::review::ReviewDraft::from(&prepared).missing(&job.rules, cover.is_some());
     let state = if !missing_fields.is_empty()
         || prepared.duplicate_of.is_some()
         || outcomes
@@ -425,31 +430,6 @@ async fn analyze_attempt(app: &crate::Services, job: AnalysisJob) -> AnalysisRes
         missing_fields,
         cover,
     }
-}
-
-fn required_fields_missing(rules: &ImportRules, prepared: &FilePreparedImport) -> Vec<String> {
-    rules
-        .required_fields
-        .iter()
-        .filter(|field| match field.semantic.as_deref() {
-            Some("authors") => {
-                prepared.author_ids.is_empty() && prepared.unresolved_author_names.is_empty()
-            }
-            Some("tags") => prepared.tag_ids.is_empty() && prepared.suggested_tags.is_empty(),
-            Some("cover") => prepared.cover_mime_type.is_none(),
-            Some("display_name") => prepared.display_name.trim().is_empty(),
-            Some("category") => false, // The user's target category is known.
-            Some("progress") => prepared
-                .progress
-                .as_deref()
-                .is_none_or(|s| s.trim().is_empty()),
-            _ => !prepared
-                .metadata
-                .iter()
-                .any(|entry| entry.key == field.field_key && !entry.value.trim().is_empty()),
-        })
-        .map(|field| field.field_key.clone())
-        .collect()
 }
 
 pub(crate) fn scanned_parent_authors(

@@ -58,6 +58,7 @@ pub async fn cover_set(
     data: Vec<u8>,
     mime_type: Option<String>,
 ) -> Result<CoverSetResponse, String> {
+    let _book = app.book_locks.lock(file_id).await;
     // `mime_type` ignored — the helper always returns JPEG. Keeping the
     // parameter in the signature so existing call sites (frontend
     // bridges, replace flow) don't have to change.
@@ -114,6 +115,7 @@ pub async fn cover_delete(
     app: Library,
     file_id: i64,
 ) -> Result<CoverDeleteResponse, String> {
+    let _book = app.book_locks.lock(file_id).await;
     let pool = app.pool.clone();
 
     sqlx::query("DELETE FROM covers WHERE file_id = ?")

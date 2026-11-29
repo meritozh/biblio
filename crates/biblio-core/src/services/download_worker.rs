@@ -325,7 +325,9 @@ async fn publish(
 ) -> Result<PathBuf, String> {
     let path =
         std::path::absolute(Path::new(storage_root).join(stored)).map_err(|e| e.to_string())?;
+    let _book = app.book_locks.lock(file_id).await;
     let _position = app.positions.lock().await;
+    crate::commands::file::manual_import::locations::guard_source_location(&app.pool, &path, false).await?;
     let _write = app.cache_access.write().await;
     let previous = if path.try_exists().map_err(|e| e.to_string())? {
         let backup = work.join("previous");

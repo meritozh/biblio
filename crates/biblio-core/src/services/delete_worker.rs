@@ -15,7 +15,7 @@ use crate::Services;
 use serde::Serialize;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
-use crate::commands::remote::delete_on_remote_for_file;
+use crate::commands::remote::{delete_library_remote_file, disposal::guard_regular_disposal};
 
 #[derive(Debug, Clone)]
 pub struct DeleteJob {
@@ -43,8 +43,9 @@ async fn run(app: Services, mut rx: UnboundedReceiver<DeleteJob>) {
 }
 
 async fn process_one(app: &Services, job: DeleteJob) {
-    let _position = app.positions.lock().await;
     let DeleteJob { file_id } = job;
+    let _book = app.book_locks.lock(file_id).await;
+    let _position = app.positions.lock().await;
 
     let pool = app.pool.clone();
 
@@ -71,6 +72,11 @@ async fn process_one(app: &Services, job: DeleteJob) {
         return;
     };
 
+    if let Err(reason) = guard_regular_disposal(&pool, file_id).await {
+        emit(app, file_id, &display_name, "error", Some(reason));
+        return;
+    }
+
     // Resolve stored relative paths → absolute for the external op
     // (Baidu API for remote, fs::remove_file for local).
     let roots = match crate::commands::settings::load_path_roots(&pool).await {
@@ -86,10 +92,20 @@ async fn process_one(app: &Services, job: DeleteJob) {
     .to_string_lossy()
     .to_string();
 
+    let cache_path = local_cache_path.filter(|path| !path.is_empty())
+        .map(|path| crate::path_resolve::cache_to_absolute(&path, &roots.storage_path));
+    let local_path = (storage_kind != "remote" && in_storage).then(|| std::path::PathBuf::from(&path));
+    for reserved in local_path.iter().chain(&cache_path) {
+        if let Err(reason) = crate::commands::file::manual_import::locations::guard_source_location(&pool, reserved, false).await {
+            emit(app, file_id, &display_name, "error", Some(reason));
+            return;
+        }
+    }
+
     emit(app, file_id, &display_name, "deleting", None);
 
     if storage_kind == "remote" {
-        if let Err(e) = delete_on_remote_for_file(&pool, file_id, &path).await {
+        if let Err(e) = delete_library_remote_file(app, file_id, &path).await {
             emit(app, file_id, &display_name, "error", Some(e));
             return;
         }
@@ -112,10 +128,9 @@ async fn process_one(app: &Services, job: DeleteJob) {
         }
     }
 
-    if let Some(cache) = local_cache_path.filter(|s| !s.is_empty()) {
+    if let Some(abs_cache) = cache_path {
         // Best-effort: a stale cache file is worth a log line but
         // shouldn't block the DB delete the user just confirmed.
-        let abs_cache = crate::path_resolve::cache_to_absolute(&cache, &roots.storage_path);
         if let Err(e) = std::fs::remove_file(&abs_cache) {
             eprintln!(
                 "Cache cleanup failed for file {file_id} ({}): {e}",

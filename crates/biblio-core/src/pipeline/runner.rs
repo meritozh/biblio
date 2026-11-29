@@ -166,6 +166,10 @@ impl Pipeline {
         let mut results: Vec<FileContext> = Vec::new();
         while let Some(mut ctx) = rx.recv().await {
             if env.cancelled() {
+                if env.interrupt.is_some() {
+                    // Scoped analyses own the source until every blocking reader exits.
+                    while rx.recv().await.is_some() {}
+                }
                 break;
             }
             ctx.processed_ordinal = results.len() + 1;

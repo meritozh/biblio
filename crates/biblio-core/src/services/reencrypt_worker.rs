@@ -176,6 +176,21 @@ async fn reencrypt_one(app: &Services, item: Downloaded) {
         app_root,
     } = item;
 
+    let _book = app.book_locks.lock(file_id).await;
+    match crate::commands::remote::disposal::disposal_is_tracked(&app.pool, file_id).await {
+        Ok(false) => {}
+        Ok(true) => {
+            let _ = std::fs::remove_file(&raw_temp);
+            emit(app, file_id, &display_name, "error", Some("The previous book has remote disposal evidence".into()));
+            return;
+        }
+        Err(reason) => {
+            let _ = std::fs::remove_file(&raw_temp);
+            emit(app, file_id, &display_name, "error", Some(reason));
+            return;
+        }
+    }
+
     let pool = app.pool.clone();
 
     emit(app, file_id, &display_name, "uploading", None);

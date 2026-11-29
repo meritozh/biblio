@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     path::PathBuf,
     sync::{
         Arc, Mutex,
@@ -15,7 +15,7 @@ use crate::{
     Library,
     commands::{
         file::folder_import::{
-            FileIdentity, ImportMode, ScanSkip, SourceCandidate, SourceScan, scan_for_target,
+            FileIdentity, ImportMode, ScanSkip, ScanSkipReason, SourceCandidate, SourceScan, scan_for_target,
             source_footprint,
         },
         processing::FilePreparedImport,
@@ -24,6 +24,12 @@ use crate::{
 };
 
 use super::{EntryTarget, ImportRules, target};
+use super::review::{CatalogConflict, ReviewDraft};
+use crate::commands::file::manual_import::Receipt;
+
+#[path = "batch_actions.rs"]
+mod actions;
+pub use actions::{BatchAction, Confirmation, ConfirmationItem, DuplicateConfirmation, ReviewAction, SubmitScope};
 pub use crate::pipeline::{Cover as StagedCover, InputVariant, NodeOutcome, NodeStatus};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
@@ -62,6 +68,11 @@ pub enum AnalysisState {
     Failed,
     NeedsAnalysis,
     Cancelled,
+    Transferring,
+    AwaitingWrite,
+    Writing,
+    Imported(Receipt),
+    Skipped,
 }
 
 #[derive(Debug, Clone)]
@@ -73,6 +84,16 @@ pub struct ItemView {
     pub prepared: Option<FilePreparedImport>,
     pub outcomes: Vec<NodeOutcome>,
     pub missing_fields: Vec<String>,
+    pub draft: Option<Arc<ReviewDraft>>,
+    pub catalog_conflicts: Vec<CatalogConflict>,
+    pub batch_conflict: bool,
+    pub submission: Option<SubmitScope>,
+    pub issue: Option<String>,
+    draft_revision: u64,
+    edited: bool,
+    checking_title: bool,
+    analysis_running: bool,
+    analysis_done: CancellationToken,
     parent_authors: Vec<String>,
     interrupt: CancellationToken,
 }
@@ -94,6 +115,7 @@ pub struct BatchView {
     pub version: u64,
     pub pending_sources: usize,
     pub cancelled: bool,
+    pub finished: bool,
     pub items: Vec<Arc<ItemView>>,
     pub feedback: Vec<SourceFeedback>,
 }
@@ -109,6 +131,9 @@ pub struct BatchSummary {
     pub review: usize,
     pub failed: usize,
     pub cancelled: bool,
+    pub finished: bool,
+    pub writing: usize,
+    pub imported: usize,
 }
 
 #[derive(Debug, Clone, Copy, Serialize)]
@@ -147,6 +172,9 @@ struct State {
     rules_revision: u64,
     category_revisions: HashMap<i64, u64>,
     schema_revisions: HashMap<String, u64>,
+    transfers: HashMap<Attempt, actions::Transfer>,
+    active_confirmations: HashMap<BatchId, Uuid>,
+    accepted_confirmations: HashSet<Uuid>,
 }
 
 impl BatchSession {
@@ -155,14 +183,7 @@ impl BatchSession {
     }
 
     pub(super) fn target_revision(&self, category: i64, schema: &str) -> u64 {
-        let state = self.state.lock().unwrap();
-        let category = state
-            .category_revisions
-            .get(&category)
-            .copied()
-            .unwrap_or(0);
-        let schema = state.schema_revisions.get(schema).copied().unwrap_or(0);
-        category.max(schema)
+        self.state.lock().unwrap().target_revision(category, schema)
     }
 }
 
@@ -366,6 +387,7 @@ pub(crate) struct AnalysisJob {
     pub category: i64,
     pub parent_authors: Vec<String>,
     pub interrupt: CancellationToken,
+    pub done: CancellationToken,
 }
 
 #[derive(Default)]
@@ -393,6 +415,7 @@ impl State {
                     version: 0,
                     pending_sources: 0,
                     cancelled: false,
+                    finished: false,
                     items: Vec::new(),
                     feedback: Vec::new(),
                 }),
@@ -462,6 +485,16 @@ impl State {
                         prepared: None,
                         outcomes: Vec::new(),
                         missing_fields: Vec::new(),
+                        draft: None,
+                        catalog_conflicts: Vec::new(),
+                        batch_conflict: false,
+                        submission: None,
+                        issue: None,
+                        draft_revision: 0,
+                        edited: false,
+                        checking_title: false,
+                        analysis_running: true,
+                        analysis_done: CancellationToken::new(),
                         parent_authors,
                         interrupt: CancellationToken::new(),
                     };
@@ -491,6 +524,7 @@ impl ItemView {
             category,
             parent_authors: self.parent_authors.clone(),
             interrupt: self.interrupt.clone(),
+            done: self.analysis_done.clone(),
         }
     }
 
@@ -600,14 +634,32 @@ impl ImportBatches {
         .await
         .map_err(|e| e.to_string())?;
         self.publish_footprint(ticket, footprint);
-        scan_for_target(
+        let mut result = scan_for_target(
             ticket.paths.to_vec(),
             &current.rules.schema,
             current.storage,
             mode,
             Some(current.storage_identity),
-        )
-        .await
+        ).await?;
+        for scan in &mut result {
+            let mut retained = Vec::new();
+            for candidate in std::mem::take(&mut scan.candidates) {
+                let held = self.app.imports.state.lock().unwrap().claims.owner(&candidate).is_some();
+                if held {
+                    retained.push(candidate);
+                    continue;
+                }
+                match crate::commands::file::manual_import::check_available_source(&self.app, &candidate).await {
+                    Ok(()) => retained.push(candidate),
+                    Err(reason) => scan.skipped.push(ScanSkip {
+                        path: candidate.path().into(),
+                        reason: ScanSkipReason::ReadFailed(reason),
+                    }),
+                }
+            }
+            scan.candidates = retained;
+        }
+        Ok(result)
     }
 
     fn publish_footprint(&self, ticket: &GestureTicket, footprint: Footprint) {
@@ -720,16 +772,21 @@ impl ImportBatches {
                     review: 0,
                     failed: 0,
                     cancelled: batch.cancelled,
+                    finished: batch.finished,
+                    writing: 0,
+                    imported: 0,
                 };
                 for item in &batch.items {
                     match item.state {
-                        AnalysisState::Queued | AnalysisState::Analyzing(_) => {
+                        AnalysisState::Queued | AnalysisState::Analyzing(_) | AnalysisState::Transferring => {
                             summary.analyzing += 1
                         }
                         AnalysisState::Ready => summary.ready += 1,
                         AnalysisState::Review | AnalysisState::NeedsAnalysis => summary.review += 1,
                         AnalysisState::Failed => summary.failed += 1,
-                        AnalysisState::Cancelled => {}
+                        AnalysisState::AwaitingWrite | AnalysisState::Writing => summary.writing += 1,
+                        AnalysisState::Imported(_) => summary.imported += 1,
+                        AnalysisState::Skipped | AnalysisState::Cancelled => {}
                     }
                 }
                 summary
@@ -751,88 +808,15 @@ impl ImportBatches {
     }
 
     pub fn cancel(&self, batch: BatchId) -> bool {
-        let mut changes = Changes::default();
-        {
-            let mut state = self.app.imports.state.lock().unwrap();
-            let Some(view) = state
-                .batches
-                .get(&batch)
-                .filter(|view| !view.cancelled)
-                .cloned()
-            else {
-                return false;
-            };
-            state.by_category.remove(&view.category);
-            state
-                .gestures
-                .retain(|_, gesture| gesture.target.category != view.category);
-            for item in &view.items {
-                item.interrupt.cancel();
-                state.claims.update(&item.source, None);
-                state.covers.remove(&item.attempt);
-            }
-            let view = state.batch_mut(batch).unwrap();
-            view.cancelled = true;
-            view.pending_sources = 0;
-            for row in &mut view.items {
-                let item = Arc::make_mut(row);
-                item.state = AnalysisState::Cancelled;
-            }
-            changes.changed(view);
-            state.arbitrate(&mut changes);
-        }
-        self.publish(changes);
-        true
+        self.discard(batch)
     }
 
     pub fn remove(&self, attempt: Attempt) -> bool {
-        let mut changes = Changes::default();
-        {
-            let mut state = self.app.imports.state.lock().unwrap();
-            let Some(view) = state
-                .batch_mut(attempt.batch)
-                .filter(|view| !view.cancelled)
-            else {
-                return false;
-            };
-            let Some(index) = view.items.iter().position(|row| row.attempt == attempt) else {
-                return false;
-            };
-            let item = view.items.remove(index);
-            item.interrupt.cancel();
-            changes.changed(view);
-            state.claims.update(&item.source, None);
-            state.covers.remove(&item.attempt);
-            state.arbitrate(&mut changes);
-        }
-        self.publish(changes);
-        true
+        self.remove_attempt(attempt, false)
     }
 
     pub fn retry(&self, attempt: Attempt) -> Option<Attempt> {
-        let mut changes = Changes::default();
-        let next;
-        {
-            let mut state = self.app.imports.state.lock().unwrap();
-            let view = state
-                .batch_mut(attempt.batch)
-                .filter(|view| !view.cancelled)?;
-            let row = view.items.iter_mut().find(|row| row.attempt == attempt)?;
-            let item = Arc::make_mut(row);
-            item.interrupt.cancel();
-            item.interrupt = CancellationToken::new();
-            item.attempt.revision += 1;
-            item.state = AnalysisState::Queued;
-            item.prepared = None;
-            item.outcomes.clear();
-            item.missing_fields.clear();
-            next = item.attempt;
-            changes.jobs.push(item.job(view.category));
-            changes.changed(view);
-            state.covers.remove(&attempt);
-        }
-        self.publish(changes);
-        Some(next)
+        self.restart(attempt)
     }
 
     pub(crate) fn category_rules_changed(&self, category: i64) {
@@ -875,14 +859,33 @@ impl ImportBatches {
                 }
                 let view = Arc::make_mut(batch);
                 for row in &mut view.items {
-                    if change.applies(view.category, &row.rules) {
+                    if row.state == AnalysisState::Writing && change.applies(view.category, &row.rules) {
+                        row.interrupt.cancel();
+                    }
+                    if change.applies(view.category, &row.rules)
+                        && !matches!(row.state, AnalysisState::Writing | AnalysisState::Imported(_) | AnalysisState::Skipped | AnalysisState::Cancelled)
+                    {
                         let item = Arc::make_mut(row);
                         item.interrupt.cancel();
                         item.state = AnalysisState::NeedsAnalysis;
+                        item.issue = Some("IMPORT_RULES_CHANGED".into());
+                        item.draft_revision += 1;
+                        if let Some(draft) = &mut item.draft
+                            && matches!(draft.cover, super::review::ReviewCover::Url { source: super::review::CoverSource::Vndb, .. })
+                        {
+                            Arc::make_mut(draft).cover = super::review::ReviewCover::Removed;
+                        }
                         stale_covers.push(item.attempt);
                     }
                 }
                 changes.changed(view);
+            }
+            for transfer in state.transfers.values() {
+                if change.applies(transfer.target.category, &transfer.target.rules)
+                    || stale_covers.contains(&transfer.origin)
+                {
+                    transfer.interrupt.cancel();
+                }
             }
             for attempt in stale_covers {
                 state.covers.remove(&attempt);
@@ -908,15 +911,6 @@ impl ServiceState {
     pub(crate) fn analysis_progress(&self, attempt: Attempt, progress: &str) {
         self.update_attempt(attempt, None, |item| {
             item.state = AnalysisState::Analyzing(progress.into());
-        });
-    }
-
-    pub(crate) fn analysis_finished(&self, attempt: Attempt, result: AnalysisResult) {
-        self.update_attempt(attempt, result.cover, |item| {
-            item.state = result.state;
-            item.prepared = result.prepared;
-            item.outcomes = result.outcomes;
-            item.missing_fields = result.missing_fields;
         });
     }
 
@@ -964,3 +958,5 @@ pub(crate) struct AnalysisResult {
 #[cfg(test)]
 #[path = "batches_tests.rs"]
 mod tests;
+#[cfg(test)]
+pub(crate) use tests::TestBatchWrite;

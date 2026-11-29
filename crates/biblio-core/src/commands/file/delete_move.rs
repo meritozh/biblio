@@ -13,7 +13,11 @@ pub async fn file_delete_source(path: String) -> Result<(), String> {
         // Nothing to remove — treat as success so the UI flow doesn't error.
         return Ok(());
     }
-    trash::delete(p).map_err(|e| {
+    trash_source(p)
+}
+
+pub(crate) fn trash_source(path: &std::path::Path) -> Result<(), String> {
+    trash::delete(path).map_err(|e| {
         let err_str = e.to_string().to_lowercase();
         if err_str.contains("permission") {
             "PERMISSION_DENIED".to_string()
@@ -26,8 +30,10 @@ pub async fn file_delete_source(path: String) -> Result<(), String> {
 }
 
 pub async fn file_delete(app: Library, id: i64) -> Result<FileDeleteResponse, String> {
+    let _book = app.book_locks.lock(id).await;
     let _position = app.positions.lock().await;
     let pool = app.pool.clone();
+    super::remote::disposal::guard_regular_disposal(&pool, id).await?;
 
     // Get file info before deleting. `storage_kind` tells us whether the
     // row's `path` is a local filesystem path or a Baidu Pan path.
@@ -60,8 +66,9 @@ pub async fn file_delete(app: Library, id: i64) -> Result<FileDeleteResponse, St
     // the same id. Matches the bulk-delete worker's policy and prevents
     // orphans on Baidu Pan / in the storage folder.
     if storage_kind == "remote" {
-        super::remote::delete_on_remote_for_file(&pool, id, &path).await?;
+        super::remote::delete_library_remote_file(&app, id, &path).await?;
     } else if in_storage {
+        super::manual_import::locations::guard_source_location(&pool, std::path::Path::new(&path), false).await?;
         if let Err(e) = fs::remove_file(&path) {
             // "Already missing on disk" satisfies the invariant — the
             // external state is what we wanted. Anything else (permission
@@ -91,6 +98,7 @@ pub async fn file_move_category(
     id: i64,
     category_id: Option<i64>,
 ) -> Result<FileMoveCategoryResponse, String> {
+    let _book = app.book_locks.lock(id).await;
     let _position = app.positions.lock().await;
     let pool = app.pool.clone();
 
@@ -186,6 +194,9 @@ pub async fn file_move_category(
 
     // Move the file
     let dest_path = dest_folder.join(filename);
+    for path in [&current_path_buf, &dest_path] {
+        super::manual_import::locations::guard_source_location(&pool, path, false).await?;
+    }
     let final_path = move_file(&current_path_buf, &dest_path)?;
     let final_path_str = final_path.to_string_lossy().to_string();
     let new_stored =

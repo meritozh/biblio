@@ -1,8 +1,14 @@
 mod artifact;
 pub(crate) mod authority;
 mod cleanup;
+mod duplicates;
+pub(crate) use duplicates::{DuplicateReview, dispose as dispose_duplicate};
 pub(crate) mod disk;
 pub(crate) mod locations;
+mod replacement;
+pub(crate) use replacement::{BookLocks, replacement_version};
+pub use replacement::ConfirmedReplacement;
+use replacement::BookVersion;
 #[cfg(test)]
 mod tests;
 
@@ -19,7 +25,7 @@ use uuid::Uuid;
 
 use crate::{
     Library,
-    imports::{ImportRules, target as entry},
+    imports::{ImportRules, target as entry, review::{CatalogConflict, CatalogTitles, ReviewDraft, same_conflicts}},
     library::ServiceState,
 };
 
@@ -47,7 +53,15 @@ pub struct ImportTarget {
     pub rules: std::sync::Arc<ImportRules>,
     storage: Object,
     directory_object: Option<Object>,
+    claimed_directory: std::sync::Arc<std::sync::OnceLock<Object>>,
     library: Uuid,
+}
+
+#[derive(Clone)]
+pub(crate) struct ReviewCheck {
+    pub draft: std::sync::Arc<ReviewDraft>,
+    pub conflicts: Vec<CatalogConflict>,
+    pub replacement: Option<BookVersion>,
 }
 
 pub struct ReviewedItem {
@@ -75,11 +89,14 @@ pub struct Receipt {
 pub enum RecoveryScope {
     Pending,
     Retry(Uuid),
+    FinishReplacement(ConfirmedReplacement),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RecoveryState {
     RolledBack,
+    SourceRestored,
+    ReplacementEnded { old_id: i64, reason: String },
     Imported {
         file_id: i64,
         source_retained: Option<String>,
@@ -95,6 +112,7 @@ pub enum RecoveryState {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CatalogPhase {
     BeforeRecord,
+    NoRecordExpected,
     Recorded(i64),
     RecordRemoved(i64),
 }
@@ -104,6 +122,7 @@ pub enum RecoveryAction {
     CheckAgain,
     OpenBook(i64),
     InspectPaths,
+    ConfirmOldBookRemoval(ConfirmedReplacement),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -111,6 +130,9 @@ pub enum RecoveryWork {
     Artifact(PathBuf),
     CleanSource(PathBuf),
     InspectIsolatedSource(PathBuf),
+    RestoreSource(PathBuf),
+    VerifyPreviousBook { old: i64, new: i64 },
+    RemotePart(crate::commands::remote::RemotePartReceipt),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -131,6 +153,7 @@ pub struct RecoveryItem {
 pub(crate) struct Writer {
     gate: tokio::sync::Mutex<()>,
     results: std::sync::Mutex<BTreeMap<Uuid, RecoveryItem>>,
+    directories: std::sync::Arc<std::sync::Mutex<BTreeMap<PathBuf, usize>>>,
 }
 
 impl Writer {
@@ -141,6 +164,10 @@ impl Writer {
 
 pub async fn target(app: &Library, category_id: i64) -> Result<ImportTarget, String> {
     let _position = app.positions.lock().await;
+    target_locked(app, category_id).await
+}
+
+pub(crate) async fn target_locked(app: &Library, category_id: i64) -> Result<ImportTarget, String> {
     let (entry, mode) = entry::capture(app, category_id)
         .await
         .map_err(|e| match e.as_str() {
@@ -172,10 +199,96 @@ pub async fn target(app: &Library, category_id: i64) -> Result<ImportTarget, Str
         volume: storage.volume.clone(),
         storage,
         directory_object,
+        claimed_directory: Default::default(),
         mode,
         rules: entry.rules().clone(),
         library: entry.library,
     })
+}
+
+impl ImportTarget {
+    pub(crate) fn library_id(&self) -> Uuid {
+        self.library
+    }
+
+    pub(crate) fn matches(&self, other: &Self) -> bool {
+        self.library == other.library
+            && self.category_id == other.category_id
+            && self.category_name == other.category_name
+            && self.storage_root == other.storage_root
+            && self.directory == other.directory
+            && self.storage == other.storage
+            && self.directory_object == other.directory_object
+            && self.mode == other.mode
+            && self.rules == other.rules
+    }
+}
+
+pub(crate) struct DirectoryReservation {
+    directories: std::sync::Arc<std::sync::Mutex<BTreeMap<PathBuf, usize>>>,
+    directory: PathBuf,
+}
+
+impl Drop for DirectoryReservation {
+    fn drop(&mut self) {
+        let mut directories = self.directories.lock().unwrap();
+        let count = directories.get_mut(&self.directory).unwrap();
+        *count -= 1;
+        if *count == 0 {
+            directories.remove(&self.directory);
+        }
+    }
+}
+
+pub(crate) fn reserve_confirmation(app: &Library, target: &ImportTarget) -> DirectoryReservation {
+    let directories = app.import_writer.directories.clone();
+    *directories.lock().unwrap().entry(target.directory.clone()).or_default() += 1;
+    DirectoryReservation { directories, directory: target.directory.clone() }
+}
+
+pub(crate) async fn check_source(app: &Library, target: &ImportTarget, source: &SourceCandidate) -> Result<(), String> {
+    if target.mode != ImportMode::Move {
+        return Ok(());
+    }
+    if source.link_identity().is_some() {
+        return Err("A file link can only be imported in Copy mode".into());
+    }
+    let mut tx = app.pool.begin().await.map_err(error)?;
+    let locals = locations::paths(&mut tx).await?;
+    let root = locations::root(&mut tx).await?;
+    tx.commit().await.map_err(error)?;
+    let source = source.clone();
+    blocking(move || {
+        let tree = source.directory().is_some();
+        let file = if tree {
+            source.check_directory().map_err(error)?;
+            disk::directory(source.read_path()).map_err(error)?
+        } else {
+            source.open_file().map_err(error)?
+        };
+        let object = Object::of(&file).map_err(error)?;
+        if let Some(reason) = locations::catalog_overlap(&locals, &root, source.read_path(), &object, tree, None)? {
+            return Err(reason);
+        }
+        Ok(())
+    }).await
+}
+
+pub(crate) async fn check_available_source(app: &Library, source: &SourceCandidate) -> Result<(), String> {
+    let source_tree = source.directory().is_some();
+    locations::guard_source_location(&app.pool, source.entry_path(), source_tree).await?;
+    let candidate = source.clone();
+    let object = blocking(move || {
+        let file = if source_tree {
+            candidate.check_directory().map_err(error)?;
+            disk::directory(candidate.read_path()).map_err(error)?
+        } else {
+            candidate.open_file().map_err(error)?
+        };
+        Object::of(&file).map_err(error)
+    }).await?;
+    let mut db = app.pool.acquire().await.map_err(error)?;
+    cleanup::check_pending(&mut db, source, &object).await
 }
 
 /// Compatibility callers chose the source explicitly before opening their form.
@@ -254,19 +367,39 @@ pub(super) async fn finalize_legacy_folder(app: &Library, folder: PathBuf) -> Re
 pub async fn commit(
     app: &Library,
     target: &ImportTarget,
-    mut item: ReviewedItem,
+    item: ReviewedItem,
+) -> Result<Receipt, String> {
+    commit_with(app, target, item, None, None).await
+}
+
+pub(crate) async fn commit_reviewed(
+    app: &Library, target: &ImportTarget, item: ReviewedItem, review: ReviewCheck,
+) -> Result<Receipt, String> {
+    let version = review.replacement.clone();
+    commit_with(app, target, item, Some(review), version).await
+}
+
+pub(super) async fn commit_replacement(
+    app: &Library, target: &ImportTarget, item: ReviewedItem, version: BookVersion,
+) -> Result<Receipt, String> {
+    commit_with(app, target, item, None, Some(version)).await
+}
+
+async fn commit_with(
+    app: &Library, target: &ImportTarget, mut item: ReviewedItem, review: Option<ReviewCheck>,
+    version: Option<BookVersion>,
 ) -> Result<Receipt, String> {
     let _writer = app.import_writer.lock().await;
     let key = item.attempt.to_string();
     if let Some(id) = file_id(&app.pool, &key).await? {
-        let item = recover_one(app, &key).await?;
+        let item = recover_one(app, &key, false).await?;
         return Ok(receipt(
             item.as_ref(),
             Uuid::parse_str(&key).map_err(error)?,
             id,
         ));
     }
-    if let Some(result) = recover_one(app, &key).await? {
+    if let Some(result) = recover_one(app, &key, false).await? {
         return Err(format!("This import already started: {:?}", result.state));
     }
     if target.library != app.imports.id {
@@ -286,18 +419,29 @@ pub async fn commit(
     let source = item.source.clone();
     let attempt = begin(app, target, &item, source.clone()).await?;
     let key = attempt.attempt.clone();
-    let result = write_and_catalog(app, &attempt, target, source, item, title, packed_cover).await;
+    let result = write_and_catalog(app, &attempt, target, source, item, title, packed_cover, review.as_ref(), version.as_ref()).await;
     match result {
-        Ok(id) => Ok(receipt(
-            recover_one(app, &key).await?.as_ref(),
-            attempt.uuid()?,
-            id,
-        )),
+        Ok(id) => {
+            let recovered = recover_one(app, &key, false).await?;
+            let mut result = receipt(recovered.as_ref(), attempt.uuid()?, id);
+            if let Some(version) = version {
+                match replacement::dispose(app, &key, true).await {
+                    Ok(()) => dismiss_recovery(app, attempt.uuid()?),
+                    Err(reason) => {
+                        let warning = format!("Imported replacement #{id}; remove previous file #{} separately: {reason}", version.id);
+                        sqlx::query("UPDATE manual_import_attempts SET warning = ? WHERE attempt = ?")
+                            .bind(&warning).bind(&key).execute(&app.pool).await.map_err(error)?;
+                        result.warning = Some(warning);
+                    }
+                }
+            }
+            Ok(result)
+        }
         Err(problem) => {
             // A failed COMMIT response can still mean SQLite recorded the book.
             // Leave the evidence intact if the catalog cannot answer that question.
             let imported = file_id(&app.pool, &key).await?;
-            let outcome = recover_one(app, &key).await?;
+            let outcome = recover_one(app, &key, false).await?;
             if let Some(id) = imported {
                 return Ok(receipt(outcome.as_ref(), attempt.uuid()?, id));
             }
@@ -313,6 +457,9 @@ fn receipt(item: Option<&RecoveryItem>, attempt: Uuid, file_id: i64) -> Receipt 
             warning,
             ..
         }) => (source_retained.clone(), warning.clone()),
+        Some(RecoveryState::NeedsInspection { reason, .. }) if item.is_some_and(|item| {
+            item.remaining.iter().any(|work| matches!(work, RecoveryWork::VerifyPreviousBook { .. }))
+        }) => (None, Some(reason.clone())),
         Some(RecoveryState::NeedsInspection { reason, .. }) => (Some(reason.clone()), None),
         Some(RecoveryState::WaitingForVolume(path)) => {
             (Some(format!("Awaiting {}", path.display())), None)
@@ -377,6 +524,11 @@ struct Attempt {
     artifact_size: Option<i64>,
     artifact_sha256: Option<String>,
     file_id: Option<i64>,
+    phase: String,
+    old_file_id: Option<i64>,
+    old_edit_digest: Option<String>,
+    old_object_snapshot: Option<String>,
+    replacement_phase: Option<String>,
     warning: Option<String>,
 }
 
@@ -435,29 +587,6 @@ async fn begin(
     {
         return Err("FILE_ALREADY_EXISTS".into());
     }
-    let root = disk::directory(&target.storage_root).map_err(error)?;
-    target.storage.check(&root).map_err(error)?;
-    let folder = target
-        .directory
-        .file_name()
-        .map(Path::new)
-        .ok_or("Invalid category directory")?;
-    let dir = match cap::open_dir_nofollow(&root, folder) {
-        Ok(dir) => dir,
-        Err(e) if e.kind() == io::ErrorKind::NotFound && target.directory_object.is_none() => {
-            let dir = disk::create_dir(&root, folder, false).map_err(error)?;
-            disk::sync(&root).map_err(error)?;
-            dir
-        }
-        Err(e) => return Err(error(e)),
-    };
-    let dir_object = Object::of(&dir).map_err(error)?;
-    if let Some(expected) = &target.directory_object {
-        expected.check(&dir).map_err(error)?;
-    }
-    if dir_object.volume != target.volume {
-        return Err("Category directory is on a different storage volume".into());
-    }
     let dir_source = source.directory().is_some();
     let current_source = if dir_source {
         source.check_directory().map_err(error)?;
@@ -473,19 +602,43 @@ async fn begin(
         return Err("SOURCE_ALREADY_IN_STORAGE".into());
     }
     cleanup::check_pending(&mut tx, &source, &source_object).await?;
+    locations::check_source_location(&mut tx, source.entry_path(), dir_source).await?;
     if target.mode == ImportMode::Move {
         let locals = locations::paths(&mut tx).await?;
         let root = locations::root(&mut tx).await?;
-        if let Some(reason) = locations::catalog_overlap(
-            &locals,
-            &root,
-            source.read_path(),
-            &source_object,
-            dir_source,
-            None,
-        )? {
+        let path = source.read_path().to_path_buf();
+        let identity = source_object.clone();
+        if let Some(reason) = blocking(move || {
+            locations::catalog_overlap(&locals, &root, &path, &identity, dir_source, None)
+        }).await? {
             return Err(reason);
         }
+    }
+    let root = disk::directory(&target.storage_root).map_err(error)?;
+    target.storage.check(&root).map_err(error)?;
+    let folder = target
+        .directory
+        .file_name()
+        .map(Path::new)
+        .ok_or("Invalid category directory")?;
+    let expected_directory = target.directory_object.as_ref().or_else(|| target.claimed_directory.get());
+    let dir = match cap::open_dir_nofollow(&root, folder) {
+        Ok(dir) => dir,
+        Err(e) if e.kind() == io::ErrorKind::NotFound && expected_directory.is_none() => {
+            let dir = disk::create_dir(&root, folder, false).map_err(error)?;
+            disk::sync(&root).map_err(error)?;
+            dir
+        }
+        Err(e) => return Err(error(e)),
+    };
+    let dir_object = Object::of(&dir).map_err(error)?;
+    if let Some(expected) = expected_directory {
+        expected.check(&dir).map_err(error)?;
+    } else {
+        let _ = target.claimed_directory.set(dir_object.clone());
+    }
+    if dir_object.volume != target.volume {
+        return Err("Category directory is on a different storage volume".into());
     }
     let auth =
         Authority::issue(&app.config_dir, item.attempt, Stage::RollBackImport).map_err(error)?;
@@ -538,13 +691,15 @@ async fn write_and_catalog(
     attempt: &Attempt,
     target: &ImportTarget,
     source: SourceCandidate,
-    item: ReviewedItem,
+    mut item: ReviewedItem,
     title: String,
     cover: Option<Vec<u8>>,
+    review: Option<&ReviewCheck>,
+    version: Option<&BookVersion>,
 ) -> Result<i64, String> {
     let workspace = StageFile::create(app, attempt).await?;
     let move_source = target.mode == ImportMode::Move;
-    let filename = destination_name(app, &source, &title, &item).await?;
+    let filename = destination_name(app, &source, &title, &item, review).await?;
     let include_directories = target.rules.schema.pipeline_template == crate::schema::GALGAME;
     let (artifact, members) =
         blocking(move || workspace.write(&source, move_source, include_directories)).await?;
@@ -600,6 +755,18 @@ async fn write_and_catalog(
                 stored_path.display()
             ));
         }
+        if let Some(review) = review {
+            let conflicts = CatalogTitles::load(&mut tx, target.category_id).await?.conflicts(&title);
+            if !same_conflicts(&review.conflicts, &conflicts) {
+                return Err("IMPORT_DUPLICATE_CHANGED".into());
+            }
+            review.draft.validate(&target.rules, cover.is_some())?;
+            item.author_ids = resolve_names(&mut tx, true, &item.author_ids, &review.draft.new_authors).await?;
+            item.tag_ids = resolve_names(&mut tx, false, &item.tag_ids, &review.draft.new_tags).await?;
+        }
+        if let Some(version) = version {
+            replacement::verify_version(&mut tx, version).await?;
+        }
         let id = insert_file_record(
             &mut tx,
             NewFileRecord {
@@ -630,12 +797,45 @@ async fn write_and_catalog(
         .execute(&mut *tx)
         .await
         .map_err(error)?;
+        if let Some(version) = version {
+            if review.is_some() {
+                let inherit_cover = !matches!(review.map(|review| &review.draft.cover), Some(crate::imports::review::ReviewCover::Removed));
+                replacement::inherit(&mut tx, version.id, id, &item, inherit_cover).await?;
+            }
+            replacement::register(&mut tx, &attempt.attempt, version).await?;
+        }
         tx.commit().await.map_err(error)?;
         id
     };
     #[cfg(test)]
     tests::checkpoint("recorded", app, Some(&stored_path)).await;
+    #[cfg(test)]
+    if version.is_some() {
+        tests::checkpoint("replacement-recorded", app, Some(&stored_path)).await;
+    }
     Ok(id)
+}
+
+async fn resolve_names(tx: &mut SqliteConnection, author: bool, ids: &[i64], names: &[String]) -> Result<Vec<i64>, String> {
+    let (validate, insert, select) = if author {
+        (crate::commands::validation::validate_author_name as fn(&str) -> Result<String, String>,
+         "INSERT INTO authors (name) VALUES (?) ON CONFLICT(name) DO NOTHING",
+         "SELECT id FROM authors WHERE name = ?")
+    } else {
+        (crate::commands::validation::validate_tag_name as fn(&str) -> Result<String, String>,
+         "INSERT INTO tags (name) VALUES (?) ON CONFLICT(name) DO NOTHING",
+         "SELECT id FROM tags WHERE name = ?")
+    };
+    let mut resolved = ids.to_vec();
+    for name in names {
+        let name = validate(name)?;
+        sqlx::query(insert).bind(&name).execute(&mut *tx).await.map_err(error)?;
+        let id = sqlx::query_scalar(select).bind(&name).fetch_one(&mut *tx).await.map_err(error)?;
+        resolved.push(id);
+    }
+    resolved.sort_unstable();
+    resolved.dedup();
+    Ok(resolved)
 }
 
 async fn destination_name(
@@ -643,6 +843,7 @@ async fn destination_name(
     source: &SourceCandidate,
     title: &str,
     item: &ReviewedItem,
+    review: Option<&ReviewCheck>,
 ) -> Result<String, String> {
     let name = source
         .path()
@@ -664,7 +865,7 @@ async fn destination_name(
         .and_then(|ext| ext.to_str())
         .map(str::to_ascii_lowercase);
     if let Some(ext @ ("txt" | "epub")) = extension.as_deref() {
-        let authors: Vec<String> = if item.author_ids.is_empty() {
+        let mut authors: Vec<String> = if item.author_ids.is_empty() {
             Vec::new()
         } else {
             let mut query = sqlx::QueryBuilder::new("SELECT name FROM authors WHERE id IN (");
@@ -679,6 +880,9 @@ async fn destination_name(
                 .await
                 .map_err(error)?
         };
+        if let Some(review) = review {
+            authors.extend(review.draft.new_authors.iter().cloned());
+        }
         return Ok(sanitize_filename(&build_novel_filename(
             title,
             item.progress.as_deref(),
@@ -824,6 +1028,27 @@ pub(crate) async fn normalize_after_open(app: &ServiceState) -> Result<(), Strin
 }
 
 pub async fn recover(app: &Library, scope: RecoveryScope) -> Result<Vec<RecoveryItem>, String> {
+    if let RecoveryScope::FinishReplacement(ref confirmed) = scope {
+        let _writer = app.import_writer.lock().await;
+        let key = confirmed.attempt.to_string();
+        let Some(attempt) = load_attempt(&app.pool, &key).await? else {
+            let results = app.import_writer.results.lock().unwrap();
+            if let Some(RecoveryItem { state: RecoveryState::ReplacementEnded { reason, .. }, .. }) = results.get(&confirmed.attempt) {
+                return Err(reason.clone());
+            }
+            return Ok(Vec::new());
+        };
+        if attempt.replacement()?.as_ref() != Some(confirmed) {
+            return Err("The replacement confirmation no longer matches".into());
+        }
+        let result = replacement::dispose(app, &key, false).await;
+        if result.is_ok() {
+            dismiss_recovery(app, confirmed.attempt);
+            return Ok(Vec::new());
+        }
+        let _ = recover_one(app, &key, true).await?;
+        result?;
+    }
     recover_started(app, scope).await
 }
 
@@ -842,6 +1067,7 @@ pub(crate) async fn recover_started(
     let _writer = app.import_writer.lock().await;
     let keys: Vec<String> = match scope {
         RecoveryScope::Retry(id) => vec![id.to_string()],
+        RecoveryScope::FinishReplacement(_) => return Err("An explicit new confirmation is required".into()),
         RecoveryScope::Pending => {
             sqlx::query_scalar("SELECT attempt FROM manual_import_attempts ORDER BY rowid")
                 .fetch_all(&app.pool)
@@ -850,7 +1076,13 @@ pub(crate) async fn recover_started(
         }
     };
     for key in keys {
-        recover_one(app, &key).await?;
+        recover_one(app, &key, matches!(scope, RecoveryScope::Retry(_))).await?;
+    }
+    for item in duplicates::recover(app, match scope {
+        RecoveryScope::Retry(id) => Some(id),
+        _ => None,
+    }).await? {
+        app.import_writer.results.lock().unwrap().insert(item.attempt, item);
     }
     let results = app
         .import_writer
@@ -860,10 +1092,11 @@ pub(crate) async fn recover_started(
     Ok(match scope {
         RecoveryScope::Pending => results.values().cloned().collect(),
         RecoveryScope::Retry(id) => results.get(&id).cloned().into_iter().collect(),
+        RecoveryScope::FinishReplacement(_) => unreachable!(),
     })
 }
 
-async fn recover_one(app: &ServiceState, key: &str) -> Result<Option<RecoveryItem>, String> {
+async fn recover_one(app: &ServiceState, key: &str, verify_remote: bool) -> Result<Option<RecoveryItem>, String> {
     let Some(attempt) = load_attempt(&app.pool, key).await? else {
         let id = Uuid::parse_str(key).map_err(error)?;
         return Ok(app
@@ -874,6 +1107,12 @@ async fn recover_one(app: &ServiceState, key: &str) -> Result<Option<RecoveryIte
             .get(&id)
             .cloned());
     };
+    let replacement = attempt.replacement()?;
+    let _books = if let Some(replacement) = &replacement {
+        Some(app.book_locks.pair(replacement.old, replacement.new).await)
+    } else {
+        None
+    };
     let _position = app.positions.lock().await;
     let id = file_id(&app.pool, key).await?;
     let catalog = match (id, attempt.file_id) {
@@ -882,6 +1121,16 @@ async fn recover_one(app: &ServiceState, key: &str) -> Result<Option<RecoveryIte
         _ => CatalogPhase::BeforeRecord,
     };
     let settled = settle_attempt(app, &attempt, &catalog).await;
+    let cleanup_complete = settled.is_ok();
+    let authority = || Authority::inspect(&app.config_dir, attempt.uuid()?, &attempt.authorization_id).map_err(error);
+    let mut isolated = if attempt.phase == "settled"
+        && matches!(attempt.replacement_phase.as_deref(), Some("pending" | "removed"))
+        && authority().is_ok_and(|auth| auth.stage() == Stage::FinishImport)
+    {
+        replacement::settle_isolated(app, &attempt, attempt.replacement_phase.as_deref() != Some("removed")).await?
+    } else {
+        Vec::new()
+    };
     let mut work = cleanup::remaining(&app.pool, &attempt).await?;
     work.push(RecoveryWork::Artifact(attempt.work().to_owned()));
     if let Some(path) = &attempt.final_path {
@@ -891,7 +1140,7 @@ async fn recover_one(app: &ServiceState, key: &str) -> Result<Option<RecoveryIte
     if let Some(id) = id {
         actions.push(RecoveryAction::OpenBook(id));
     }
-    let state = match settled {
+    let mut state = match settled {
         Ok(state) => {
             work.clear();
             if matches!(state, RecoveryState::NeedsInspection { .. }) {
@@ -906,16 +1155,72 @@ async fn recover_one(app: &ServiceState, key: &str) -> Result<Option<RecoveryIte
         Err(SettleError::Inspection(reason)) => {
             let paths = work
                 .iter()
-                .map(|work| match work {
+                .filter_map(|work| match work {
                     RecoveryWork::Artifact(path)
                     | RecoveryWork::CleanSource(path)
-                    | RecoveryWork::InspectIsolatedSource(path) => path.clone(),
+                    | RecoveryWork::InspectIsolatedSource(path)
+                    | RecoveryWork::RestoreSource(path) => Some(path.clone()),
+                    RecoveryWork::VerifyPreviousBook { .. } | RecoveryWork::RemotePart(_) => None,
                 })
                 .collect();
             actions.extend([RecoveryAction::CheckAgain, RecoveryAction::InspectPaths]);
             RecoveryState::NeedsInspection { paths, reason }
         }
     };
+    if !isolated.is_empty() {
+        work.extend(isolated.iter().cloned().map(RecoveryWork::InspectIsolatedSource));
+        if !actions.contains(&RecoveryAction::CheckAgain) {
+            actions.push(RecoveryAction::CheckAgain);
+        }
+        actions.push(RecoveryAction::InspectPaths);
+        state = RecoveryState::NeedsInspection {
+            paths: std::mem::take(&mut isolated),
+            reason: "Check the isolated copy of the previous book".into(),
+        };
+    } else if let Some(replacement) = replacement {
+        if let Some(reason) = replacement::ending(app, &replacement).await? {
+            if cleanup_complete {
+                sqlx::query("DELETE FROM manual_import_attempts WHERE attempt = ?")
+                    .bind(key).execute(&app.pool).await.map_err(error)?;
+                if let Ok(auth) = authority() {
+                    auth.revoke(&app.config_dir).map_err(error)?;
+                }
+            } else {
+                sqlx::query("UPDATE manual_import_attempts SET replacement_phase = 'ended', warning = ? WHERE attempt = ?")
+                    .bind(&reason).bind(key).execute(&app.pool).await.map_err(error)?;
+            }
+            state = RecoveryState::ReplacementEnded { old_id: replacement.old, reason };
+        } else {
+            work.push(RecoveryWork::VerifyPreviousBook { old: replacement.old, new: replacement.new });
+            if !actions.contains(&RecoveryAction::CheckAgain) {
+                actions.push(RecoveryAction::CheckAgain);
+            }
+            if cleanup_complete {
+                let attempt = load_attempt(&app.pool, key).await?.unwrap_or(attempt.clone());
+                match replacement::available(app, &attempt, &replacement, verify_remote).await {
+                    Ok((receipts, available)) => {
+                        work.extend(receipts.into_iter().map(RecoveryWork::RemotePart));
+                        if available {
+                            actions.push(RecoveryAction::ConfirmOldBookRemoval(replacement));
+                        }
+                    }
+                    Err(reason) => {
+                        let parts = crate::commands::remote::disposal::saved_receipts(&app.pool, replacement.old).await?;
+                        work.extend(parts.into_iter().map(RecoveryWork::RemotePart));
+                        state = RecoveryState::NeedsInspection { paths: Vec::new(), reason };
+                    }
+                }
+            }
+        }
+    } else if attempt.replacement_phase.as_deref() == Some("removed") && cleanup_complete {
+        sqlx::query("DELETE FROM manual_import_attempts WHERE attempt = ?")
+            .bind(key).execute(&app.pool).await.map_err(error)?;
+        if let Ok(auth) = authority() {
+            auth.revoke(&app.config_dir).map_err(error)?;
+        }
+    } else if let (Some("ended"), Some(old_id), Some(reason)) = (attempt.replacement_phase.as_deref(), attempt.old_file_id, &attempt.warning) {
+        state = RecoveryState::ReplacementEnded { old_id, reason: reason.clone() };
+    }
     let result = RecoveryItem {
         attempt: attempt.uuid()?,
         category_id: attempt.category_id,
@@ -954,6 +1259,17 @@ async fn settle_attempt(
 ) -> Result<RecoveryState, SettleError> {
     let mut auth = Authority::inspect(&app.config_dir, attempt.uuid()?, &attempt.authorization_id)
         .map_err(error)?;
+    if attempt.phase == "settled" && matches!(attempt.replacement_phase.as_deref(), Some("pending" | "removed")) {
+        return match catalog {
+            CatalogPhase::Recorded(id) => Ok(RecoveryState::Imported {
+                file_id: *id, source_retained: None, warning: attempt.warning.clone(),
+            }),
+            CatalogPhase::RecordRemoved(id) => Ok(RecoveryState::NeedsInspection {
+                paths: Vec::new(), reason: format!("Replacement #{id} was removed"),
+            }),
+            _ => Err("The replacement's recorded ID could not be verified".to_owned().into()),
+        };
+    }
     let dir = attempt.open_target().map_err(|_| SettleError::Volume)?;
     let state = match catalog {
         CatalogPhase::BeforeRecord => {
@@ -1026,7 +1342,13 @@ async fn settle_attempt(
                 reason: format!("Book #{id} was removed. The remaining source was preserved"),
             }
         }
+        CatalogPhase::NoRecordExpected => return Err("Unexpected source disposal".to_owned().into()),
     };
+    if attempt.replacement_phase.as_deref() == Some("pending") {
+        sqlx::query("UPDATE manual_import_attempts SET phase = 'settled' WHERE attempt = ?")
+            .bind(&attempt.attempt).execute(&app.pool).await.map_err(error)?;
+        return Ok(state);
+    }
     sqlx::query("DELETE FROM manual_import_attempts WHERE attempt = ?")
         .bind(&attempt.attempt)
         .execute(&app.pool)

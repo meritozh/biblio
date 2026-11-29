@@ -32,6 +32,7 @@ pub async fn metadata_set(
     value: String,
     data_type: Option<String>,
 ) -> Result<MetadataSetResponse, String> {
+    let _book = app.book_locks.lock(file_id).await;
     let pool = app.pool.clone();
 
     let validated_key = validate_metadata_key(&key)?;
@@ -65,6 +66,7 @@ pub async fn metadata_delete(
     file_id: i64,
     key: String,
 ) -> Result<MetadataDeleteResponse, String> {
+    let _book = app.book_locks.lock(file_id).await;
     let pool = app.pool.clone();
 
     sqlx::query("DELETE FROM metadata WHERE file_id = ? AND key = ?")

@@ -163,6 +163,7 @@ pub async fn author_update(
     id: i64,
     name: String,
 ) -> Result<AuthorUpdateResponse, String> {
+    let _position = app.positions.lock().await;
     let pool = app.pool.clone();
 
     let validated_name = validate_author_name(&name)?;
@@ -200,6 +201,7 @@ pub async fn author_delete(
     app: Library,
     id: i64,
 ) -> Result<AuthorDeleteResponse, String> {
+    let _position = app.positions.lock().await;
     let pool = app.pool.clone();
 
     let affected: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM file_authors WHERE author_id = ?")
@@ -272,6 +274,7 @@ pub async fn author_merge(
     from_id: i64,
     to_id: i64,
 ) -> Result<AuthorMergeResponse, String> {
+    let _position = app.positions.lock().await;
     let pool = app.pool.clone();
     let moved = merge_authors(&pool, from_id, to_id).await?;
     let _ = app.emit("author-deleted", AuthorChangeEvent { id: 0 });
@@ -336,6 +339,7 @@ pub async fn author_assign(
     file_id: i64,
     author_ids: Vec<i64>,
 ) -> Result<AuthorAssignResponse, String> {
+    let _book = app.book_locks.lock(file_id).await;
     let pool = app.pool.clone();
 
     for author_id in &author_ids {
@@ -362,6 +366,7 @@ pub async fn author_unassign(
     file_id: i64,
     author_ids: Vec<i64>,
 ) -> Result<AuthorUnassignResponse, String> {
+    let _book = app.book_locks.lock(file_id).await;
     let pool = app.pool.clone();
 
     for author_id in &author_ids {
@@ -388,6 +393,7 @@ pub async fn author_set(
     file_id: i64,
     author_ids: Vec<i64>,
 ) -> Result<AuthorSetResponse, String> {
+    let _book = app.book_locks.lock(file_id).await;
     let pool = app.pool.clone();
 
     // Replace the full set of authors atomically: a mid-loop failure must not

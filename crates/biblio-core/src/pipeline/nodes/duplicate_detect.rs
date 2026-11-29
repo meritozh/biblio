@@ -117,7 +117,7 @@ fn incoming_title(ctx: &FileContext) -> &str {
 /// sequences compare equal to the precomposed form normally returned by the
 /// LLM. Deliberately do not strip punctuation, subtitles, sequel markers, or
 /// arbitrary suffixes: those can distinguish different works.
-fn canonical_title(name: &str) -> String {
+pub(crate) fn canonical_title(name: &str) -> String {
     name.nfc().collect::<String>().trim().to_lowercase()
 }
 

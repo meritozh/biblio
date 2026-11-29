@@ -6,6 +6,7 @@ pub async fn file_update(
     category_id: Option<i64>,
     progress: Option<String>,
 ) -> Result<FileUpdateResponse, String> {
+    let _book = app.book_locks.lock(id).await;
     let pool = app.pool.clone();
 
     // If the category changed, physically move the file first so that the
@@ -113,6 +114,7 @@ pub async fn file_set_favorite(
     id: i64,
     is_favorite: bool,
 ) -> Result<FileUpdateResponse, String> {
+    let _book = app.book_locks.lock(id).await;
     let pool = app.pool.clone();
 
     let result = sqlx::query("UPDATE files SET is_favorite = ? WHERE id = ?")

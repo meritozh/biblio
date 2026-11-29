@@ -21,6 +21,7 @@ pub(crate) enum Stage {
     RollBackImport,
     FinishImport,
     RenameCategory,
+    DisposeDuplicate,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -73,9 +74,9 @@ impl Authority {
     }
 
     pub(crate) fn finish_import(&mut self, profile: &Path) -> io::Result<()> {
-        if self.stage == Stage::RenameCategory {
+        if !matches!(self.stage, Stage::RollBackImport | Stage::FinishImport) {
             return Err(io::Error::other(
-                "Category rename authority cannot clean up an import",
+                "This authority cannot clean up an import",
             ));
         }
         if self.stage == Stage::RollBackImport {
@@ -87,7 +88,7 @@ impl Authority {
         Ok(())
     }
 
-    pub(crate) fn revoke(self, profile: &Path) -> io::Result<()> {
+    pub(crate) fn revoke(&self, profile: &Path) -> io::Result<()> {
         fs::remove_file(self.path(profile))?;
         disk::sync(&File::open(area(profile))?)
     }

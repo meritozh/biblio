@@ -96,7 +96,7 @@ impl Fixture {
                 && view.items.iter().all(|item| {
                     !matches!(
                         item.state,
-                        AnalysisState::Queued | AnalysisState::Analyzing(_)
+                        AnalysisState::Queued | AnalysisState::Analyzing(_) | AnalysisState::Transferring
                     )
                 })
         };
@@ -546,4 +546,238 @@ async fn analysis_reports_the_requested_attempt() {
         fixture.imports.snapshot(novel_batch).unwrap().items.len(),
         2
     );
+}
+
+pub(crate) struct TestBatchWrite {
+    item: ItemId,
+    started: bool,
+    resume: tokio::sync::oneshot::Sender<()>,
+}
+
+pub(super) async fn write_boundary(app: &Library, item: ItemId, started: bool) {
+    let send = app.test_batch_write.lock().unwrap().clone();
+    if let Some(send) = send {
+        let (resume, wait) = tokio::sync::oneshot::channel();
+        if send.send(TestBatchWrite { item, started, resume }).is_ok() {
+            let _ = wait.await;
+        }
+    }
+}
+
+async fn boundary(rx: &mut UnboundedReceiver<TestBatchWrite>, item: ItemId, started: bool) -> TestBatchWrite {
+    let event = tokio::time::timeout(WAIT, rx.recv()).await.unwrap().unwrap();
+    assert_eq!(event.item, item);
+    assert_eq!(event.started, started);
+    event
+}
+
+async fn catalog_count(app: &Library) -> i64 {
+    sqlx::query_scalar("SELECT COUNT(*) FROM files").fetch_one(&app.pool).await.unwrap()
+}
+
+#[tokio::test]
+async fn confirmation_freezes_destination_and_mode() {
+    use crate::commands::file::create_replace::file_get;
+
+    let mut fixture = Fixture::new().await;
+    let category = fixture.category("Books", "novel").await;
+    let first = fixture.write("Atlas.txt", b"The first book from root A");
+    let second = fixture.write("Beacon.txt", b"The second book from root A");
+    let original_root = fixture.root.path().join("storage").canonicalize().unwrap();
+    let batch = fixture.add(category, vec![first.clone(), second.clone()]).await;
+    let view = fixture.finished(batch, 2).await;
+    assert!(view.items.iter().all(|item| item.state == AnalysisState::Ready));
+    let before_changes = fixture.imports.prepare(batch, SubmitScope::Ordinary).await.unwrap();
+    assert_eq!(before_changes.target().storage_root, original_root);
+    assert_eq!(before_changes.target().mode, ImportMode::Move);
+    assert_eq!(catalog_count(&fixture.app).await, 0);
+    assert!(first.exists() && second.exists());
+
+    settings::settings_set(fixture.app.clone(), "import_mode".into(), "copy".into()).await.unwrap();
+    assert_eq!(fixture.imports.submit(before_changes).await.unwrap_err(), "IMPORT_TARGET_CHANGED");
+    settings::settings_set(fixture.app.clone(), "import_mode".into(), "move".into()).await.unwrap();
+    let confirmed = fixture.imports.prepare(batch, SubmitScope::Ordinary).await.unwrap();
+    let first_item = confirmed.items()[0].item;
+    let second_item = confirmed.items()[1].item;
+    let (sender, mut writes) = mpsc::unbounded_channel();
+    *fixture.app.test_batch_write.lock().unwrap() = Some(sender);
+    let submitted = fixture.imports.submit(confirmed.clone()).await.unwrap();
+    assert_eq!(fixture.imports.submit(confirmed.clone()).await.unwrap(), submitted);
+    boundary(&mut writes, first_item, false).await.resume.send(()).unwrap();
+    boundary(&mut writes, first_item, true).await.resume.send(()).unwrap();
+    let paused = boundary(&mut writes, second_item, false).await;
+    assert_eq!(catalog_count(&fixture.app).await, 1);
+    assert!(!first.exists() && second.exists());
+    let rename = category::category_update(fixture.app.clone(), category, Some("Renamed".into()),
+        None, None, None, None, None).await.err().unwrap();
+    assert!(rename.contains("Finish the import"));
+    let alternate = fixture.root.path().join("second-storage");
+    fs::create_dir(&alternate).unwrap();
+    let alternate = alternate.canonicalize().unwrap();
+    settings::settings_set(fixture.app.clone(), "storage_path".into(), alternate.to_str().unwrap().into()).await.unwrap();
+    settings::settings_set(fixture.app.clone(), "import_mode".into(), "copy".into()).await.unwrap();
+    paused.resume.send(()).unwrap();
+    boundary(&mut writes, second_item, true).await.resume.send(()).unwrap();
+    let imports = fixture.imports.clone();
+    fixture.events_until(|_, _| imports.snapshot(batch).unwrap().finished).await;
+    let result = fixture.imports.snapshot(batch).unwrap();
+    let imported: Vec<_> = result.items.iter().map(|row| match &row.state {
+        AnalysisState::Imported(receipt) => receipt.file_id,
+        state => panic!("Expected recorded books, got {state:?}"),
+    }).collect();
+    assert_eq!(fixture.imports.submit(confirmed).await.unwrap(), submitted);
+    assert_eq!(catalog_count(&fixture.app).await, 2);
+    for (id, content) in imported.into_iter().zip([b"The first book from root A".as_slice(), b"The second book from root A".as_slice()]) {
+        let book = file_get(fixture.app.clone(), id).await.unwrap();
+        assert!(PathBuf::from(&book.path).starts_with(&original_root));
+        assert_eq!(fs::read(book.path).unwrap(), content);
+    }
+    assert!(!second.exists());
+    assert_eq!(fs::read_dir(&alternate).unwrap().count(), 0);
+
+    *fixture.app.test_batch_write.lock().unwrap() = None;
+    let third = fixture.write("Chronicle.txt", b"A book copied to root B");
+    let next = fixture.add(category, vec![third.clone()]).await;
+    assert_ne!(batch, next);
+    fixture.finished(next, 1).await;
+    let confirm = fixture.imports.prepare(next, SubmitScope::Ordinary).await.unwrap();
+    assert_eq!(confirm.target().storage_root, alternate);
+    assert_eq!(confirm.target().mode, ImportMode::Copy);
+    fixture.imports.submit(confirm).await.unwrap();
+    fixture.events_until(|_, _| imports.snapshot(next).unwrap().finished).await;
+    assert_eq!(fs::read(third).unwrap(), b"A book copied to root B");
+    let third_id = match &imports.snapshot(next).unwrap().items[0].state {
+        AnalysisState::Imported(receipt) => receipt.file_id,
+        state => panic!("Expected Copy receipt, got {state:?}"),
+    };
+    let third = file_get(fixture.app.clone(), third_id).await.unwrap();
+    assert!(PathBuf::from(&third.path).starts_with(&alternate));
+    assert_eq!(fs::read(third.path).unwrap(), b"A book copied to root B");
+}
+
+#[tokio::test]
+async fn discard_does_not_release_a_running_write() {
+    let mut fixture = Fixture::new().await;
+    let first_category = fixture.category("Books", "novel").await;
+    let second_category = fixture.category("Other", "novel").await;
+    settings::settings_set(fixture.app.clone(), "import_mode".into(), "copy".into()).await.unwrap();
+    let writing = fixture.write("Writing.txt", b"Already claimed for writing");
+    let queued = fixture.write("Queued.txt", b"Waiting to begin");
+    let batch = fixture.add(first_category, vec![writing.clone(), queued.clone()]).await;
+    fixture.finished(batch, 2).await;
+    let confirm = fixture.imports.prepare(batch, SubmitScope::Ordinary).await.unwrap();
+    let first = confirm.items()[0].item;
+    let second = confirm.items()[1].item;
+    let (send, mut writes) = mpsc::unbounded_channel();
+    *fixture.app.test_batch_write.lock().unwrap() = Some(send);
+    fixture.imports.submit(confirm).await.unwrap();
+    boundary(&mut writes, first, false).await.resume.send(()).unwrap();
+    let paused = boundary(&mut writes, first, true).await;
+    fixture.imports.action(batch, BatchAction::Discard).await.unwrap();
+    let original = fixture.imports.snapshot(batch).unwrap();
+    assert_eq!(original.items[0].state, AnalysisState::Writing);
+    assert_eq!(original.items[1].state, AnalysisState::Cancelled);
+
+    let other = fixture.add(second_category, vec![writing.clone(), queued.clone()]).await;
+    let result = fixture.finished(other, 1).await;
+    assert_eq!(result.items[0].source.path(), queued);
+    assert!(matches!(result.feedback.as_slice(), [SourceFeedback::Held { batch: owner, path, .. }] if *owner == batch && *path == writing));
+    assert_eq!(catalog_count(&fixture.app).await, 0);
+    paused.resume.send(()).unwrap();
+    boundary(&mut writes, second, false).await.resume.send(()).unwrap();
+    let imports = fixture.imports.clone();
+    fixture.events_until(|_, _| matches!(imports.snapshot(batch).unwrap().items[0].state, AnalysisState::Imported(_))).await;
+    assert_eq!(catalog_count(&fixture.app).await, 1);
+    assert_eq!(fs::read(&queued).unwrap(), b"Waiting to begin");
+    assert_eq!(fixture.add(second_category, vec![writing]).await, other);
+    fixture.finished(other, 2).await;
+}
+
+#[tokio::test]
+async fn transfer_keeps_owner_until_accepted() {
+    let mut fixture = Fixture::new().await;
+    let source_category = fixture.category("Original", "novel").await;
+    let target_category = fixture.category("Target", "novel").await;
+    let comic = fixture.category("Comics", "comic").await;
+    let source = fixture.write("Volume.txt", b"A novel transferred between two batches");
+    let batch = fixture.add(source_category, vec![source.clone()]).await;
+    let original = fixture.finished(batch, 1).await;
+    let item = original.items[0].attempt.item;
+    let mut draft = (*original.items[0].draft.clone().unwrap()).clone();
+    draft.display_name = "User corrected the title".into();
+    fixture.imports.action(batch, BatchAction::Edit(item, draft)).await.unwrap();
+    assert!(fixture.imports.action(batch, BatchAction::Transfer(item, comic)).await.is_err());
+    let after_reject = fixture.imports.snapshot(batch).unwrap();
+    assert_eq!(after_reject.items[0].draft.as_ref().unwrap().display_name, "User corrected the title");
+    assert!(after_reject.items[0].issue.is_some());
+    assert_eq!(after_reject.items[0].source.path(), source);
+
+    let mut model = fixture.model().await;
+    fixture.imports.action(batch, BatchAction::Transfer(item, target_category)).await.unwrap();
+    let analyzing = request(&mut model, "Volume.txt").await;
+    let holding = fixture.imports.snapshot(batch).unwrap();
+    assert_eq!(holding.items[0].state, AnalysisState::Transferring);
+    assert!(fixture.imports.prepare(batch, SubmitScope::Reviewed(item, ReviewAction::Create)).await.is_err());
+    let target = fixture.add(target_category, vec![source.clone()]).await;
+    let target_view = fixture.imports.snapshot(target).unwrap();
+    assert!(target_view.items.is_empty());
+    assert!(matches!(target_view.feedback.as_slice(), [SourceFeedback::Held { batch: owner, .. }] if *owner == batch));
+    analyzing.fail();
+    let transferred = fixture.finished(target, 1).await;
+    assert!(fixture.imports.snapshot(batch).unwrap().items.is_empty());
+    assert_eq!(transferred.items[0].attempt.item, item);
+    assert_eq!(transferred.items[0].source.path(), source);
+    assert_eq!(transferred.items[0].state, AnalysisState::Review);
+    assert!(transferred.items[0].outcomes.iter().any(|outcome| matches!(outcome.status, NodeStatus::Err(_))));
+    assert!(fixture.imports.prepare(target, SubmitScope::Ordinary).await.is_err());
+    assert!(fixture.imports.prepare(target, SubmitScope::Reviewed(item, ReviewAction::Create)).await.is_ok());
+    assert_eq!(catalog_count(&fixture.app).await, 0);
+}
+
+#[tokio::test]
+async fn review_recomputes_eligibility() {
+    use crate::commands::file::create_replace::{file_create, file_get};
+    let mut fixture = Fixture::new().await;
+    let books = fixture.category("Books", "novel").await;
+    let first = fixture.write("Alpha.txt", b"First edited book");
+    let second = fixture.write("Bravo.txt", b"Second edited book");
+    let batch = fixture.add(books, vec![first.clone(), second.clone()]).await;
+    let rows = fixture.finished(batch, 2).await;
+    let a = rows.items[0].attempt.item;
+    let b = rows.items[1].attempt.item;
+    let mut alpha = (*rows.items[0].draft.clone().unwrap()).clone();
+    let mut bravo = (*rows.items[1].draft.clone().unwrap()).clone();
+    alpha.display_name = "  CAFÉ ".into();
+    bravo.display_name = "cafe\u{301}".into();
+    fixture.imports.action(batch, BatchAction::Edit(a, alpha.clone())).await.unwrap();
+    let stale = fixture.imports.prepare(batch, SubmitScope::Ordinary).await.unwrap();
+    fixture.imports.action(batch, BatchAction::Edit(b, bravo.clone())).await.unwrap();
+    let view = fixture.imports.snapshot(batch).unwrap();
+    assert!(view.items.iter().all(|row| row.state == AnalysisState::Review && row.batch_conflict));
+    assert!(fixture.imports.submit(stale).await.is_err());
+    assert!(fixture.imports.prepare(batch, SubmitScope::Ordinary).await.is_err());
+    assert!(fixture.imports.prepare(batch, SubmitScope::Reviewed(a, ReviewAction::Create)).await.is_err());
+
+    bravo.display_name = "Other work".into();
+    fixture.imports.action(batch, BatchAction::Edit(b, bravo)).await.unwrap();
+    assert!(fixture.imports.snapshot(batch).unwrap().items.iter().all(|row| row.state == AnalysisState::Ready));
+
+    let confirmed = fixture.imports.prepare(batch, SubmitScope::Ordinary).await.unwrap();
+    let catalog_source = fixture.write("Before.txt", b"Earlier catalog entry");
+    let old = file_create(fixture.app.clone(), catalog_source.to_str().unwrap().into(), "Café".into(),
+        Some(books), None, None, None, None, None, None, None, None).await.unwrap();
+    assert_eq!(fixture.imports.submit(confirmed).await.unwrap_err(), "IMPORT_DUPLICATE_CHANGED");
+    let view = fixture.imports.snapshot(batch).unwrap();
+    assert_eq!(view.items[0].state, AnalysisState::Review);
+    assert_eq!(view.items[0].catalog_conflicts[0].id, old.id);
+    assert_eq!(view.items[1].state, AnalysisState::Ready);
+    assert_eq!(fixture.imports.prepare(batch, SubmitScope::Ordinary).await.unwrap().items()[0].item, b);
+    let keep = fixture.imports.prepare(batch, SubmitScope::Reviewed(a, ReviewAction::KeepBoth)).await.unwrap();
+    fixture.imports.submit(keep).await.unwrap();
+    let imports = fixture.imports.clone();
+    fixture.events_until(|_, _| matches!(imports.snapshot(batch).unwrap().items[0].state, AnalysisState::Imported(_))).await;
+    assert_eq!(catalog_count(&fixture.app).await, 2);
+    assert_eq!(fs::read(file_get(fixture.app.clone(), old.id).await.unwrap().path).unwrap(), b"Earlier catalog entry");
+    assert!(!first.exists());
+    assert_eq!(fs::read(second).unwrap(), b"Second edited book");
 }

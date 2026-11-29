@@ -175,6 +175,7 @@ pub async fn tag_update(
     name: Option<String>,
     color: Option<String>,
 ) -> Result<TagUpdateResponse, String> {
+    let _position = app.positions.lock().await;
     let pool = app.pool.clone();
 
     if let Some(n) = name {
@@ -211,6 +212,7 @@ pub async fn tag_delete(
     app: Library,
     id: i64,
 ) -> Result<TagDeleteResponse, String> {
+    let _position = app.positions.lock().await;
     let pool = app.pool.clone();
 
     let affected: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM file_tags WHERE tag_id = ?")
@@ -278,6 +280,7 @@ pub async fn tag_assign(
     file_id: i64,
     tag_ids: Vec<i64>,
 ) -> Result<TagAssignResponse, String> {
+    let _book = app.book_locks.lock(file_id).await;
     let pool = app.pool.clone();
 
     for tag_id in tag_ids {
@@ -302,6 +305,7 @@ pub async fn tag_unassign(
     file_id: i64,
     tag_ids: Vec<i64>,
 ) -> Result<TagUnassignResponse, String> {
+    let _book = app.book_locks.lock(file_id).await;
     let pool = app.pool.clone();
 
     for tag_id in tag_ids {

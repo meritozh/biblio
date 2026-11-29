@@ -1,10 +1,13 @@
 use crate::{ProcessingCancel, commands::processing::PreparedCoverCache, database, services::*};
-use crate::commands::file::manual_import::{self, RecoveryScope, Writer};
+use crate::commands::file::manual_import::{self, BookLocks, RecoveryScope, Writer};
 use serde::Serialize;
 use std::{ops::Deref, path::PathBuf, sync::Arc};
 use tokio::sync::mpsc::UnboundedSender;
 
 type EventSink = dyn Fn(&'static str, serde_json::Value) + Send + Sync;
+
+#[cfg(test)]
+type TestPlatformDisposal = dyn Fn(&std::path::Path) -> Result<(), String> + Send + Sync;
 
 pub struct ServiceState {
     pub(crate) imports: crate::imports::batches::BatchSession,
@@ -14,6 +17,13 @@ pub struct ServiceState {
     pub(crate) pool: sqlx::SqlitePool,
     pub(crate) positions: tokio::sync::Mutex<()>,
     pub(crate) import_writer: Writer,
+    pub(crate) book_locks: BookLocks,
+    #[cfg(test)]
+    pub(crate) test_platform_disposal: std::sync::Mutex<Option<Arc<TestPlatformDisposal>>>,
+    #[cfg(test)]
+    pub(crate) test_batch_write: std::sync::Mutex<Option<tokio::sync::mpsc::UnboundedSender<crate::imports::batches::TestBatchWrite>>>,
+    #[cfg(test)]
+    pub(crate) test_remote_disposal: std::sync::Mutex<Option<Arc<dyn crate::commands::remote::disposal::RemoteDisposal>>>,
     pub(crate) cache_access: tokio::sync::RwLock<()>,
     pub(crate) covers: PreparedCoverCache,
     pub(crate) cancel: Arc<ProcessingCancel>,
@@ -90,6 +100,13 @@ impl Library {
             cache_access: Default::default(),
             positions: Default::default(),
             import_writer: Writer::default(),
+            book_locks: BookLocks::default(),
+            #[cfg(test)]
+            test_platform_disposal: Default::default(),
+            #[cfg(test)]
+            test_batch_write: Default::default(),
+            #[cfg(test)]
+            test_remote_disposal: Default::default(),
             config_dir,
             transfer_dir,
             _profile_lock: profile_lock,

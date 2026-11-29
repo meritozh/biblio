@@ -127,6 +127,7 @@ pub(super) fn catalog_overlap(
     ignore: Option<i64>,
 ) -> Result<Option<String>, String> {
     let source_location = location(source)?;
+    let mut managed_objects = HashMap::new();
     for entry in locals {
         if Some(entry.id) == ignore {
             continue;
@@ -145,7 +146,13 @@ pub(super) fn catalog_overlap(
             })?;
         let resolved = actual.canonicalize().unwrap_or_else(|_| actual.clone());
         let aliases_object = match disk::open(&resolved) {
-            Ok(file) => Object::of(&file).map_err(|e| e.to_string())? == *expected,
+            Ok(file) => {
+                let identity = Object::of(&file).map_err(|e| e.to_string())?;
+                if tree {
+                    managed_objects.insert(identity.clone(), (entry, actual.clone()));
+                }
+                identity == *expected
+            }
             Err(e) if e.kind() == io::ErrorKind::NotFound => false,
             Err(e) if in_tree || resolved.starts_with(source) => {
                 return Err(format!("Cannot verify {}: {e}", actual.display()));
@@ -164,7 +171,98 @@ pub(super) fn catalog_overlap(
             )));
         }
     }
+    if tree && !managed_objects.is_empty() {
+        let dir = disk::directory(source).map_err(|e| format!("Cannot verify {}: {e}", source.display()))?;
+        expected.check(&dir).map_err(|e| e.to_string())?;
+        if let Some((entry, path)) = tree_overlap(dir, &managed_objects, source)? {
+            return Ok(Some(format!("{} uses {}", entry.display_name, path.display())));
+        }
+    }
     Ok(None)
+}
+
+fn tree_overlap<'a>(
+    root: File,
+    managed: &'a HashMap<Object, (&'a LocalPath, PathBuf)>,
+    source: &Path,
+) -> Result<Option<(&'a LocalPath, &'a Path)>, String> {
+    use cap_primitives::fs as cap;
+    use crate::commands::file::folder_import::identity::is_link;
+    let mut directories = vec![(root, source.to_path_buf())];
+    while let Some((directory, path)) = directories.pop() {
+        let entries = cap::read_dir(&directory, Path::new("."))
+            .map_err(|e| format!("Cannot verify {}: {e}", path.display()))?;
+        for entry in entries {
+            let entry = entry.map_err(|e| format!("Cannot verify {}: {e}", path.display()))?;
+            let leaf = entry.file_name();
+            let metadata = cap::stat(&directory, Path::new(&leaf), cap::FollowSymlinks::No)
+                .map_err(|e| format!("Cannot verify {}: {e}", path.join(&leaf).display()))?;
+            if is_link(&metadata) || !(metadata.is_file() || metadata.is_dir()) {
+                continue;
+            }
+            let object = disk::open_at(&directory, Path::new(&leaf))
+                .map_err(|e| format!("Cannot verify {}: {e}", path.join(&leaf).display()))?;
+            let identity = Object::of(&object).map_err(|e| e.to_string())?;
+            if let Some((entry, recorded_path)) = managed.get(&identity) {
+                return Ok(Some((entry, recorded_path)));
+            }
+            if metadata.is_dir() {
+                directories.push((object, path.join(leaf)));
+            }
+        }
+    }
+    Ok(None)
+}
+
+async fn source_reservations(db: &mut SqliteConnection) -> Result<Vec<(PathBuf, bool)>, String> {
+    let rows: Vec<(String, bool)> = sqlx::query_as(
+        "SELECT source_read_path, 1 FROM manual_import_attempts WHERE mode = 'move' AND file_id IS NULL
+         UNION ALL
+         SELECT CASE m.relative_path WHEN '' THEN a.source_read_path ELSE a.source_read_path || '/' || m.relative_path END, 0
+         FROM manual_import_members m JOIN manual_import_attempts a USING(attempt)
+         WHERE a.file_id IS NOT NULL AND m.cleanup_state IN ('pending', 'isolating', 'isolated')
+         UNION ALL
+         SELECT isolation_path, 1 FROM manual_import_members
+         WHERE isolation_path IS NOT NULL AND cleanup_state IN ('isolating', 'isolated')
+         UNION ALL SELECT source_path, 1 FROM duplicate_source_disposals
+         UNION ALL SELECT isolation_path, 1 FROM duplicate_source_disposals"
+    ).fetch_all(db).await.map_err(|error| error.to_string())?;
+    Ok(rows.into_iter().map(|(path, tree)| (path.into(), tree)).collect())
+}
+
+fn intersects_location(path: &Path, tree: bool, reserved: &Path, reserved_tree: bool) -> Result<bool, String> {
+    if same_location(path, reserved)? {
+        return Ok(true);
+    }
+    if reserved_tree {
+        for ancestor in path.ancestors().skip(1) {
+            if same_location(ancestor, reserved)? {
+                return Ok(true);
+            }
+        }
+    }
+    if tree {
+        for ancestor in reserved.ancestors().skip(1) {
+            if same_location(ancestor, path)? {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+pub(crate) async fn guard_source_location(pool: &SqlitePool, path: &Path, tree: bool) -> Result<(), String> {
+    let mut db = pool.acquire().await.map_err(|error| error.to_string())?;
+    check_source_location(&mut db, path, tree).await
+}
+
+pub(super) async fn check_source_location(db: &mut SqliteConnection, path: &Path, tree: bool) -> Result<(), String> {
+    for (reserved, reserved_tree) in source_reservations(db).await? {
+        if intersects_location(path, tree, &reserved, reserved_tree)? {
+            return Err(format!("The import operation still uses {}", reserved.display()));
+        }
+    }
+    Ok(())
 }
 
 pub(crate) async fn save_root(app: &ServiceState, new_root: &str) -> Result<(), String> {
@@ -192,6 +290,21 @@ pub(crate) async fn save_root(app: &ServiceState, new_root: &str) -> Result<(), 
         }
     }
     let entries = paths(&mut tx).await?;
+    if old_root != new_root {
+        let prospective = Path::new(new_root);
+        for (reserved, reserved_tree) in source_reservations(&mut tx).await? {
+            if !new_root.is_empty() && intersects_location(prospective, false, &reserved, reserved_tree)? {
+                return Err(format!("The import operation still uses {}", reserved.display()));
+            }
+            for entry in &entries {
+                let old = entry.resolve(&old_root);
+                let new = entry.resolve(new_root);
+                if old != new && intersects_location(&new, false, &reserved, reserved_tree)? {
+                    return Err(format!("Cannot move #{} into the reserved import at {}", entry.id, reserved.display()));
+                }
+            }
+        }
+    }
     let reservations: Vec<(String, Option<i64>)> = sqlx::query_as(
         "SELECT final_path, file_id FROM manual_import_attempts WHERE final_path IS NOT NULL",
     )
@@ -386,8 +499,9 @@ pub(crate) async fn rename_category(
             .fetch_all(&mut *tx)
             .await
             .map_err(|e| e.to_string())?;
-    for path in busy {
-        if same_location(&old, Path::new(&path))? {
+    let active = app.import_writer.directories.lock().unwrap().keys().cloned().collect::<Vec<_>>();
+    for path in busy.into_iter().map(PathBuf::from).chain(active) {
+        if same_location(&old, &path)? {
             return Err(format!(
                 "Finish the import at {} before renaming this category",
                 old.display()
