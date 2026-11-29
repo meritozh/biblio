@@ -86,10 +86,12 @@ fn slip_grid(
         .content_padding_top(px(4.))
         .content_padding_bottom(px(32.))
         .on_viewable_items_change(move |v: &ViewableItems| {
-            if let Some((first, last)) = v.viewable
-                && !pending.get()
-            {
-                anchor.replace(first);
+            if let Some((first, last)) = v.viewable {
+                // A restore into the first row might never change the visible
+                // range. Report that initial range without replacing the anchor.
+                if !pending.get() {
+                    anchor.replace(first);
+                }
                 on_visible(first, last);
             }
         })

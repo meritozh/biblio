@@ -388,6 +388,61 @@ fn new_txt_opens_from_target_shelf_after_reopen() -> Result<(), String> {
 }
 
 #[test]
+fn import_focuses_the_new_member_of_an_open_author_grid() -> Result<(), String> {
+    use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+    use std::fs;
+
+    let dir = tempfile::tempdir().unwrap();
+    let config = shelf(
+        dir.path(),
+        vec!["Collection First".into(), "Collection Second".into()],
+    );
+    let database = config.join("biblio.db");
+    seed(&config, |db| async move {
+        biblio_core::commands::settings::settings_set(db, "import_mode".into(), "copy".into())
+            .await?;
+        let pool = SqlitePoolOptions::new()
+            .connect_with(SqliteConnectOptions::new().filename(database))
+            .await
+            .map_err(|e| e.to_string())?;
+        sqlx::query("INSERT INTO authors (id, name) VALUES (17, 'Novelist QA')")
+            .execute(&pool)
+            .await
+            .map_err(|e| e.to_string())?;
+        sqlx::query("INSERT INTO file_authors (file_id, author_id) SELECT id, 17 FROM files")
+            .execute(&pool)
+            .await
+            .map_err(|e| e.to_string())?;
+        pool.close().await;
+        Ok(())
+    });
+
+    let source = dir.path().join("Member Amber.txt");
+    let body = "The newly imported third book in the open author's collection.";
+    fs::write(&source, body).unwrap();
+    let mut app = window(&config);
+    app.set_viewport(size(px(1140.), px(785.)))?;
+    app.wait_for("id:navigation >> label:Shelf")?;
+    app.press("id:navigation >> label:Shelf")?;
+    app.press("label:View")?;
+    app.press("label:By author")?;
+    app.wait_for("label:Novelist QA")?;
+    app.press("label:Novelist QA")?;
+    app.wait_for("label:All groups")?;
+    drop_path(&mut app, "label:Add files", &source)?;
+    app.wait_for("Member Amber.txt · Ready for review")?;
+    app.type_text("label:Additional authors", "Novelist QA")?;
+    app.press("label:Import 1 file")?;
+    app.press("label:Confirm import")?;
+    app.wait_for("label:All groups")?;
+    app.wait_for("id:shelf >> label:Member Amber.txt")?;
+    assert!(!app.shows("label:Restore previous view"));
+    app.idle(Duration::from_millis(200))?;
+    app.press_key("enter")?;
+    app.wait_for(body)
+}
+
+#[test]
 fn the_shelf_loads_more_files_as_it_scrolls() -> Result<(), String> {
     let dir = tempfile::tempdir().unwrap();
     let names: Vec<String> = (1..=75).map(|n| format!("File {n:02}")).collect();
