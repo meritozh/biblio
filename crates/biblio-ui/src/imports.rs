@@ -52,11 +52,7 @@ pub fn screen(app: App) -> AnyElement {
         let Some(id) = batch_id.get() else { return };
         let batches = app.db().imports();
         if batches.snapshot(id).is_some_and(|batch| {
-            batch.items.iter().any(|row| {
-                row.draft
-                    .as_ref()
-                    .is_some_and(|draft| draft.duplicate_action.is_some())
-            })
+            batch.items.iter().any(|row| !row.catalog_conflicts.is_empty())
         }) {
             run_service(async move { batches.refresh_conflicts(id).await });
         }

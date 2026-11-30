@@ -359,9 +359,16 @@ fn trash_duplicate(
                     return;
                 }
                 let confirmation = match confirmation {
-                    Ok(confirmation) => confirmation,
+                    Ok(confirmation) => {
+                        app.import_entry.error.set(String::new());
+                        confirmation
+                    }
                     Err(error) => {
-                        app.import_entry.error.set(error);
+                        app.import_entry.error.set(if error == "IMPORT_DUPLICATE_CHANGED" {
+                            "The matching books changed. Review the current matches and try again.".into()
+                        } else {
+                            error
+                        });
                         return;
                     }
                 };

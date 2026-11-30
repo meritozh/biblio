@@ -81,6 +81,29 @@ async fn confirmed_duplicate(fixture: &mut Fixture) -> DuplicateSources {
 }
 
 #[tokio::test]
+async fn stale_disposal_refreshes_the_row_for_a_new_confirmation() {
+    let mut fixture = Fixture::new().await;
+    let data = confirmed_duplicate(&mut fixture).await;
+    let id = data.existing[0].0;
+    sqlx::query("UPDATE files SET display_name = 'EXISTING' WHERE id = ?")
+        .bind(id)
+        .execute(&fixture.app.pool)
+        .await
+        .unwrap();
+
+    let prepare = || fixture.imports.prepare_duplicate(data.batch, data.item, id);
+    assert_eq!(prepare().await.unwrap_err(), "IMPORT_DUPLICATE_CHANGED");
+    let view = fixture.imports.snapshot(data.batch).unwrap();
+    assert!(view.items[0]
+        .catalog_conflicts
+        .iter()
+        .any(|book| book.id == id && book.display_name == "EXISTING"));
+    prepare().await.unwrap();
+    assert_eq!(fs::read(data.source).unwrap(), INCOMING);
+    assert!(!data.disposed.exists());
+}
+
+#[tokio::test]
 async fn duplicate_disposal_hands_off_only_the_incoming_source() {
     let mut fixture = Fixture::new().await;
     let DuplicateSources {

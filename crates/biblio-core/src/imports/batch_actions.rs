@@ -88,6 +88,8 @@ impl ImportBatches {
             .await?
             .conflicts(&draft.display_name);
         if !same_conflicts(&row.catalog_conflicts, &conflicts) {
+            drop(tx);
+            self.refresh_conflicts(batch).await?;
             return Err("IMPORT_DUPLICATE_CHANGED".into());
         }
         let version = manual_import::replacement_version(&mut tx, old).await?;

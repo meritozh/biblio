@@ -1,6 +1,50 @@
 use super::*;
 
 #[test]
+fn returning_to_duplicate_review_refreshes_the_old_title() -> Result<(), String> {
+    use std::{fs, sync::mpsc};
+
+    let dir = tempfile::tempdir().unwrap();
+    let config = shelf(dir.path(), vec!["Existing".into()]);
+    let source = dir.path().join("Incoming.txt");
+    fs::write(&source, "Incoming book").unwrap();
+    let mut app = window(&config);
+    app.wait_for("id:navigation >> label:Shelf")?;
+    app.press("id:navigation >> label:Shelf")?;
+    app.press_key("mod+i")?;
+    app.wait_for("label:Choose files")?;
+    drop_path(&mut app, "label:Choose files", &source)?;
+    app.wait_for("label:Title")?;
+    app.clear("label:Title")?;
+    app.type_text("label:Title", "Existing")?;
+    app.wait_for("Possible duplicate · Existing")?;
+
+    app.press("id:navigation >> label:Shelf")?;
+    grid_details(&mut app, "label:Existing")?;
+    app.wait_for("label:Save file")?;
+    app.clear("label:Title")?;
+    app.type_text("label:Title", "EXISTING")?;
+    app.press("label:Save file")?;
+    app.wait_for("Saved")?;
+    app.press_key("mod+i")?;
+    app.wait_for("Possible duplicate · EXISTING")?;
+
+    let (opened, confirmation) = mpsc::channel();
+    app.on_dialog(move |dialog| {
+        opened.send(dialog.title.clone()).unwrap();
+        nsh_testing::DialogAnswer::Press("Cancel".into())
+    });
+    app.press("label:Move Existing source to Trash · Source · Incoming.txt")?;
+    app.wait_until("the incoming source confirmation opens", WAIT, |_| {
+        confirmation
+            .try_recv()
+            .is_ok_and(|title| title.as_deref() == Some("Move the incoming file to the Trash?"))
+    })?;
+    assert_eq!(fs::read(&source).unwrap(), b"Incoming book");
+    Ok(())
+}
+
+#[test]
 fn existing_item_actions_remain_reachable() -> Result<(), String> {
     use nsh_testing::DialogAnswer;
     use std::fs;
