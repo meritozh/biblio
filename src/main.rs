@@ -1,14 +1,5 @@
-#![cfg_attr(
-    all(target_os = "windows", not(debug_assertions)),
-    windows_subsystem = "windows"
-)]
 use biblio_ui::{APP_ID, root_with_reader_writes};
-#[cfg(target_os = "linux")]
-use nsh_platform_linux as platform;
-#[cfg(target_os = "macos")]
 use nsh_platform_macos as platform;
-#[cfg(target_os = "windows")]
-use nsh_platform_windows as platform;
 
 fn main() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
     let dir = std::env::var_os("BIBLIO_CONFIG_DIR")

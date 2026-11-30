@@ -1,10 +1,10 @@
 # Biblio
 
-Biblio is a Rust desktop app for organizing novels, comics and visual novels. The native interface uses [NSH](https://nsh.dev/). The library, search, import pipelines and transfer workers run in the same process and store their records in SQLite.
+Biblio organizes novels, comics and visual novels on macOS. It requires macOS 14 or later. The native interface uses [NSH](https://nsh.dev/). The library, search, import pipelines and transfer workers run in the same process and store their records in SQLite.
 
 ## Run and build
 
-Install stable Rust and the native build tools for your platform. On macOS, use macOS 14 or later with Xcode Command Line Tools.
+To build from source, install stable Rust and the Xcode Command Line Tools.
 
 ```sh
 cargo run --locked
@@ -30,7 +30,7 @@ Use `debug` for a development bundle. Cargo can use a custom target directory. T
 
 ## Existing installations
 
-The native app opens the existing Biblio profile. On macOS the catalog is at `~/Library/Application Support/io.augite.biblio/biblio.db`. The storage folder, associations, cover bytes, remote settings and migration history live in this database. Configure `BIBLIO_CONFIG_DIR` to use a separate native profile for development or testing. Close the running app before opening the same profile in another build.
+The native app opens the existing Biblio profile. The catalog is at `~/Library/Application Support/io.augite.biblio/biblio.db`. The storage folder, associations, cover bytes, remote settings and migration history live in this database. Configure `BIBLIO_CONFIG_DIR` to use a separate native profile for development or testing. Close the running app before opening the same profile in another build.
 
 The earlier React/Tauri interface is available in Git at `9171902`. The native desktop reads appearance settings and named filters from SQLite. Preferences saved only in the former WebView can be set again in **Settings** and **Filters**.
 

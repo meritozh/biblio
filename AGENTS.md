@@ -115,6 +115,7 @@ How far a change may break existing interfaces and data follows Project status.
 
 ### Project rules
 
+- macOS 14 or later is the sole supported platform for Biblio releases and desktop acceptance.
 - Preserve the checksums of applied SQLite migrations, including the baseline in `schema.sql`. Add the next numbered SQL entry to `get_migrations()` in `crates/biblio-core/src/database/mod.rs`. SQLx applies it when the library opens.
 - Understand the problem before changing code. Explore, plan, execute, then validate.
 - Ask the user when a requirement is unclear or ambiguous.
