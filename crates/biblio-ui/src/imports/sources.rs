@@ -1,4 +1,4 @@
-use super::{batch_action, discard_button, entry, row_status, skip_reason};
+use super::{batch_action, counted, discard_button, entry, row_status, skip_reason};
 use crate::{app::App, ui::*};
 use biblio_core::{
     commands::Category,
@@ -99,8 +99,8 @@ pub(super) fn section(
         let mut rows = view().gap_2();
         if batch.pending_sources > 0 {
             rows = rows.child(caption(format!(
-                "{} sources scanning",
-                batch.pending_sources
+                "{} scanning",
+                counted(batch.pending_sources as i64, "source", "sources")
             )));
         }
 

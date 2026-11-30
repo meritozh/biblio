@@ -359,14 +359,17 @@ impl ImportBatches {
             if target.library == self.app.imports.id {
                 let batch = state.ensure_batch(target.category);
                 let view = state.batch_mut(batch).unwrap();
-                view.pending_sources += 1;
+                view.pending_sources += paths.len();
                 changes.changed(view);
                 state.gestures.insert(
                     id,
                     Gesture {
                         batch,
                         target: target.clone(),
-                        stage: GestureStage::Validating(Footprint::Unknown),
+                        stage: GestureStage::Validating {
+                            inputs: paths.len(),
+                            footprint: Footprint::Unknown,
+                        },
                     },
                 );
             }
@@ -432,14 +435,14 @@ impl ImportBatches {
             if !state
                 .gestures
                 .get(&ticket.id)
-                .is_some_and(|gesture| matches!(gesture.stage, GestureStage::Validating(_)))
+                .is_some_and(|gesture| matches!(gesture.stage, GestureStage::Validating { .. }))
             {
                 return Err("IMPORT_GESTURE_SETTLED".into());
             }
             let mut gesture = state.gestures.remove(&ticket.id).unwrap();
             let batch = gesture.batch;
             let view = state.batch_mut(batch).unwrap();
-            view.pending_sources -= 1;
+            view.pending_sources -= gesture.pending_sources();
             changes.changed(view);
             result = match checked.result {
                 Ok(scans) => {

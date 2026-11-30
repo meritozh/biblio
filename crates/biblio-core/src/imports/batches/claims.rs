@@ -10,14 +10,14 @@ pub(super) struct Gesture {
 }
 
 pub(super) enum GestureStage {
-    Validating(Footprint),
+    Validating { inputs: usize, footprint: Footprint },
     Scanned(Vec<SourceCandidate>),
 }
 
 impl Gesture {
     pub(super) fn pending_sources(&self) -> usize {
         match &self.stage {
-            GestureStage::Validating(_) => 1,
+            GestureStage::Validating { inputs, .. } => *inputs,
             GestureStage::Scanned(sources) => sources.len(),
         }
     }
@@ -178,9 +178,10 @@ impl ClaimIndex {
 impl State {
     pub(super) fn arbitrate(&mut self, changes: &mut Changes) {
         let mut blockers = Vec::new();
+        let mut settled = Vec::new();
         for (id, mut gesture) in std::mem::take(&mut self.gestures) {
             let GestureStage::Scanned(sources) = gesture.stage else {
-                if let GestureStage::Validating(ref footprint) = gesture.stage {
+                if let GestureStage::Validating { ref footprint, .. } = gesture.stage {
                     blockers.push(match footprint {
                         Footprint::Unknown => Footprint::Unknown,
                         Footprint::Roots { roots, copy } => Footprint::Roots {
@@ -255,12 +256,15 @@ impl State {
                 changes.changed(view);
             }
             if waiting.is_empty() {
-                self.finish_batch(batch, changes);
+                settled.push(batch);
             } else {
                 blockers.push(Footprint::Candidates(waiting.clone()));
                 gesture.stage = GestureStage::Scanned(waiting);
                 self.gestures.insert(id, gesture);
             }
+        }
+        for batch in settled {
+            self.finish_batch(batch, changes);
         }
     }
 }
@@ -347,7 +351,7 @@ impl ImportBatches {
             let mut state = self.app.imports.state.lock().unwrap();
             if ticket.target.library == self.app.imports.id
                 && let Some(gesture) = state.gestures.get_mut(&ticket.id)
-                && let GestureStage::Validating(stored) = &mut gesture.stage
+                && let GestureStage::Validating { footprint: stored, .. } = &mut gesture.stage
             {
                 *stored = footprint;
                 state.arbitrate(&mut changes);

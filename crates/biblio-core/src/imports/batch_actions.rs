@@ -479,6 +479,10 @@ impl State {
     }
 
     pub(super) fn finish_batch(&mut self, id: BatchId, changes: &mut Changes) {
+        // An empty selection contributes zero sources but still has to settle.
+        if self.gestures.values().any(|gesture| gesture.batch == id) {
+            return;
+        }
         let Some(batch) = self.batch_mut(id) else {
             return;
         };

@@ -1,4 +1,7 @@
 use super::*;
+
+#[path = "entry_pending.rs"]
+mod pending;
 use biblio_ui::{ImportOptions, root_with_import_options};
 
 fn wait_for_add(app: &mut Headless) -> Result<(), String> {
@@ -304,7 +307,7 @@ fn late_sources_keep_the_active_editor_and_page() -> Result<(), String> {
     drop_path(&mut app, "This category is empty", &earlier)?;
     assert_eq!(wait_began.recv_timeout(WAIT).unwrap(), "Earlier");
     app.wait_for("Checking sources…")?;
-    app.wait_for("1 sources scanning")?;
+    app.wait_for("1 source scanning")?;
 
     app.press("id:navigation >> label:Second shelf")?;
     app.wait_for("This category is empty")?;
