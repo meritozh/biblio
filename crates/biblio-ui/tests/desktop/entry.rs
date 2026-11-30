@@ -623,3 +623,101 @@ fn vndb_review_obeys_the_bound_rules_and_retries_cover() -> Result<(), String> {
     });
     Ok(())
 }
+
+#[test]
+fn shelf_picker_rejects_a_changed_storage_root_on_the_shelf() -> Result<(), String> {
+    use biblio_core::commands::file::create_replace::file_get;
+    use std::{
+        fs,
+        sync::{Arc, Mutex, mpsc},
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let config = shelf(&root, Vec::new());
+    let storage = root.join("books");
+    let removed = root.join("offline-books");
+    let refused = root.join("Refused.txt");
+    let accepted = root.join("Accepted.txt");
+    fs::write(&refused, b"Incoming before the root changed").unwrap();
+    fs::write(&accepted, b"Incoming after reconnecting").unwrap();
+    let (picked, fixture_storage, fixture_removed, rejected, valid) = (
+        Mutex::new(false),
+        storage.clone(),
+        removed.clone(),
+        refused.clone(),
+        accepted.clone(),
+    );
+    let (checking, started) = mpsc::channel();
+    let (release, hold) = mpsc::channel();
+    let hold = Mutex::new(hold);
+    let held = accepted.clone();
+    let mut app = headless(
+        root_with_import_options(
+            &config,
+            ImportOptions {
+                pick_sources: Some(Arc::new(move |folders| {
+                    assert!(!folders);
+                    let mut picked = picked.lock().unwrap();
+                    if *picked {
+                        return Some(vec![valid.clone()]);
+                    }
+                    *picked = true;
+                    fs::rename(&fixture_storage, &fixture_removed).unwrap();
+                    fs::create_dir(&fixture_storage).unwrap();
+                    Some(vec![rejected.clone()])
+                })),
+                before_completion: Some(Arc::new(move |paths| {
+                    if paths == [held.as_path()] {
+                        checking.send(()).unwrap();
+                        hold.lock().unwrap().recv_timeout(WAIT).unwrap();
+                    }
+                })),
+                ..Default::default()
+            },
+        )
+        .unwrap(),
+    );
+    app.wait_for("id:navigation >> label:Shelf")?;
+    app.press("id:navigation >> label:Shelf")?;
+    app.wait_for("This category is empty")?;
+    add_menu(&mut app, "Choose files…")?;
+    app.wait_for("The storage folder or its volume changed. Check the storage folder in Settings. Add the sources again.")?;
+    assert!(app.shows("This category is empty"), "{:?}", app.screen().texts());
+    assert!(!app.shows("Choose files"));
+    assert_eq!(fs::read(&refused).unwrap(), b"Incoming before the root changed");
+    assert!(fs::read_dir(&storage).unwrap().next().is_none());
+
+    fs::remove_dir(&storage).unwrap();
+    fs::rename(removed, storage).unwrap();
+    add_menu(&mut app, "Choose files…")?;
+    started.recv_timeout(WAIT).unwrap();
+    app.wait_for("label:Choose files")?;
+    app.press("id:navigation >> label:Settings")?;
+    app.wait_for("label:Save storage folder")?;
+    release.send(()).unwrap();
+    app.idle(Duration::from_millis(100))?;
+    assert!(app.shows("Save storage folder"));
+    assert!(!app.shows("Choose files"));
+
+    app.press("id:navigation >> label:Shelf")?;
+    app.press_key("mod+i")?;
+    app.wait_for("label:Accepted.txt · Ready for review")?;
+    assert!(!app.shows("Refused.txt"));
+    app.press("label:Import 1 file")?;
+    app.wait_for("1 file into Shelf")?;
+    app.press("label:Confirm import")?;
+    app.wait_for("1 file imported into Shelf")?;
+    app.wait_for("label:Accepted.txt")?;
+    drop(app);
+    wait_for_profile_closed(&config)?;
+    seed(&config, |db| async move {
+        let book = file_get(db.clone(), 1).await?;
+        assert_eq!(fs::read(book.path).unwrap(), b"Incoming after reconnecting");
+        assert!(file_get(db, 2).await.is_err());
+        Ok(())
+    });
+    assert_eq!(fs::read(refused).unwrap(), b"Incoming before the root changed");
+    assert!(!accepted.exists());
+    Ok(())
+}

@@ -382,6 +382,15 @@ impl ImportBatches {
     }
 
     pub async fn validate(&self, ticket: &GestureTicket) -> GestureValidation {
+        self.validate_with_target_ready(ticket, || {}).await
+    }
+
+    /// Notify the caller once the captured target is still usable, before scanning sources.
+    pub async fn validate_with_target_ready(
+        &self,
+        ticket: &GestureTicket,
+        target_ready: impl FnOnce() + Send,
+    ) -> GestureValidation {
         if ticket.target.library != self.app.imports.id
             || ticket.validating.swap(true, Ordering::AcqRel)
         {
@@ -391,7 +400,7 @@ impl ImportBatches {
                 result: Err("IMPORT_GESTURE_INVALID".into()),
             };
         }
-        let result = self.validate_sources(ticket).await;
+        let result = self.validate_sources(ticket, target_ready).await;
         let candidates = result
             .iter()
             .flatten()

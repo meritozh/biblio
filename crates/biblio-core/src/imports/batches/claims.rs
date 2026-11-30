@@ -266,7 +266,11 @@ impl State {
 }
 
 impl ImportBatches {
-    pub(super) async fn validate_sources(&self, ticket: &GestureTicket) -> Result<Vec<SourceScan>, String> {
+    pub(super) async fn validate_sources(
+        &self,
+        ticket: &GestureTicket,
+        target_ready: impl FnOnce(),
+    ) -> Result<Vec<SourceScan>, String> {
         if ticket.paths.is_empty() || ticket.target.library != self.app.imports.id {
             return Err("IMPORT_GESTURE_INVALID".into());
         }
@@ -281,6 +285,7 @@ impl ImportBatches {
         {
             return Err("STORAGE_ROOT_CHANGED".into());
         }
+        target_ready();
         let paths = ticket.paths.clone();
         let footprint = tokio::task::spawn_blocking(move || {
             let roots = paths

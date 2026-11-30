@@ -378,7 +378,7 @@ pub(super) fn begin_import(app: App, action: SourceAction) {
     };
     if let SourceAction::Drop(paths, warning) = action {
         match state.target(app) {
-            Some(Ok(target)) => register(app, intent, target, paths, warning),
+            Some(Ok(target)) => register(app, intent, target, paths, warning, false),
             Some(Err(reason)) => show_setup(
                 app,
                 &format!("{} Add the sources again.", explanation(&reason)),
@@ -392,6 +392,7 @@ pub(super) fn begin_import(app: App, action: SourceAction) {
 
     let imports = app.db().imports();
     let revision = app.revision.get_untracked();
+    let from_shelf = app.page.get_untracked() == Page::Library;
     let task = run_service(async move { imports.capture_target(category).await });
     app.owner.run(|| {
         spawn(async move {
@@ -427,7 +428,7 @@ pub(super) fn begin_import(app: App, action: SourceAction) {
                 None => rfd::FileDialog::new().pick_files(),
             };
             if let Some(paths) = paths.filter(|p| !p.is_empty()) {
-                register(app, intent, target, paths, None);
+                register(app, intent, target, paths, None, from_shelf);
             }
         })
     });
@@ -439,6 +440,7 @@ fn register(
     target: EntryTarget,
     paths: Vec<PathBuf>,
     warning: Option<String>,
+    from_shelf_picker: bool,
 ) {
     let state = app.import_entry;
     if !state.current(intent) {
@@ -451,17 +453,33 @@ fn register(
     let fixture_paths = before.as_ref().map(|_| paths.clone());
     let category = target.category();
     let ticket = imports.register(target, paths);
-    let pinned = state.pinned_batch.get_untracked();
-    if app.page.get_untracked() != Page::Import
-        || state.category.get_untracked() != Some(category)
-        || pinned.is_some_and(|pinned| Some(pinned) != imports.active_batch(category))
-    {
-        choose_batch(app, category, None);
-    }
+    let show_batch = move || {
+        let pinned = state.pinned_batch.get_untracked();
+        if app.page.get_untracked() != Page::Import
+            || state.category.get_untracked() != Some(category)
+            || pinned.is_some_and(|pinned| Some(pinned) != app.db().imports().active_batch(category))
+        {
+            choose_batch(app, category, None);
+        }
+        state.checking.set(true);
+    };
+    let (ready, validated) = if from_shelf_picker {
+        state.checking.set(true);
+        let (send, receive) = tokio::sync::oneshot::channel();
+        (Some(send), Some(receive))
+    } else {
+        show_batch();
+        (None, None)
+    };
     let intent = state.intent();
-    state.checking.set(true);
     let task = run_service(async move {
-        let checked = imports.validate(&ticket).await;
+        let checked = imports
+            .validate_with_target_ready(&ticket, move || {
+                if let Some(ready) = ready {
+                    let _ = ready.send(());
+                }
+            })
+            .await;
         if let Some((before, paths)) = before.zip(fixture_paths) {
             if let Err(e) = tokio::task::spawn_blocking(move || before(&paths)).await {
                 imports.cancel_gesture(&ticket);
@@ -472,6 +490,14 @@ fn register(
     });
     app.owner.run(|| {
         spawn(async move {
+            let mut intent = intent;
+            if let Some(validated) = validated
+                && validated.await.is_ok()
+                && state.current(intent)
+            {
+                show_batch();
+                intent = state.intent();
+            }
             let result = task.await.map_err(|e| e.to_string()).and_then(|r| r);
             if result.is_ok() {
                 state.changes.update(|n| *n += 1);
