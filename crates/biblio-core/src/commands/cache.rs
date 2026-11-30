@@ -59,7 +59,7 @@ pub async fn readable_copy(
                 return Ok(watch::channel(CopyState::Ready(absolute)).1);
             }
             Err(e) if kind == "remote" && e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(format!("Cannot read {}: {e}", target.display())),
+            Err(e) => return Err(read_error(&target, e)),
         }
     }
     app.queues.download.enqueue(file_id)
@@ -71,6 +71,10 @@ async fn check_readable(path: &Path) -> io::Result<()> {
     }
     tokio::fs::File::open(path).await?;
     Ok(())
+}
+
+fn read_error(path: &Path, error: io::Error) -> String {
+    format!("Cannot read {}: {error}", path.display())
 }
 
 fn copy_path(
@@ -155,6 +159,9 @@ pub(super) async fn cache_open_with(
     let roots = super::settings::load_path_roots(&pool).await?;
     let target = copy_path(local_cache_path.as_deref(), &path, &storage_kind, &roots)
         .ok_or("CACHE_NOT_FOUND")?;
+    if storage_kind == "local" {
+        check_readable(&target).await.map_err(|error| read_error(&target, error))?;
+    }
 
     let configured_app = extract_open_app(view_config.as_deref());
 

@@ -1,6 +1,38 @@
 use super::*;
 
 #[tokio::test]
+async fn reopen_with_a_blocked_category_keeps_other_books_readable() {
+    use crate::commands::text_open::{self, CopyState, Entry, OpenTarget};
+
+    let fixture = Fixture::new("source.txt");
+    let app = fixture.open().await;
+    set_root(&app, &fixture.storage).await.unwrap();
+    let shelf = make_category(&app, "novel").await;
+    let other = category_create(app.clone(), "Other".into(), None, "novel".into(), None)
+        .await
+        .unwrap();
+    fs::write(&fixture.source, BODY).unwrap();
+    let good = import(&app, shelf, &fixture.source, "Good").await;
+    fs::write(&fixture.source, BODY).unwrap();
+    let blocked = import(&app, other.id, &fixture.source, "Blocked").await;
+    let other_dir = fixture.storage.join("other");
+    fs::rename(&other_dir, other_dir.with_extension("saved")).unwrap();
+    fs::write(&other_dir, b"This is a file, so the book's directory is unavailable.").unwrap();
+    drop(app);
+
+    let app = fixture.open().await;
+    assert_eq!(text_open::target(&app, good, Entry::Shelf).await.unwrap(), OpenTarget::Reader(good));
+    let copy = text_open::readable_copy(&app, good).await.unwrap();
+    let CopyState::Ready(path) = &*copy.borrow() else { panic!("healthy book is unreadable") };
+    assert_eq!(fs::read(path).unwrap(), BODY);
+    assert_eq!(text_open::target(&app, blocked, Entry::Shelf).await.unwrap(), OpenTarget::Reader(blocked));
+    let error = text_open::readable_copy(&app, blocked).await.unwrap_err();
+    assert!(error.contains("Cannot read") && error.contains("other/Blocked.txt"), "{error}");
+    assert!(matches!(crate::commands::cache::cache_open(app.clone(), blocked).await, Err(error) if error.contains("Cannot read") && error.contains("other/Blocked.txt")));
+    assert_eq!(file_ids(&app).await, [good, blocked]);
+}
+
+#[tokio::test]
 async fn saving_a_root_preserves_two_same_named_books_and_rejects_unverifiable_paths() {
     let fixture = Fixture::new("source.txt");
     let root_b = fixture.storage.with_file_name("other-volume");

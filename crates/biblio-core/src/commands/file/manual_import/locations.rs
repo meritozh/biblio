@@ -73,26 +73,6 @@ pub(super) async fn reserved_paths(
         .bind(skip).fetch_all(db).await.map_err(|e| e.to_string())
 }
 
-fn parent_if_present(path: &Path) -> Result<Option<(File, &Path)>, String> {
-    let Some(parent) = path.parent() else {
-        return Ok(None);
-    };
-    let Some(name) = path.file_name() else {
-        return Ok(None);
-    };
-    if parent.as_os_str().is_empty() {
-        return Ok(None);
-    }
-    match parent
-        .canonicalize()
-        .and_then(|path| disk::directory(&path))
-    {
-        Ok(dir) => Ok(Some((dir, Path::new(name)))),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(format!("Cannot verify {}: {error}", path.display())),
-    }
-}
-
 #[derive(PartialEq, Eq, Hash)]
 enum Location {
     InDirectory(Object, OsString),
@@ -100,14 +80,24 @@ enum Location {
 }
 
 fn location(path: &Path) -> Result<Location, String> {
-    let Some((directory, leaf)) = parent_if_present(path)? else {
+    probe_location(path).map_err(|error| format!("Cannot verify {}: {error}", path.display()))
+}
+
+fn probe_location(path: &Path) -> io::Result<Location> {
+    let Some((parent, leaf)) = path.parent().zip(path.file_name()) else {
         return Ok(Location::Unavailable(path.to_owned()));
     };
-    let parent = Object::of(&directory).map_err(|e| e.to_string())?;
-    Ok(Location::InDirectory(
-        parent,
-        disk::name_key(&directory, leaf),
-    ))
+    if parent.as_os_str().is_empty() {
+        return Ok(Location::Unavailable(path.to_owned()));
+    }
+    match parent.canonicalize().and_then(|path| disk::directory(&path)) {
+        Ok(directory) => Ok(Location::InDirectory(
+            Object::of(&directory)?,
+            disk::name_key(&directory, Path::new(leaf)),
+        )),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Location::Unavailable(path.to_owned())),
+        Err(error) => Err(error),
+    }
 }
 
 /// Compare paths even when the leaf itself is missing.
@@ -411,7 +401,12 @@ pub(super) async fn relativize(db: &mut SqliteConnection, ids: HashSet<i64>) -> 
         .map(|entry| entry.path.clone())
         .collect::<HashSet<_>>();
     for entry in &entries {
-        let loc = location(&entry.resolve(&configured))?;
+        let loc = match probe_location(&entry.resolve(&configured)) {
+            Ok(loc) => loc,
+            Err(error) if error.kind() == io::ErrorKind::NotADirectory => continue,
+            // With an unknown alias, leave the paths as recorded and let each book resolve on open.
+            Err(_) => return Ok(()),
+        };
         *occupied.entry(loc).or_insert(0) += 1;
     }
     for row in entries.iter().filter(|entry| {
@@ -426,7 +421,7 @@ pub(super) async fn relativize(db: &mut SqliteConnection, ids: HashSet<i64>) -> 
         };
         if name.is_empty()
             || stored.contains(name)
-            || occupied.get(&location(absolute)?).copied() != Some(1)
+            || probe_location(absolute).ok().and_then(|loc| occupied.get(&loc)).copied() != Some(1)
         {
             continue;
         }
@@ -437,7 +432,7 @@ pub(super) async fn relativize(db: &mut SqliteConnection, ids: HashSet<i64>) -> 
         let Ok(rebased) = resolved.canonicalize().and_then(|path| disk::open(&path)) else {
             continue;
         };
-        if !file.metadata().map_err(|e| e.to_string())?.is_file()
+        if !file.metadata().is_ok_and(|metadata| metadata.is_file())
             || Object::of(&file)
                 .and_then(|identity| identity.check(&rebased))
                 .is_err()
