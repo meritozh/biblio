@@ -185,7 +185,7 @@ async fn duplicate_disposal_rechecks_all_confirmed_books_for_readability() {
 }
 
 #[tokio::test]
-async fn duplicate_disposal_keeps_a_link_used_by_another_shelf_book() {
+async fn duplicate_disposal_distinguishes_a_dependent_book_from_an_unrelated_link_cycle() {
     use crate::commands::cache::{CopyState, readable_copy};
     use std::os::unix::fs::symlink;
 
@@ -203,7 +203,8 @@ async fn duplicate_disposal_keeps_a_link_used_by_another_shelf_book() {
     let outer = fixture.source("Shelf.txt");
     symlink("Contents.txt", &source).unwrap();
     symlink(&source, &alias).unwrap();
-    symlink("Legacy.txt", &outer).unwrap();
+    symlink(".", fixture.source("Here")).unwrap();
+    symlink("Here/Here/Legacy.txt", &outer).unwrap();
 
     for (id, shelf, title, path) in [
         (1, category, "Existing", &previous),
@@ -264,8 +265,54 @@ async fn duplicate_disposal_keeps_a_link_used_by_another_shelf_book() {
         fs::read_link(&source).unwrap(),
         PathBuf::from("Contents.txt")
     );
-    assert_eq!(fs::read(contents).unwrap(), b"Referenced book");
+    assert_eq!(fs::read(&contents).unwrap(), b"Referenced book");
     assert_eq!(catalog_count(&fixture.app).await, 2);
+    assert_eq!(read_book(1).await, b"Previous book");
+    assert_eq!(read_book(2).await, b"Referenced book");
+
+    // The second book now reaches the same contents independently.
+    fs::remove_file(&alias).unwrap();
+    symlink(&contents, &alias).unwrap();
+    let cycle = fixture.source("Cycle");
+    let mut next = PathBuf::from(".");
+    for i in 0..41 {
+        let link = fixture.source(&format!("hop-{i}"));
+        symlink(next, &link).unwrap();
+        next = link;
+    }
+    symlink(next, &cycle).unwrap();
+    sqlx::query("INSERT INTO files (category_id, display_name, path) VALUES (?, 'Broken book', ?)")
+        .bind(other)
+        .bind(cycle.join("Incoming.txt").to_str().unwrap())
+        .execute(&fixture.app.pool)
+        .await
+        .unwrap();
+    let dispose = || async {
+        let confirmation = fixture.imports.prepare_duplicate(batch, item, 1).await?;
+        fixture
+            .imports
+            .action(batch, BatchAction::TrashDuplicateSource(confirmation))
+            .await
+    };
+    // Reaching the traversal limit does not prove this path is independent.
+    assert!(
+        dispose()
+            .await
+            .unwrap_err()
+            .contains("Too many symbolic links")
+    );
+    assert!(source.is_symlink());
+    assert!(!trashed.is_symlink());
+
+    fs::remove_file(&cycle).unwrap();
+    symlink("Cycle", &cycle).unwrap();
+    dispose().await.unwrap();
+    assert!(!source.is_symlink());
+    assert_eq!(
+        fs::read_link(&trashed).unwrap(),
+        PathBuf::from("Contents.txt")
+    );
+    assert_eq!(fs::read_link(&cycle).unwrap(), PathBuf::from("Cycle"));
     assert_eq!(read_book(1).await, b"Previous book");
     assert_eq!(read_book(2).await, b"Referenced book");
 }

@@ -1,9 +1,11 @@
+mod links;
+
 use std::{
     collections::{HashMap, HashSet},
     ffi::OsString,
-    fs::{self, File},
+    fs::File,
     io,
-    path::{Component, Path, PathBuf},
+    path::{Path, PathBuf},
 };
 
 use sqlx::{SqliteConnection, SqlitePool};
@@ -120,7 +122,7 @@ pub(super) fn catalog_link_overlap(
             continue;
         }
         let absolute = std::path::absolute(&path).map_err(|e| e.to_string())?;
-        match follows_link(&absolute, &mut PathBuf::new(), &selected, &mut 40) {
+        match links::uses_entry(&absolute, &selected) {
             Ok(true) => {
                 return Ok(Some(format!(
                     "Book #{} ({}) uses {}",
@@ -139,42 +141,6 @@ pub(super) fn catalog_link_overlap(
         }
     }
     Ok(None)
-}
-
-// Resolve targets in order so a link used along the way remains visible.
-// Canonicalizing the final path would only give us the file it reaches.
-fn follows_link(
-    path: &Path,
-    resolved: &mut PathBuf,
-    selected: &Location,
-    links_left: &mut usize,
-) -> io::Result<bool> {
-    for component in path.components() {
-        match component {
-            Component::ParentDir => {
-                resolved.pop();
-            }
-            Component::CurDir => {}
-            Component::Normal(name) => {
-                let entry = resolved.join(name);
-                if fs::symlink_metadata(&entry)?.is_symlink() {
-                    if probe_location(&entry)? == *selected {
-                        return Ok(true);
-                    }
-                    *links_left = links_left
-                        .checked_sub(1)
-                        .ok_or_else(|| io::Error::other("Too many symbolic links"))?;
-                    if follows_link(&fs::read_link(entry)?, resolved, selected, links_left)? {
-                        return Ok(true);
-                    }
-                } else {
-                    resolved.push(name);
-                }
-            }
-            _ => resolved.push(component),
-        }
-    }
-    Ok(false)
 }
 
 /// Check recorded locations against the source and inspect directory members where the object now lives.
