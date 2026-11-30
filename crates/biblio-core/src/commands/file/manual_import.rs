@@ -276,7 +276,8 @@ pub(crate) async fn check_source(app: &Library, target: &ImportTarget, source: &
             source.open_file().map_err(error)?
         };
         let object = Object::of(&file).map_err(error)?;
-        if let Some(reason) = locations::catalog_overlap(&locals, &root, source.read_path(), &object, tree, None)? {
+        let path = source.read_path();
+        if let Some(reason) = locations::catalog_overlap(&locals, &root, path, &object, tree.then_some(path), None)? {
             return Err(reason);
         }
         Ok(())

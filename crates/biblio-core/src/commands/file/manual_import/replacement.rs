@@ -474,7 +474,7 @@ pub(super) async fn dispose(app: &ServiceState, key: &str, first: bool) -> Resul
             &root,
             &local.path,
             object,
-            false,
+            None,
             Some(replacement.old),
         )? {
             return Err(other);

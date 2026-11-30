@@ -108,12 +108,13 @@ pub(super) fn same_location(a: &Path, b: &Path) -> Result<bool, String> {
     Ok(location(a)? == location(b)?)
 }
 
+/// Check recorded locations against the source and inspect directory members where the object now lives.
 pub(super) fn catalog_overlap(
     locals: &[LocalPath],
     root: &str,
     source: &Path,
     expected: &Object,
-    tree: bool,
+    tree_path: Option<&Path>,
     ignore: Option<i64>,
 ) -> Result<Option<String>, String> {
     let source_location = location(source)?;
@@ -126,19 +127,21 @@ pub(super) fn catalog_overlap(
         if actual.as_os_str().is_empty() {
             continue;
         }
-        let in_tree = tree
-            && actual.ancestors().try_fold(false, |found, ancestor| {
-                if found {
-                    Ok(true)
-                } else {
-                    same_location(ancestor, source)
-                }
-            })?;
+        let in_tree = if let Some(tree_path) = tree_path {
+            actual.ancestors().try_fold(false, |found, ancestor| {
+                Ok::<_, String>(found
+                    || same_location(ancestor, source)?
+                    || (tree_path != source && same_location(ancestor, tree_path)?))
+            })?
+        } else {
+            false
+        };
         let resolved = actual.canonicalize().unwrap_or_else(|_| actual.clone());
+        let in_tree = in_tree || tree_path.is_some_and(|path| resolved.starts_with(path));
         let aliases_object = match disk::open(&resolved) {
             Ok(file) => {
                 let identity = Object::of(&file).map_err(|e| e.to_string())?;
-                if tree {
+                if tree_path.is_some() {
                     managed_objects.insert(identity.clone(), (entry, actual.clone()));
                 }
                 identity == *expected
@@ -161,10 +164,10 @@ pub(super) fn catalog_overlap(
             )));
         }
     }
-    if tree && !managed_objects.is_empty() {
-        let dir = disk::directory(source).map_err(|e| format!("Cannot verify {}: {e}", source.display()))?;
+    if let Some(path) = tree_path.filter(|_| !managed_objects.is_empty()) {
+        let dir = disk::directory(path).map_err(|e| format!("Cannot verify {}: {e}", path.display()))?;
         expected.check(&dir).map_err(|e| e.to_string())?;
-        if let Some((entry, path)) = tree_overlap(dir, &managed_objects, source)? {
+        if let Some((entry, path)) = tree_overlap(dir, &managed_objects, path)? {
             return Ok(Some(format!("{} uses {}", entry.display_name, path.display())));
         }
     }

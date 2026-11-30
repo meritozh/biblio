@@ -141,7 +141,7 @@ pub(crate) async fn dispose(app: &ServiceState, review: DuplicateReview) -> Resu
                     &configured,
                     &path,
                     object,
-                    matches!(entry, Entry::Directory(_)),
+                    matches!(entry, Entry::Directory(_)).then_some(path.as_path()),
                     None,
                 )? {
                     return Err(reason);

@@ -167,7 +167,7 @@ async fn begin(
         let path = source.read_path().to_path_buf();
         let identity = source_object.clone();
         if let Some(reason) = blocking(move || {
-            locations::catalog_overlap(&locals, &root, &path, &identity, dir_source, None)
+            locations::catalog_overlap(&locals, &root, &path, &identity, dir_source.then_some(path.as_path()), None)
         }).await? {
             return Err(reason);
         }

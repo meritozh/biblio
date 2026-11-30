@@ -196,15 +196,17 @@ async fn finish_member(
     parent_identity
         .check(&parent)
         .map_err(|e| format!("Cannot verify {}: {e}", source.display()))?;
-    let reason = locations::catalog_overlap(
-        locals,
-        root,
-        &source,
-        &expected,
-        member.directory(),
-        Some(id),
-    )?;
     let directory = member.directory();
+    let catalog_overlap = |object_path: &Path| {
+        locations::catalog_overlap(
+            locals,
+            root,
+            &source,
+            &expected,
+            directory.then_some(object_path),
+            Some(id),
+        )
+    };
     let relative = member.relative_path.clone();
     let name = name.to_owned();
     let mut isolation = member.isolation_path.as_ref().map(PathBuf::from);
@@ -214,7 +216,9 @@ async fn finish_member(
         .map(serde_json::from_str::<Isolation>)
         .transpose()
         .map_err(error)?;
-    if isolation.is_none() {
+    let starting = isolation.is_none();
+    if starting {
+        let reason = catalog_overlap(&source)?;
         let initial = preflight(
             &parent,
             &name,
@@ -291,7 +295,10 @@ async fn finish_member(
         .map_err(error)?;
     let isolated = Path::new("isolated");
     let has_isolated = exists_at(&workspace_dir, isolated)?;
-    if !has_isolated && member.cleanup_state != "isolated" {
+    let reason = if has_isolated {
+        catalog_overlap(&workspace.join(isolated))?
+    } else if member.cleanup_state != "isolated" {
+        let reason = if starting { None } else { catalog_overlap(&source)? };
         if let Some(outcome) = preflight(
             &parent,
             &name,
@@ -313,7 +320,10 @@ async fn finish_member(
         super::tests::checkpoint("isolated", app, Some(&workspace.join(isolated))).await;
         #[cfg(feature = "native-import-acceptance")]
         crate::imports::acceptance::wait(app, "isolated", &workspace.join(isolated)).await;
-    }
+        None
+    } else {
+        None
+    };
     sqlx::query("UPDATE manual_import_members SET cleanup_state = 'isolated' WHERE attempt = ? AND relative_path = ?")
         .bind(&attempt.attempt).bind(&worker_relative).execute(&app.pool).await.map_err(error)?;
 

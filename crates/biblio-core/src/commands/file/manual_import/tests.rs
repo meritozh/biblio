@@ -247,7 +247,11 @@ pub(super) async fn published(app: &Library, category: i64, path: &Path) {
 }
 
 pub(super) async fn checkpoint(phase: &str, app: &ServiceState, path: Option<&Path>) {
-    if std::env::var(PHASE).ok().as_deref() != Some(phase) {
+    let requested = std::env::var(PHASE).ok();
+    let isolated_directory = requested.as_deref() == Some("isolated-dir")
+        && phase == "isolated"
+        && path.is_some_and(Path::is_dir);
+    if requested.as_deref() != Some(phase) && !isolated_directory {
         return;
     }
     let marker = app.config_dir.join("marker");
@@ -317,6 +321,67 @@ async fn import_interruption_child() {
             .unwrap();
         assert_eq!(repeated.file_id, receipt.file_id);
     }
+}
+
+#[tokio::test]
+async fn interrupted_move_recovers_an_isolated_directory_alongside_other_books() {
+    let fixture = Fixture::new("Garden");
+    let app = fixture.open().await;
+    set_root(&app, &fixture.storage).await.unwrap();
+    let category = category_create(app.clone(), "Other".into(), None, "novel".into(), None)
+        .await
+        .unwrap();
+    let other = fixture.source.with_file_name("Other.txt");
+    fs::write(&other, b"Unrelated book").unwrap();
+    let other_id = import(&app, category.id, &other, "Other").await;
+    drop(app);
+
+    fs::create_dir(&fixture.source).unwrap();
+    fs::write(fixture.source.join("play.dat"), BODY).unwrap();
+    let attempt = Uuid::new_v4();
+    let mut child = fixture.child("isolated-dir", "galgame", false, attempt);
+    let isolated = fixture.wait_for_stage(&mut child).await;
+    child.0.kill().unwrap();
+    child.0.wait().unwrap();
+    assert!(!fixture.source.exists());
+    assert!(isolated.is_dir());
+
+    let app = fixture.open().await;
+    let ids = file_ids(&app).await;
+    assert_eq!(ids.len(), 2);
+    assert_eq!(ids[0], other_id);
+    let book = ids[1];
+    let recovered = recover(&app, RecoveryScope::Retry(attempt)).await.unwrap();
+    assert_eq!(recovered[0].catalog, CatalogPhase::Recorded(book));
+    assert!(
+        matches!(recovered[0].state, RecoveryState::Imported { file_id, .. } if file_id == book),
+        "{:?}",
+        recovered[0].state
+    );
+    assert!(!isolated.parent().unwrap().exists());
+    let path = fixture.storage.join("shelf/Sample.zip");
+    assert_eq!(
+        Path::new(&file_get(app.clone(), book).await.unwrap().path),
+        path
+    );
+    let mut zip = zip::ZipArchive::new(fs::File::open(path).unwrap()).unwrap();
+    let mut bytes = Vec::new();
+    zip.by_name("play.dat")
+        .unwrap()
+        .read_to_end(&mut bytes)
+        .unwrap();
+    assert_eq!(bytes, BODY);
+    assert_book(
+        &app,
+        other_id,
+        &fixture.storage.join("other/Other.txt"),
+        b"Unrelated book",
+    )
+    .await;
+    drop(app);
+    let app = fixture.open().await;
+    assert_eq!(file_ids(&app).await, ids);
+    assert!(recover(&app, RecoveryScope::Pending).await.unwrap().is_empty());
 }
 
 #[tokio::test]
