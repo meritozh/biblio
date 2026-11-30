@@ -1,4 +1,4 @@
-use super::import_mode;
+use super::{import_mode, sources::source_label};
 use crate::{
     app::{App, run_service},
     ui::*,
@@ -82,12 +82,26 @@ impl ConfirmImport {
                 );
                 let target = confirmation.target();
                 let mode = import_mode(target.mode);
-                let mut titles = view().gap_1();
-                for item in confirmation.items() {
-                    titles = titles.child(label(item.title.clone()));
-                }
                 let batch = confirmation.batch();
                 let scope = confirmation.scope();
+                let duplicate = matches!(
+                    scope,
+                    SubmitScope::Reviewed(_, ReviewAction::KeepBoth | ReviewAction::Replace(_))
+                );
+                let snapshot = if duplicate {
+                    app.db().imports().snapshot(batch)
+                } else {
+                    None
+                };
+                let mut titles = view().gap_1().test_id("confirmation-files");
+                for item in confirmation.items() {
+                    titles = titles.child(label(item.title.clone()));
+                    if duplicate {
+                        titles = titles.child(
+                            caption(source_label(&item.path, snapshot.as_deref())).selectable(true),
+                        );
+                    }
+                }
                 let cancel = element_ref();
                 spawn(async move {
                     cancel.focus();

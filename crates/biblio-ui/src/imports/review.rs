@@ -1,4 +1,4 @@
-use super::{ConfirmImport, batch_action, entry};
+use super::{ConfirmImport, batch_action, entry, sources::source_label};
 use crate::{
     app::{App, run_service},
     ui::*,
@@ -136,6 +136,14 @@ pub(super) fn screen(
             title.trim().into()
         };
         let duplicate = item.batch_conflict || !item.catalog_conflicts.is_empty();
+        let source = duplicate.then(|| source_label(item.source.path(), Some(&batch)));
+        let action_label = |verb: String| match &source {
+            Some(source) => format!("{verb} · {source}"),
+            None => verb,
+        };
+        if let Some(source) = &source {
+            problems = problems.child(caption(source.clone()).selectable(true));
+        }
         let submit = move |action, focus| {
             confirmation.prepare(
                 app,
@@ -166,7 +174,7 @@ pub(super) fn screen(
             let import_focus = element_ref();
             actions = actions.child(
                 button(caption, move || submit(action, import_focus))
-                    .accessibility_label(accessible_name)
+                    .accessibility_label(action_label(accessible_name))
                     .element_ref(&import_focus)
                     .disabled(batch.submitting || !item.can_submit_review()),
             );
@@ -175,7 +183,7 @@ pub(super) fn screen(
             ghost("Skip", move || {
                 batch_action(app, attempt.batch, BatchAction::Skip(attempt.item))
             })
-            .accessibility_label(format!("Skip {title}")),
+            .accessibility_label(action_label(format!("Skip {title}"))),
         );
         if item.catalog_conflicts.len() == 1 {
             let replace_focus = element_ref();
@@ -190,13 +198,15 @@ pub(super) fn screen(
                     button("Replace existing file", move || {
                         submit(ReviewAction::Replace(old), replace_focus)
                     })
-                    .accessibility_label(format!("Replace existing file with {title}"))
+                    .accessibility_label(action_label(format!(
+                        "Replace existing file with {title}"
+                    )))
                     .element_ref(&replace_focus)
                     .disabled(batch.submitting || !item.can_submit_review()),
                 )
                 .child(
-                    trash_duplicate(app, attempt, old)
-                        .accessibility_label(format!("Move {title} source to Trash")),
+                    trash_duplicate(app, attempt, old, item.source.path().to_owned())
+                        .accessibility_label(action_label(format!("Move {title} source to Trash"))),
                 );
         }
         if single_ordinary {
@@ -294,7 +304,12 @@ pub(super) fn screen(
         .into_element()
 }
 
-fn trash_duplicate(app: App, attempt: Attempt, old: i64) -> nsh_base::ButtonElement {
+fn trash_duplicate(
+    app: App,
+    attempt: Attempt,
+    old: i64,
+    path: std::path::PathBuf,
+) -> nsh_base::ButtonElement {
     let focus = element_ref();
     control(
         "Move incoming source to Trash",
@@ -309,6 +324,7 @@ fn trash_duplicate(app: App, attempt: Attempt, old: i64) -> nsh_base::ButtonElem
                     .prepare_duplicate(attempt.batch, attempt.item, old)
                     .await
             });
+            let path = path.clone();
             spawn(async move {
                 let confirmation = prepare
                     .await
@@ -324,11 +340,11 @@ fn trash_duplicate(app: App, attempt: Attempt, old: i64) -> nsh_base::ButtonElem
                         return;
                     }
                 };
+                let snapshot = app.db().imports().snapshot(attempt.batch);
+                let source = source_label(&path, snapshot.as_deref());
                 let answer = nsh_base::alert_dialog()
                     .title("Move the incoming file to the Trash?")
-                    .description(
-                        "The copy in the library stays. The selected source moves to the Trash.",
-                    )
+                    .description(format!("{source}\nThe copy in the library stays. The selected source moves to the Trash."))
                     .cancel("cancel", "Cancel")
                     .destructive("trash", "Move incoming source to Trash")
                     .close_on_escape(true)

@@ -21,8 +21,9 @@ fn existing_item_actions_remain_reachable() -> Result<(), String> {
     app.type_text("label:Title", "Existing")?;
     app.wait_for("label:Existing.txt · Possible duplicate")?;
     assert!(!app.shows("Import 1 file"));
-    app.press("label:Replace existing file with Existing")?;
+    app.press("label:Replace existing file with Existing · Source · Existing.txt")?;
     app.wait_for("The new book inherits the existing book's metadata. The previous book is removed after the new one is recorded.")?;
+    app.wait_for("id:confirmation-files >> Source · Existing.txt")?;
     app.press_key("escape")?;
     app.wait_for_gone("label:Confirm import", WAIT)?;
     app.press_key("enter")?;
@@ -34,9 +35,16 @@ fn existing_item_actions_remain_reachable() -> Result<(), String> {
             dialog.title.as_deref(),
             Some("Move the incoming file to the Trash?")
         );
+        assert!(
+            dialog
+                .message
+                .as_deref()
+                .unwrap_or_default()
+                .contains("Source · Existing.txt")
+        );
         DialogAnswer::Press("Cancel".into())
     });
-    app.press("label:Move Existing source to Trash")?;
+    app.press("label:Move Existing source to Trash · Source · Existing.txt")?;
     app.wait_for("label:Existing.txt · Possible duplicate")?;
     assert_eq!(
         fs::read_to_string(&source).unwrap(),
@@ -53,7 +61,7 @@ fn existing_item_actions_remain_reachable() -> Result<(), String> {
         app.screen().input_text("label:Progress")?,
         Some("Fixture progress")
     );
-    app.press("label:Keep both · Existing")?;
+    app.press("label:Keep both · Existing · Source · Existing.txt")?;
     app.wait_for("1 file into Shelf")?;
     app.press("label:Confirm import")?;
     app.wait_for("label:Existing.txt · Imported")?;
@@ -463,7 +471,62 @@ fn editing_the_last_source_preserves_the_source_viewport() -> Result<(), String>
     app.type_text("label:Title", "Last book edited")?;
     app.wait_for("label:Import only Last book edited")?;
     app.wait_for("6–8 / 8")?;
+    app.clear("label:Title")?;
+    app.type_text("label:Title", "Book 1.txt")?;
+    app.wait_for("label:Book 8.txt · Possible duplicate")?;
+    app.wait_for("6–8 / 8")?;
+    app.wait_for("Source · Book 8.txt")?;
+    app.press("label:Keep both · Book 1.txt · Source · Book 8.txt")?;
+    app.wait_for("id:confirmation-files >> Source · Book 8.txt")?;
+    app.press("label:Cancel")?;
     app.scroll("id:import-sources", px(-800.))?;
     app.wait_for("1–3 / 8")?;
+    Ok(())
+}
+
+#[test]
+fn same_original_filenames_show_the_selected_path_in_both_decisions() -> Result<(), String> {
+    let dir = tempfile::tempdir().unwrap();
+    let config = shelf(dir.path(), vec![]);
+    let mut app = window(&config);
+    app.wait_for("id:navigation >> label:Shelf")?;
+    app.press("id:navigation >> label:Shelf")?;
+    app.wait_for("This category is empty")?;
+    app.press_key("mod+i")?;
+    app.wait_for("label:Choose files")?;
+    let mut paths = Vec::new();
+    for version in ["First", "Second"] {
+        let parent = dir.path().canonicalize().unwrap().join(version);
+        std::fs::create_dir(&parent).unwrap();
+        let path = parent.join("Atlas.txt");
+        std::fs::write(&path, format!("Text from {version}")).unwrap();
+        paths.push(path);
+    }
+    app.drop_files(
+        "label:Choose files",
+        paths
+            .iter()
+            .map(|p| url::Url::from_file_path(p).unwrap().to_string())
+            .collect(),
+    )?;
+    let selected = paths[1].display();
+    let row = format!("label:Atlas.txt · Possible duplicate · {selected}");
+    app.wait_for(&row)?;
+    app.press(&row)?;
+    let source = format!("Source · {selected}");
+    app.wait_for(&source)?;
+    app.press(&format!("label:Keep both · Atlas.txt · {source}"))?;
+    app.wait_for(&format!("id:confirmation-files >> {source}"))?;
+    assert!(!app.screen().matches(&format!(
+        "id:confirmation-files >> Source · {}",
+        paths[0].display()
+    ))?);
+    app.press("label:Confirm import")?;
+    app.wait_for(&format!("label:Atlas.txt · Imported · {selected}"))?;
+    assert!(!paths[1].exists());
+    assert_eq!(
+        std::fs::read_to_string(&paths[0]).unwrap(),
+        "Text from First"
+    );
     Ok(())
 }

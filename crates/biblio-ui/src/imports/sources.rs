@@ -5,7 +5,23 @@ use biblio_core::{
     imports::batches::{AnalysisState, BatchAction, BatchId, BatchView, ItemId, SourceFeedback},
 };
 use nsh_core::{element::ScrollEvent, prelude::*};
-use std::{collections::HashMap, rc::Rc, sync::Arc};
+use std::{collections::HashMap, path::Path, rc::Rc, sync::Arc};
+
+/// The source a duplicate decision applies to, even after its title was edited.
+pub(super) fn source_label(path: &Path, batch: Option<&BatchView>) -> String {
+    let filename = path.file_name().unwrap_or_default().to_string_lossy();
+    let unique = batch.is_some_and(|batch| {
+        batch.items.iter().all(|item| {
+            let other = item.source.path();
+            other == path || other.file_name().unwrap_or_default().to_string_lossy() != filename
+        })
+    });
+    if unique {
+        format!("Source · {filename}")
+    } else {
+        format!("Source · {}", path.display())
+    }
+}
 
 #[derive(Clone, Copy)]
 struct SourceRange {
