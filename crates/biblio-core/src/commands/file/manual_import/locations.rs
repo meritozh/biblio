@@ -521,6 +521,9 @@ pub(crate) async fn rename_category(
         }
         Err(e) => return Err(format!("Cannot open {}: {e}", old.display())),
     };
+    if old == new {
+        return update_category(tx, id, new_name, new_folder).await;
+    }
     let identity = Object::of(&existing).map_err(|e| e.to_string())?;
     let operation = Uuid::new_v4();
     let auth = Authority::issue(&app.config_dir, operation, Stage::RenameCategory)
@@ -609,7 +612,8 @@ async fn resolve_rename(
         .and_then(|file| expected.check(&file))
         .is_ok();
     let mut failure = None;
-    let moved = match (old_matches, new_matches) {
+    let apply = match (old_matches, new_matches) {
+        (true, true) if old == new => true,
         (true, false) if start => {
             match disk::rename_exclusive(&parent, old_leaf, &parent, new_leaf) {
                 Ok(()) => {
@@ -644,7 +648,7 @@ async fn resolve_rename(
             ));
         }
     };
-    if moved {
+    if apply && old != new {
         let configured = root(&mut tx).await?;
         let entries = paths(&mut tx).await?;
         for entry in &entries {
@@ -665,6 +669,8 @@ async fn resolve_rename(
                 entry.change(&mut tx, &destination).await?;
             }
         }
+    }
+    if apply {
         sqlx::query("UPDATE categories SET name = ?, folder_name = ? WHERE id = ?")
             .bind(&rename.new_name)
             .bind(new_leaf.to_str().ok_or("Invalid path")?)

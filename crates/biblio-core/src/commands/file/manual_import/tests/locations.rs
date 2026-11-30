@@ -33,6 +33,130 @@ async fn reopen_with_a_blocked_category_keeps_other_books_readable() {
 }
 
 #[tokio::test]
+async fn category_case_change_leaves_the_folder_and_allows_import() {
+    for legacy in [true, false] {
+        let fixture = Fixture::new("source.txt");
+        let app = fixture.open().await;
+        set_root(&app, &fixture.storage).await.unwrap();
+        let category = make_category(&app, "novel").await;
+        if legacy {
+            sqlx::query("UPDATE categories SET folder_name = NULL WHERE id = ?")
+                .bind(category)
+                .execute(&app.pool)
+                .await
+                .unwrap();
+        }
+        fs::write(&fixture.source, BODY).unwrap();
+        let original = import(&app, category, &fixture.source, "First").await;
+        category_update(
+            app.clone(),
+            category,
+            Some("SHELF".into()),
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_case_rename_finished(&app, &fixture, category, original).await;
+    }
+}
+
+#[tokio::test]
+async fn category_case_change_replays_an_existing_receipt() {
+    use super::{
+        authority::{Authority, Stage},
+        disk::Object,
+    };
+
+    let fixture = Fixture::new("source.txt");
+    let app = fixture.open().await;
+    set_root(&app, &fixture.storage).await.unwrap();
+    let category = make_category(&app, "novel").await;
+    sqlx::query("UPDATE categories SET folder_name = NULL WHERE id = ?")
+        .bind(category)
+        .execute(&app.pool)
+        .await
+        .unwrap();
+    fs::write(&fixture.source, BODY).unwrap();
+    let original = import(&app, category, &fixture.source, "First").await;
+    let folder = fixture.storage.join("shelf");
+    let operation = Uuid::new_v4();
+    let auth = Authority::issue(&app.config_dir, operation, Stage::RenameCategory).unwrap();
+    let object = Object::of(&disk::directory(&folder).unwrap()).unwrap();
+    sqlx::query(
+        "INSERT INTO category_directory_renames
+         (operation, category_id, old_name, new_name, old_path, new_path, volume_identity,
+          directory_identity, authorization_id, phase)
+         VALUES (?1, ?2, 'Shelf', 'SHELF', ?3, ?3, ?4, ?5, ?6, 'prepared')",
+    )
+    .bind(operation.to_string())
+    .bind(category)
+    .bind(path_string(&folder).unwrap())
+    .bind(serde_json::to_string(&object.volume).unwrap())
+    .bind(serde_json::to_string(&object).unwrap())
+    .bind(auth.id())
+    .execute(&app.pool)
+    .await
+    .unwrap();
+    drop(app);
+
+    let saved = folder.with_extension("saved");
+    fs::rename(&folder, &saved).unwrap();
+    fs::create_dir(&folder).unwrap();
+    let app = fixture.open().await;
+    Authority::inspect(&app.config_dir, operation, &auth.id()).unwrap();
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM category_directory_renames")
+        .fetch_one(&app.pool)
+        .await
+        .unwrap();
+    assert_eq!(count, 1);
+    drop(app);
+    fs::remove_dir(&folder).unwrap();
+    fs::rename(saved, folder).unwrap();
+
+    let app = fixture.open().await;
+    assert_case_rename_finished(&app, &fixture, category, original).await;
+    assert!(Authority::inspect(&app.config_dir, operation, &auth.id()).is_err());
+}
+
+async fn assert_case_rename_finished(
+    app: &Library,
+    fixture: &Fixture,
+    category: i64,
+    original: i64,
+) {
+    let loaded = crate::commands::category::category_get(app.clone(), category)
+        .await
+        .unwrap();
+    assert_eq!(loaded.name, "SHELF");
+    assert_eq!(loaded.folder_name.as_deref(), Some("shelf"));
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM category_directory_renames")
+        .fetch_one(&app.pool)
+        .await
+        .unwrap();
+    assert_eq!(count, 0);
+    assert_book(
+        app,
+        original,
+        &fixture.storage.join("shelf/First.txt"),
+        BODY,
+    )
+    .await;
+    fs::write(&fixture.source, b"Second book").unwrap();
+    let second = import(app, category, &fixture.source, "Second").await;
+    assert_book(
+        app,
+        second,
+        &fixture.storage.join("shelf/Second.txt"),
+        b"Second book",
+    )
+    .await;
+}
+
+#[tokio::test]
 async fn saving_a_root_preserves_two_same_named_books_and_rejects_unverifiable_paths() {
     let fixture = Fixture::new("source.txt");
     let root_b = fixture.storage.with_file_name("other-volume");

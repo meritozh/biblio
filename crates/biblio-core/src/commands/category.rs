@@ -175,8 +175,13 @@ pub async fn category_update(
 
         if validated_name != current.0 {
             let base_folder = sanitize_folder_name(&validated_name);
-            let new_folder = get_unique_folder_name(&pool, &base_folder).await?;
-            let old_folder = current.1.unwrap_or_else(|| sanitize_folder_name(&current.0));
+            let old_base = sanitize_folder_name(&current.0);
+            let old_folder = current.1.unwrap_or_else(|| old_base.clone());
+            let new_folder = if old_base == base_folder {
+                old_folder.clone()
+            } else {
+                get_unique_folder_name(&pool, &base_folder).await?
+            };
             super::file::manual_import::locations::rename_category(
                 &app, id, &current.0, &validated_name, &old_folder, &new_folder,
             ).await?;
