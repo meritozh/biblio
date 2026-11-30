@@ -122,7 +122,9 @@ impl ImportBatches {
                     return Err("IMPORT_DUPLICATE".into());
                 }
                 ReviewAction::Replace(old) => {
-                    if !conflicts.iter().any(|conflict| conflict.id == old) {
+                    if !conflicts.iter().any(|conflict| conflict.id == old)
+                        || (row.explicit_replacement && row.replacement_target() != Some(old))
+                    {
                         return Err("IMPORT_DUPLICATE_CHANGED".into());
                     }
                     Some(manual_import::replacement_version(&mut tx, old).await?)
@@ -166,10 +168,7 @@ impl ImportBatches {
                     .find(|row| row.attempt == attempt)
                     .unwrap();
                 let row = Arc::make_mut(row);
-                if !same_conflicts(&row.catalog_conflicts, &conflicts) {
-                    Arc::make_mut(row.draft.as_mut().unwrap()).duplicate_action = None;
-                }
-                row.catalog_conflicts = conflicts;
+                row.update_catalog_conflicts(conflicts);
                 row.issue = Some(reason);
                 row.draft_revision += 1;
                 row.state = AnalysisState::Review;
@@ -414,7 +413,8 @@ impl ImportBatches {
         .await
     }
 
-    async fn refresh_conflicts(&self, batch: BatchId) -> Result<(), String> {
+    /// Refresh an open batch against the current catalog before resuming review.
+    pub async fn refresh_conflicts(&self, batch: BatchId) -> Result<(), String> {
         let view = self.snapshot(batch).ok_or_else(stale)?;
         let mut db = self.app.pool.acquire().await.map_err(|e| e.to_string())?;
         let titles = CatalogTitles::load(&mut db, view.category).await?;
@@ -433,8 +433,7 @@ impl ImportBatches {
                     let conflicts = titles.conflicts(&draft.display_name);
                     if !same_conflicts(&row.catalog_conflicts, &conflicts) {
                         let row = Arc::make_mut(row);
-                        Arc::make_mut(row.draft.as_mut().unwrap()).duplicate_action = None;
-                        row.catalog_conflicts = conflicts;
+                        row.update_catalog_conflicts(conflicts);
                     }
                 }
             }

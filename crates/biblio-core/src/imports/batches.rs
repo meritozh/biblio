@@ -100,6 +100,7 @@ pub struct ItemView {
     pub batch_conflict: bool,
     pub submission: Option<SubmitScope>,
     pub issue: Option<String>,
+    explicit_replacement: bool,
     draft_revision: u64,
     edited: bool,
     filename_fallback: bool,

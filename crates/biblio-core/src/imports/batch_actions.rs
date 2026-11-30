@@ -168,11 +168,33 @@ impl ImportBatches {
         self.update_draft(attempt, draft)?.await
     }
 
+    pub fn select_replacement(&self, attempt: Attempt, old: i64) -> Result<(), String> {
+        let mut changes = Changes::default();
+        {
+            let mut state = self.app.imports.state.lock().unwrap();
+            let (batch, index) = state.active_row(attempt).ok_or_else(stale)?;
+            let row = Arc::make_mut(&mut batch.items[index]);
+            if !row.is_editable()
+                || row.checking_title
+                || !row.catalog_conflicts.iter().any(|book| book.id == old)
+            {
+                return Err(stale());
+            }
+            let draft = Arc::make_mut(row.draft.as_mut().ok_or_else(stale)?);
+            draft.duplicate_action = Some(ReviewAction::Replace(old));
+            row.explicit_replacement = true;
+            row.draft_revision += 1;
+            changes.changed(batch);
+        }
+        self.publish(changes);
+        Ok(())
+    }
+
     /// Publish the user's edit in input order, then check catalog conflicts off the UI thread.
     pub fn update_draft(
         &self,
         attempt: Attempt,
-        draft: ReviewDraft,
+        mut draft: ReviewDraft,
     ) -> Result<impl std::future::Future<Output = Result<(), String>> + Send + 'static + use<>, String> {
         let mut changes = Changes::default();
         let (category, draft_revision) = {
@@ -192,6 +214,11 @@ impl ImportBatches {
             {
                 row.filename_fallback = false;
             }
+            draft.duplicate_action = row
+                .draft
+                .as_ref()
+                .filter(|old| canonical_title(&old.display_name) == canonical_title(&draft.display_name))
+                .and_then(|old| old.duplicate_action);
             row.checking_title = true;
             row.missing_fields = draft.missing(&row.rules, has_cover);
             row.draft = Some(Arc::new(draft));
@@ -232,12 +259,9 @@ impl ImportBatches {
             row.checking_title = false;
             match &titles {
                 Ok(titles) => {
-                    if let Some(draft) = &mut row.draft {
+                    if let Some(draft) = &row.draft {
                         let conflicts = titles.conflicts(&draft.display_name);
-                        if !same_conflicts(&row.catalog_conflicts, &conflicts) {
-                            Arc::make_mut(draft).duplicate_action = None;
-                        }
-                        row.catalog_conflicts = conflicts;
+                        row.update_catalog_conflicts(conflicts);
                     }
                 }
                 Err(reason) => row.issue = Some(reason.clone()),
@@ -351,6 +375,29 @@ pub(super) fn stale() -> String {
 }
 
 impl ItemView {
+    pub fn requires_replacement_choice(&self) -> bool {
+        self.explicit_replacement || self.catalog_conflicts.len() > 1
+    }
+
+    pub fn replacement_target(&self) -> Option<i64> {
+        if !self.requires_replacement_choice() {
+            return self.catalog_conflicts.first().map(|book| book.id);
+        }
+        match self.draft.as_ref()?.duplicate_action {
+            Some(ReviewAction::Replace(id)) if self.catalog_conflicts.iter().any(|book| book.id == id) => Some(id),
+            _ => None,
+        }
+    }
+
+    pub(super) fn update_catalog_conflicts(&mut self, conflicts: Vec<CatalogConflict>) {
+        if !same_conflicts(&self.catalog_conflicts, &conflicts)
+            && let Some(draft) = &mut self.draft
+        {
+            Arc::make_mut(draft).duplicate_action = None;
+        }
+        self.catalog_conflicts = conflicts;
+    }
+
     pub(super) fn is_editable(&self) -> bool {
         matches!(self.state, AnalysisState::Ready | AnalysisState::Review)
     }

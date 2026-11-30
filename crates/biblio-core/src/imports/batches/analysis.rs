@@ -247,7 +247,7 @@ impl ItemView {
             .map_or(analysis.missing_fields, |draft| {
                 draft.missing(&self.rules, analysis.cover.is_some())
             });
-        self.catalog_conflicts = conflicts;
+        self.update_catalog_conflicts(conflicts);
         self.issue = None;
     }
 }
@@ -435,6 +435,7 @@ impl State {
         row.interrupt = CancellationToken::new();
         row.draft_revision = 0;
         row.edited = false;
+        row.explicit_replacement = false;
         row.apply_analysis(analysis, conflicts);
         self.claims.update(&row.source, Some(attempt.batch));
         let batch = self.batch_mut(attempt.batch).unwrap();

@@ -112,12 +112,22 @@ fn multiple_existing_books_can_be_selected_by_path_for_replacement() -> Result<(
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();
     let config = shelf(&root, vec!["Existing".into(), "Existing".into()]);
+    seed(&config, |db| async move {
+        biblio_core::commands::category::category_create(
+            db, "Other shelf".into(), None, "novel".into(), None,
+        ).await?;
+        Ok(())
+    });
     let older = root.join("books/shelf/Existing.txt");
     let newer = root.join("books/shelf/Existing (1).txt");
     fs::write(&older, "Older catalog entry").unwrap();
     fs::write(&newer, "Newer catalog entry").unwrap();
     let source = root.join("Incoming.txt");
     fs::write(&source, "Selected replacement bytes").unwrap();
+    let other = root.join("Other incoming.txt");
+    let background = root.join("Background.txt");
+    fs::write(&other, "Other incoming book").unwrap();
+    fs::write(&background, "Background draft").unwrap();
     let mut app = window(&config);
     app.wait_for("id:navigation >> label:Shelf")?;
     app.press("id:navigation >> label:Shelf")?;
@@ -147,12 +157,45 @@ fn multiple_existing_books_can_be_selected_by_path_for_replacement() -> Result<(
     app.press("label:Existing book to replace")?;
     app.wait_for("label:shelf/Existing (1).txt · Book #2")?;
     app.press("label:shelf/Existing.txt · Book #1")?;
-    app.press("label:Replace existing file with Existing · Source · Incoming.txt")?;
+    drop_path(&mut app, "label:Choose files", &other)?;
+    app.wait_for("label:Other incoming.txt · Ready for review")?;
+    app.press("label:Other incoming.txt · Ready for review")?;
+    app.wait_for_gone("label:Existing book to replace", WAIT)?;
+    app.press("label:Incoming.txt · Possible duplicate")?;
+    app.wait_for("shelf/Existing.txt · Book #1")?;
+
+    app.press("label:Import category")?;
+    app.press("label:Other shelf · 0 pending")?;
+    drop_path(&mut app, "label:Choose files", &background)?;
+    app.wait_for("label:Background.txt · Ready for review")?;
+    app.press("label:Import category")?;
+    app.press("label:Shelf · 2 pending")?;
+    app.wait_for("shelf/Existing.txt · Book #1")?;
+
+    app.press("id:navigation >> label:Shelf")?;
+    app.wait_for_gone("label:Choose files", WAIT)?;
+    app.press_key("mod+i")?;
+    app.wait_for("shelf/Existing.txt · Book #1")?;
+
+    app.clear("label:Title")?;
+    app.type_text("label:Title", "Unique")?;
+    app.wait_for_gone("label:Existing book to replace", WAIT)?;
+    app.clear("label:Title")?;
+    app.type_text("label:Title", "Existing")?;
+    app.wait_for("label:Existing book to replace")?;
+    let replace = "label:Replace existing file with Existing · Source · Incoming.txt";
+    assert!(app.screen().press_target(replace)?.is_none());
+    assert!(!app.shows("shelf/Existing.txt · Book #1"));
+    app.press("label:Existing book to replace")?;
+    app.press("label:shelf/Existing.txt · Book #1")?;
+    app.press(replace)?;
     app.wait_for("Replace shelf/Existing.txt · Book #1")?;
     app.press("label:Confirm import")?;
     app.wait_for("label:Incoming.txt · Imported")?;
     assert!(!older.exists(), "{:?}", app.screen().texts());
     assert!(!source.exists());
+    assert_eq!(fs::read(&other).unwrap(), b"Other incoming book");
+    assert_eq!(fs::read(&background).unwrap(), b"Background draft");
     assert_eq!(fs::read(&newer).unwrap(), b"Newer catalog entry");
 
     drop(app);

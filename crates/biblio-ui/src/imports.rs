@@ -47,6 +47,20 @@ pub fn screen(app: App) -> AnyElement {
             snapshot.set(next);
         }
     });
+    effect(move || {
+        app.revision.get();
+        let Some(id) = batch_id.get() else { return };
+        let batches = app.db().imports();
+        if batches.snapshot(id).is_some_and(|batch| {
+            batch.items.iter().any(|row| {
+                row.draft
+                    .as_ref()
+                    .is_some_and(|draft| draft.duplicate_action.is_some())
+            })
+        }) {
+            run_service(async move { batches.refresh_conflicts(id).await });
+        }
+    });
     let categories = app.resource(move || {
         app.revision.get();
         category_list(app.db())

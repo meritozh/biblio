@@ -100,7 +100,6 @@ pub(super) fn screen(
                 .into_element()
         })
     });
-    let replacement = signal(None::<i64>);
     let actions = dynamic(move || {
         let Some(batch) = snapshot.get() else {
             return view().into_element();
@@ -188,31 +187,31 @@ pub(super) fn screen(
         );
         if let Some(conflict) = item.catalog_conflicts.first() {
             let replace_focus = element_ref();
-            let old = if item.catalog_conflicts.len() == 1 {
+            let old = item.replacement_target();
+            if !item.requires_replacement_choice() {
                 problems = problems.child(caption(format!(
                     "Possible duplicate · {}",
                     conflict.display_name
                 )));
-                Some(conflict.id)
             } else {
                 let options = item.catalog_conflicts.iter().map(|conflict| {
                     (conflict.id.to_string(), catalog_book_label(conflict))
                 }).collect();
-                let selected = replacement.get().filter(|id| {
-                    item.catalog_conflicts.iter().any(|conflict| conflict.id == *id)
-                });
                 problems = problems.child(
                     view().gap_1()
                         .child(field_label("Existing book to replace"))
                         .child(select(
                             "Existing book to replace",
                             options,
-                            move || replacement.get().map(|id| id.to_string()),
-                            move |id| replacement.set(id.parse().ok()),
+                            move || old.map(|id| id.to_string()),
+                            move |id| {
+                                if let Ok(id) = id.parse() {
+                                    let _ = app.db().imports().select_replacement(attempt, id);
+                                }
+                            },
                         )),
                 );
-                selected
-            };
+            }
             actions = actions
                 .child(
                     button("Replace existing file", move || {

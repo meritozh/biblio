@@ -239,6 +239,7 @@ impl State {
                         batch_conflict: false,
                         submission: None,
                         issue: None,
+                        explicit_replacement: false,
                         draft_revision: 0,
                         edited: false,
                         filename_fallback: false,

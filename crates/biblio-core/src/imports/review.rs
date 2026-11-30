@@ -174,7 +174,8 @@ impl CatalogTitles {
 }
 
 pub(crate) fn same_conflicts(a: &[CatalogConflict], b: &[CatalogConflict]) -> bool {
-    let ids =
-        |conflicts: &[CatalogConflict]| conflicts.iter().map(|row| row.id).collect::<BTreeSet<_>>();
-    ids(a) == ids(b) && a.first().map(|row| row.id) == b.first().map(|row| row.id)
+    fn entries(conflicts: &[CatalogConflict]) -> BTreeSet<(i64, &str, &str)> {
+        conflicts.iter().map(|row| (row.id, row.display_name.as_str(), row.path.as_str())).collect()
+    }
+    a.first() == b.first() && entries(a) == entries(b)
 }
