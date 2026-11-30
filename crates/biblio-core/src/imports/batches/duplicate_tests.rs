@@ -130,6 +130,49 @@ async fn duplicate_disposal_hands_off_only_the_incoming_source() {
 }
 
 #[tokio::test]
+async fn missing_remote_cache_reports_the_checked_path_and_allows_retry() {
+    let mut fixture = Fixture::new().await;
+    let data = confirmed_duplicate(&mut fixture).await;
+    let (id, original, body) = &data.existing[0];
+    let relative_cache = ".cache/missing.txt";
+    let cache = fixture.root.path().join("storage").join(relative_cache);
+    sqlx::query(
+        "UPDATE files SET storage_kind = 'remote', original_path = path,
+         path = '/objects/opaque', local_cache_path = ? WHERE id = ?",
+    )
+    .bind(relative_cache)
+    .bind(id)
+    .execute(&fixture.app.pool)
+    .await
+    .unwrap();
+    assert_eq!(fs::read(original).unwrap(), *body);
+    assert!(!cache.exists());
+
+    let dispose = || async {
+        let confirmed = fixture
+            .imports
+            .prepare_duplicate(data.batch, data.item, *id)
+            .await?;
+        fixture
+            .imports
+            .action(data.batch, BatchAction::TrashDuplicateSource(confirmed))
+            .await
+    };
+    let reason = dispose().await.unwrap_err();
+    assert!(reason.contains(cache.to_str().unwrap()), "{reason}");
+    assert_eq!(fs::read(&data.source).unwrap(), INCOMING);
+    assert!(!data.disposed.exists());
+
+    fs::create_dir_all(cache.parent().unwrap()).unwrap();
+    fs::write(&cache, body).unwrap();
+    dispose().await.unwrap();
+    assert_eq!(fs::read(&data.disposed).unwrap(), INCOMING);
+    assert_eq!(fs::read(&cache).unwrap(), *body);
+    assert_eq!(fs::read(original).unwrap(), *body);
+    assert_eq!(catalog_count(&fixture.app).await, 2);
+}
+
+#[tokio::test]
 async fn duplicate_disposal_rechecks_all_confirmed_books_for_readability() {
     for missing in [1, 2] {
         let mut fixture = Fixture::new().await;

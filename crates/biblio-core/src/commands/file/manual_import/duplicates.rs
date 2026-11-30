@@ -282,15 +282,15 @@ fn verify_previous(books: &[(CatalogConflict, PathBuf)]) -> Result<(), String> {
             file.read(&mut [0; 1])?;
             Ok(())
         };
-        readable().map_err(|error| unverified_book(book, error))?;
+        readable().map_err(|error| unverified_book(book, format_args!("{}: {error}", path.display())))?;
     }
     Ok(())
 }
 
 fn unverified_book(book: &CatalogConflict, reason: impl std::fmt::Display) -> String {
     format!(
-        "Cannot verify book #{} ({}) at {}: {reason}. Review the duplicate again",
-        book.id, book.display_name, book.path
+        "Cannot verify book #{} ({}): {reason}. Review the duplicate again",
+        book.id, book.display_name
     )
 }
 
