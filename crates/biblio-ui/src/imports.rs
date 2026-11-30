@@ -3,8 +3,9 @@ pub(crate) mod entry;
 pub(crate) mod recovery;
 pub(crate) mod results;
 mod review;
+mod sources;
 
-use std::{collections::HashMap, sync::Arc};
+use std::sync::Arc;
 
 use confirmation::ConfirmImport;
 
@@ -20,9 +21,7 @@ use biblio_core::{
             manual_import,
         },
     },
-    imports::batches::{
-        AnalysisState, BatchAction, BatchId, BatchView, ItemView, SourceFeedback, SubmitScope,
-    },
+    imports::batches::{AnalysisState, BatchAction, BatchId, BatchView, ItemView, SubmitScope},
 };
 use nsh_core::prelude::*;
 
@@ -204,166 +203,11 @@ pub fn screen(app: App) -> AnyElement {
                     entry::begin_import(app, entry::SourceAction::Folders)
                 })),
         );
-    let source_tools = computed(move || {
-        let batch = snapshot.get()?;
-        (!batch.cancelled && !batch.can_dismiss()).then_some(batch.id)
-    });
+    // Editing a draft updates the rows while the batch keeps its scroll view.
     let rows = dynamic(move || {
-        let Some(batch) = snapshot.get() else {
-            return view().into_element();
-        };
-        let mut rows = view().gap_2();
-        if batch.pending_sources > 0 {
-            rows = rows.child(caption(format!(
-                "{} sources scanning",
-                batch.pending_sources
-            )));
-        }
-        let batch_id = batch.id;
-        let mut names = HashMap::new();
-        for item in &batch.items {
-            *names.entry(item.source.path().file_name()).or_insert(0) += 1;
-        }
-        for item in &batch.items {
-            let id = item.attempt.item;
-            let filename = item.source.path().file_name();
-            let name = filename.unwrap_or_default().to_string_lossy();
-            let status = row_status(item);
-            let title = format!("{name} · {status}");
-            let show_path = names[&filename] > 1
-                || matches!(&item.state, AnalysisState::Imported(receipt)
-                    if receipt.source_retained.is_some());
-            let path = show_path.then(|| item.source.path().display().to_string());
-            let accessible_name = match &path {
-                Some(path) => format!("{title} · {path}"),
-                None => title.clone(),
-            };
-            rows = rows.child(
-                wrap()
-                    .gap_2()
-                    .items_center()
-                    .child(
-                        control(title, Variant::Ghost, ButtonSize::Md, None, move || {
-                            entry.selected.update(|selected| {
-                                selected.insert(batch_id, id);
-                            });
-                        })
-                        .accessibility_label(accessible_name)
-                        .max_w(move || {
-                            let rail = if compact() { px(0.) } else { px(232.) };
-                            (window().width - rail - inset() - inset()).min(px(760.))
-                        })
-                        .selected(move || current.get() == Some(id))
-                        .bg(move || {
-                            if current.get() == Some(id) {
-                                tint()
-                            } else {
-                                clear()
-                            }
-                        }),
-                    )
-                    .child(when(move || current.get() == Some(id), {
-                        let batch = batch.id;
-                        let state = item.state.clone();
-                        move || {
-                            let mut buttons = wrap().gap_2();
-                            if matches!(state, AnalysisState::NeedsAnalysis | AnalysisState::Failed)
-                            {
-                                buttons = buttons.child(small("Re-analyze", move || {
-                                    batch_action(app, batch, BatchAction::Reanalyze(id));
-                                }));
-                            }
-                            if matches!(
-                                state,
-                                AnalysisState::Failed
-                                    | AnalysisState::NeedsAnalysis
-                                    | AnalysisState::Ready
-                                    | AnalysisState::Review
-                                    | AnalysisState::Queued
-                                    | AnalysisState::Analyzing(_)
-                            ) {
-                                buttons = buttons.child(small("Remove source", move || {
-                                    batch_action(app, batch, BatchAction::Remove(id));
-                                }));
-                            }
-                            buttons
-                        }
-                    })),
-            );
-            if let Some(path) = path {
-                rows = rows.child(caption(path).selectable(true));
-            }
-            if let AnalysisState::Imported(receipt) = &item.state {
-                if let Some(reason) = &receipt.source_retained {
-                    rows = rows.child(notice(reason.clone()));
-                }
-                if let Some(warning) = &receipt.warning {
-                    rows = rows.child(notice(warning.clone()));
-                }
-            }
-            if matches!(item.state, AnalysisState::Failed) {
-                for outcome in &item.outcomes {
-                    if let biblio_core::imports::batches::NodeStatus::Blocking(reason) =
-                        &outcome.status
-                    {
-                        rows = rows.child(caption(format!("{} · {reason}", outcome.step)));
-                    }
-                }
-            }
-            if let Some(issue) = &item.issue {
-                rows = rows.child(caption(issue.clone()));
-            }
-        }
-        for feedback in &batch.feedback {
-            match feedback {
-                SourceFeedback::Skipped(skip) => {
-                    rows = rows.child(notice(format!(
-                        "{} · {}",
-                        skip.path.display(),
-                        skip_reason(&skip.reason)
-                    )))
-                }
-                SourceFeedback::Held {
-                    path,
-                    batch,
-                    category,
-                } => {
-                    let name = categories
-                        .get()
-                        .as_deref()
-                        .and_then(|data| data.as_ref().ok())
-                        .and_then(|list| list.iter().find(|c| c.id == *category))
-                        .map(|c| c.name.clone())
-                        .unwrap_or_else(|| category.to_string());
-                    let mut feedback = view().gap_1().child(notice(format!(
-                        "{} · Already in the {name} batch",
-                        path.display()
-                    )));
-                    let (id, owner) = (*batch, *category);
-                    if app.db().imports().snapshot(id).is_some() {
-                        feedback = feedback.child(
-                            small("View batch", move || {
-                                entry::choose_batch(app, owner, Some(id));
-                            })
-                            .accessibility_label(format!("View batch · {name}")),
-                        );
-                    }
-                    rows = rows.child(feedback);
-                }
-            }
-        }
-        view()
-            .gap_1()
-            .child(
-                row()
-                    .justify_between()
-                    .child(subheading("Sources"))
-                    .child(dynamic(move || {
-                        source_tools.get().map(|id| discard_button(app, id))
-                    })),
-            )
-            .child(scroll().max_h(px(120.)).child(rows))
-            .into_element()
+        batch_id
+            .get()
+            .map(|id| sources::section(app, id, snapshot, categories, current))
     });
     let write_destination = app.resource(move || {
         app.revision.get();

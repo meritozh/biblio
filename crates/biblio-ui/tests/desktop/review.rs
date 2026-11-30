@@ -435,3 +435,35 @@ fn transfer_results_stay_with_the_batch_that_owns_the_source() -> Result<(), Str
     app.wait_for_gone("label:Transferred.txt · Needs review", WAIT)?;
     Ok(())
 }
+
+#[test]
+fn editing_the_last_source_preserves_the_source_viewport() -> Result<(), String> {
+    let dir = tempfile::tempdir().unwrap();
+    let config = shelf(dir.path(), vec![]);
+    let mut app = window(&config);
+    app.wait_for("id:navigation >> label:Shelf")?;
+    app.press("id:navigation >> label:Shelf")?;
+    app.wait_for("This category is empty")?;
+    app.press_key("mod+i")?;
+    app.wait_for("label:Choose files")?;
+    let sources = (1..=8)
+        .map(|i| {
+            let path = dir.path().join(format!("Book {i}.txt"));
+            std::fs::write(&path, format!("Body of book {i}")).unwrap();
+            url::Url::from_file_path(path).unwrap().to_string()
+        })
+        .collect();
+    app.drop_files("label:Choose files", sources)?;
+    app.wait_for("label:Import 8 files")?;
+    app.wait_for("1–3 / 8")?;
+    app.scroll("id:import-sources", px(800.))?;
+    app.wait_for("6–8 / 8")?;
+    app.press("label:Book 8.txt · Ready for review")?;
+    app.clear("label:Title")?;
+    app.type_text("label:Title", "Last book edited")?;
+    app.wait_for("label:Import only Last book edited")?;
+    app.wait_for("6–8 / 8")?;
+    app.scroll("id:import-sources", px(-800.))?;
+    app.wait_for("1–3 / 8")?;
+    Ok(())
+}
