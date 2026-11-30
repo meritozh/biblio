@@ -137,6 +137,7 @@ impl BatchView {
     pub fn can_dismiss(&self) -> bool {
         (self.finished || self.cancelled)
             && !self.submitting
+            && self.pending_sources == 0
             && !self.items.iter().any(|item| {
                 item.analysis_running || item.state == AnalysisState::Writing
             })
@@ -682,7 +683,10 @@ impl ImportBatches {
                 changes.changed(view);
             }
             for transfer in state.transfers.values() {
-                if change.applies(transfer.target.category, &transfer.target.rules)
+                if matches!(&change, RuleChange::Category(id) if *id == transfer.category)
+                    || transfer.target.as_ref().is_some_and(|target| {
+                        change.applies(transfer.category, &target.entry.rules)
+                    })
                     || stale_covers.contains(&transfer.origin)
                 {
                     transfer.interrupt.cancel();

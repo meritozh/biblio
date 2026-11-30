@@ -114,3 +114,93 @@ async fn submit_ordinary(fixture: &mut Fixture, batch: BatchId, count: usize) {
             .await;
     }
 }
+
+#[tokio::test]
+async fn incoming_transfer_keeps_destination_open_and_settles_once() {
+    use crate::commands::file::create_replace::file_get;
+
+    for outcome in ["success", "discard target", "change rules", "remove source"] {
+        let mut fixture = Fixture::new().await;
+        let source_category = fixture.category("Original", "novel").await;
+        let destination = fixture.category("Target", "novel").await;
+        let source = fixture.write("Transferred.txt", b"Source under transfer");
+        let resident = fixture.write("Resident.txt", b"Ready in the destination");
+        let origin = fixture.add(source_category, vec![source.clone()]).await;
+        let item = fixture.finished(origin, 1).await.items[0].attempt.item;
+        let target = fixture.add(destination, vec![resident.clone()]).await;
+        fixture.finished(target, 1).await;
+
+        let mut model = fixture.model().await;
+        fixture
+            .imports
+            .action(origin, BatchAction::Transfer(item, destination))
+            .await
+            .unwrap();
+        let held = request(&mut model, "Transferred.txt").await;
+        submit_ordinary(&mut fixture, target, 1).await;
+        let view = fixture.imports.snapshot(target).unwrap();
+        assert!(
+            !view.finished,
+            "destination has an incoming transfer: {outcome}"
+        );
+        assert_eq!(view.pending_sources, 1);
+        assert!(!fixture.imports.dismiss_batch(target));
+        assert!(!resident.exists());
+        assert_eq!(fs::read(&source).unwrap(), b"Source under transfer");
+
+        match outcome {
+            "discard target" => assert!(fixture.imports.cancel(target)),
+            "change rules" => fixture.imports.category_rules_changed(destination),
+            "remove source" => fixture
+                .imports
+                .action(origin, BatchAction::Remove(item))
+                .await
+                .unwrap(),
+            _ => {}
+        }
+        held.answer(json!({"display_name":"Transferred"}));
+        let (batch, new_row) = if outcome == "success" {
+            let view = fixture.finished(target, 2).await;
+            assert_eq!(view.items[1].attempt.item, item);
+            assert!(fixture.imports.snapshot(origin).unwrap().items.is_empty());
+            (target, view.items[1].clone())
+        } else {
+            let view = fixture.finished(target, 1).await;
+            assert!(view.can_dismiss());
+            assert!(fixture.imports.dismiss_batch(target));
+            let remaining = usize::from(outcome != "remove source");
+            let origin_view = fixture.finished(origin, remaining).await;
+            assert_eq!(fs::read(&source).unwrap(), b"Source under transfer");
+            fixture.disable_model().await;
+            if remaining != 0 {
+                assert_eq!(origin_view.items[0].attempt.item, item);
+                assert_eq!(origin_view.items[0].state, AnalysisState::Review);
+                fixture
+                    .imports
+                    .action(origin, BatchAction::Transfer(item, destination))
+                    .await
+                    .unwrap();
+            } else {
+                fixture.add(destination, vec![source.clone()]).await;
+            }
+            let batch = fixture.imports.active_batch(destination).unwrap();
+            assert_ne!(batch, target);
+            let row = fixture.finished(batch, 1).await.items[0].clone();
+            (batch, row)
+        };
+        assert_eq!(new_row.state, AnalysisState::Ready);
+        assert_eq!(new_row.source.path(), source);
+        submit_ordinary(&mut fixture, batch, 1).await;
+        let after_import = fixture.imports.snapshot(batch).unwrap();
+        let AnalysisState::Imported(receipt) = &after_import.items.last().unwrap().state else {
+            panic!("transfer was not submitted: {outcome}")
+        };
+        let book = file_get(fixture.app.clone(), receipt.file_id)
+            .await
+            .unwrap();
+        assert_eq!(book.category.unwrap().id, destination);
+        assert_eq!(fs::read(book.path).unwrap(), b"Source under transfer");
+        assert_eq!(catalog_count(&fixture.app).await, 2);
+        assert!(!source.exists());
+    }
+}

@@ -277,14 +277,18 @@ impl ImportBatches {
                 let item = Arc::make_mut(&mut batch.items[index]);
                 item.state = AnalysisState::Cancelled;
             }
-            for transfer in state.transfers.values() {
-                if transfer.origin.batch == batch || transfer.target.category == view.category {
+            let mut incoming = 0;
+            for (attempt, transfer) in &state.transfers {
+                if attempt.batch == batch {
+                    incoming += 1;
+                }
+                if transfer.origin.batch == batch || attempt.batch == batch {
                     transfer.interrupt.cancel();
                 }
             }
             let view = state.batch_mut(batch).unwrap();
             view.cancelled = true;
-            view.pending_sources = 0;
+            view.pending_sources = incoming;
             changes.changed(view);
             state.arbitrate(&mut changes);
         }

@@ -713,6 +713,10 @@ async fn transfer_keeps_owner_until_accepted() {
     draft.display_name = "User corrected the title".into();
     fixture.imports.action(batch, BatchAction::Edit(item, draft)).await.unwrap();
     assert!(fixture.imports.action(batch, BatchAction::Transfer(item, comic)).await.is_err());
+    let rejected = fixture.imports.latest_batch(comic).unwrap();
+    let rejected = fixture.imports.snapshot(rejected).unwrap();
+    assert_eq!(rejected.pending_sources, 0);
+    assert!(rejected.items.is_empty());
     let after_reject = fixture.imports.snapshot(batch).unwrap();
     assert_eq!(after_reject.items[0].draft.as_ref().unwrap().display_name, "User corrected the title");
     assert!(after_reject.items[0].issue.is_some());

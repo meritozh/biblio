@@ -1,13 +1,15 @@
 use super::{actions::stale, *};
-use crate::{
-    commands::file::folder_import::scan_for_target,
-    imports::review::CatalogTitles,
-};
+use crate::{commands::file::folder_import::scan_for_target, imports::review::CatalogTitles};
 
 pub(super) struct Transfer {
     pub(super) origin: Attempt,
-    pub(super) target: EntryTarget,
+    pub(super) category: i64,
     pub(super) interrupt: CancellationToken,
+    pub(super) target: Option<ValidatedTarget>,
+}
+
+pub(super) struct ValidatedTarget {
+    pub(super) entry: EntryTarget,
     source: SourceCandidate,
 }
 
@@ -72,9 +74,9 @@ impl ImportBatches {
     }
 
     pub(super) async fn transfer(&self, attempt: Attempt, category: i64) -> Result<(), String> {
-        let row = {
+        let (row, next) = {
             let mut changes = Changes::default();
-            let row = {
+            let request = {
                 let mut state = self.app.imports.state.lock().unwrap();
                 let (batch, index) = state.active_row(attempt).ok_or_else(stale)?;
                 let row = Arc::make_mut(&mut batch.items[index]);
@@ -86,34 +88,46 @@ impl ImportBatches {
                 row.interrupt = CancellationToken::new();
                 let snapshot = Arc::new(row.clone());
                 changes.changed(batch);
-                snapshot
-            };
-            self.publish(changes);
-            row
-        };
-        let result = self
-            .start_transfer(
-                row,
-                category,
-                Attempt {
-                    batch: BatchId(Uuid::nil()),
+                let destination = state.ensure_batch(category);
+                let view = state.batch_mut(destination).unwrap();
+                view.pending_sources += 1;
+                changes.changed(view);
+                let next = Attempt {
+                    batch: destination,
                     item: attempt.item,
                     revision: attempt.revision + 1,
-                },
-                true,
-            )
-            .await;
-        if let Err(reason) = &result {
-            self.app.transfer_failed(attempt, reason.clone(), false);
-        }
-        result
+                };
+                state.transfers.insert(
+                    next,
+                    Transfer {
+                        origin: attempt,
+                        category,
+                        interrupt: snapshot.interrupt.clone(),
+                        target: None,
+                    },
+                );
+                (snapshot, next)
+            };
+            self.publish(changes);
+            request
+        };
+        let imports = self.clone();
+        tokio::spawn(async move {
+            let result = imports.start_transfer(row, category, next, true).await;
+            if let Err(reason) = &result {
+                imports.app.stop_transfer(next, reason.clone());
+            }
+            result
+        })
+        .await
+        .map_err(|error| error.to_string())?
     }
 
     async fn start_transfer(
         &self,
         origin: Arc<ItemView>,
         category: i64,
-        mut attempt: Attempt,
+        attempt: Attempt,
         moving: bool,
     ) -> Result<(), String> {
         {
@@ -125,24 +139,34 @@ impl ImportBatches {
             }
             row.analysis_running = true;
         }
-        let (target, mode) = target::capture(&self.app, category).await?;
-        let mut scanned = scan_for_target(
-            vec![origin.source.path().into()],
-            &target.rules.schema,
-            target.storage.clone(),
-            mode,
-            Some(target.storage_identity),
-        )
-        .await?;
-        let source = scanned
-            .pop()
-            .and_then(|scan| {
-                scan.candidates.into_iter().find(|source| {
-                    source.identity() == origin.source.identity()
-                        && source.entry_path() == origin.source.entry_path()
+        let validate = async {
+            let (target, mode) = target::capture(&self.app, category).await?;
+            let mut scanned = scan_for_target(
+                vec![origin.source.path().into()],
+                &target.rules.schema,
+                target.storage.clone(),
+                mode,
+                Some(target.storage_identity),
+            )
+            .await?;
+            let source = scanned
+                .pop()
+                .and_then(|scan| {
+                    scan.candidates.into_iter().find(|source| {
+                        source.identity() == origin.source.identity()
+                            && source.entry_path() == origin.source.entry_path()
+                    })
                 })
-            })
-            .ok_or_else(|| "The source is no longer accepted by the target schema".to_string())?;
+                .ok_or_else(|| {
+                    "The source is no longer accepted by the target schema".to_string()
+                })?;
+            Ok::<_, String>((target, source))
+        };
+        let (target, source) = tokio::select! {
+            biased;
+            _ = origin.interrupt.cancelled(), if moving => return Err("Transfer was cancelled".into()),
+            result = validate => result?,
+        };
         let mut changes = Changes::default();
         {
             let mut state = self.app.imports.state.lock().unwrap();
@@ -167,16 +191,14 @@ impl ImportBatches {
             .remove(source.path())
             .unwrap_or_default();
             if moving {
-                attempt.batch = state.ensure_batch(category);
-                state.transfers.insert(
-                    attempt,
-                    Transfer {
-                        origin: origin.attempt,
-                        target: target.clone(),
-                        interrupt: interrupt.clone(),
-                        source: source.clone(),
-                    },
-                );
+                let transfer = state.transfers.get_mut(&attempt).ok_or_else(stale)?;
+                if transfer.interrupt.is_cancelled() {
+                    return Err("Transfer was cancelled".into());
+                }
+                transfer.target = Some(ValidatedTarget {
+                    entry: target.clone(),
+                    source: source.clone(),
+                });
             } else {
                 row.attempt = attempt;
                 row.state = AnalysisState::Queued;
@@ -235,7 +257,7 @@ impl ServiceState {
         let context = {
             let state = self.imports.state.lock().unwrap();
             if let Some(transfer) = state.transfers.get(&attempt) {
-                Some((transfer.target.category, transfer.origin))
+                Some((transfer.category, transfer.origin))
             } else {
                 state
                     .batches
@@ -290,12 +312,25 @@ impl ServiceState {
         let mut changes = Changes::default();
         {
             let mut state = self.imports.state.lock().unwrap();
-            if let Some(transfer) = state.transfers.remove(&attempt) {
-                if transfer.interrupt.is_cancelled()
-                    || state.target_revision(category, &transfer.target.rules.schema.id)
-                        != transfer.target.rule_revision
-                    || !matches!(analysis.state, AnalysisState::Ready | AnalysisState::Review)
+            if let Some(transfer) = state.take_transfer(attempt, &mut changes) {
+                if let Some(target) = transfer.target
+                    && !transfer.interrupt.is_cancelled()
+                    && state.target_revision(category, &target.entry.rules.schema.id)
+                        == target.entry.rule_revision
+                    && matches!(analysis.state, AnalysisState::Ready | AnalysisState::Review)
                 {
+                    if state.accept_transfer(
+                        attempt,
+                        transfer.origin,
+                        target,
+                        analysis,
+                        conflicts,
+                        &mut changes,
+                    ) && let Some(cover) = cover
+                    {
+                        state.covers.insert(attempt, Arc::new(cover));
+                    }
+                } else {
                     let reason = analysis
                         .outcomes
                         .iter()
@@ -306,18 +341,9 @@ impl ServiceState {
                         .unwrap_or_else(|| {
                             "Transfer or reanalysis did not finish under the target rules".into()
                         });
-                    state.restore_transfer(
-                        transfer.origin,
-                        reason,
-                        transfer.origin.batch == attempt.batch,
-                        &mut changes,
-                    );
-                } else {
-                    state.accept_transfer(attempt, transfer, analysis, conflicts, &mut changes);
-                    if let Some(cover) = cover {
-                        state.covers.insert(attempt, Arc::new(cover));
-                    }
+                    state.restore_transfer(transfer.origin, reason, false, &mut changes);
                 }
+                state.finish_batch(attempt.batch, &mut changes);
             } else if let Some((batch, index)) = state.row_mut(attempt) {
                 let row = Arc::make_mut(&mut batch.items[index]);
                 if row.accepts_update(attempt) {
@@ -336,16 +362,16 @@ impl ServiceState {
     }
 
     pub(crate) fn analysis_stopped(&self, attempt: Attempt) {
+        self.stop_transfer(attempt, "Transfer or reanalysis was cancelled".into());
+    }
+
+    fn stop_transfer(&self, attempt: Attempt, reason: String) {
         let mut changes = Changes::default();
         {
             let mut state = self.imports.state.lock().unwrap();
-            if let Some(transfer) = state.transfers.remove(&attempt) {
-                state.restore_transfer(
-                    transfer.origin,
-                    "Transfer or reanalysis was cancelled".into(),
-                    transfer.origin.batch == attempt.batch,
-                    &mut changes,
-                );
+            if let Some(transfer) = state.take_transfer(attempt, &mut changes) {
+                state.restore_transfer(transfer.origin, reason, false, &mut changes);
+                state.finish_batch(attempt.batch, &mut changes);
             } else {
                 state.stop_analysis(attempt, &mut changes);
             }
@@ -371,42 +397,52 @@ impl ServiceState {
 }
 
 impl State {
+    fn take_transfer(&mut self, attempt: Attempt, changes: &mut Changes) -> Option<Transfer> {
+        let transfer = self.transfers.remove(&attempt)?;
+        let view = self
+            .batch_mut(attempt.batch)
+            .expect("incoming transfer retains its batch");
+        view.pending_sources -= 1;
+        changes.changed(view);
+        Some(transfer)
+    }
+
     fn accept_transfer(
         &mut self,
         attempt: Attempt,
-        transfer: Transfer,
+        origin_attempt: Attempt,
+        target: ValidatedTarget,
         analysis: AnalysisResult,
         conflicts: Vec<CatalogConflict>,
         changes: &mut Changes,
-    ) {
-        let Some((origin, index)) = self.active_row(transfer.origin) else {
-            self.stop_analysis(transfer.origin, changes);
-            return;
+    ) -> bool {
+        let Some((origin, index)) = self.active_row(origin_attempt) else {
+            self.stop_analysis(origin_attempt, changes);
+            return false;
         };
         if origin.items[index].state != AnalysisState::Transferring {
-            self.stop_analysis(transfer.origin, changes);
-            return;
+            self.stop_analysis(origin_attempt, changes);
+            return false;
         }
         let mut row = (*origin.items.remove(index)).clone();
         origin.recompute_conflicts();
         changes.changed(origin);
-        self.covers.remove(&transfer.origin);
+        self.covers.remove(&origin_attempt);
         self.claims.update(&row.source, None);
         row.attempt = attempt;
-        row.rules = transfer.target.rules;
-        row.source = transfer.source;
+        row.rules = target.entry.rules;
+        row.source = target.source;
         row.interrupt = CancellationToken::new();
-        if attempt.batch != transfer.origin.batch {
-            row.draft_revision = 0;
-            row.edited = false;
-        }
+        row.draft_revision = 0;
+        row.edited = false;
         row.apply_analysis(analysis, conflicts);
         self.claims.update(&row.source, Some(attempt.batch));
         let batch = self.batch_mut(attempt.batch).unwrap();
         batch.items.push(Arc::new(row));
         batch.recompute_conflicts();
         changes.changed(batch);
-        self.finish_batch(transfer.origin.batch, changes);
+        self.finish_batch(origin_attempt.batch, changes);
+        true
     }
 
     fn restore_transfer(
@@ -423,6 +459,7 @@ impl State {
             row.state = if reanalysis {
                 AnalysisState::NeedsAnalysis
             } else {
+                row.interrupt = CancellationToken::new();
                 AnalysisState::Review
             };
             row.issue = Some(reason);
