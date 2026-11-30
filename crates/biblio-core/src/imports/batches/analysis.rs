@@ -406,7 +406,7 @@ impl State {
         batch.items.push(Arc::new(row));
         batch.recompute_conflicts();
         changes.changed(batch);
-        self.finish_batch(transfer.origin.batch);
+        self.finish_batch(transfer.origin.batch, changes);
     }
 
     fn restore_transfer(
@@ -451,6 +451,6 @@ impl State {
             self.claims.update(&source, None);
         }
         // Jobs released from gestures need the normal Library publisher.
-        self.finish_batch(attempt.batch);
+        self.finish_batch(attempt.batch, changes);
     }
 }

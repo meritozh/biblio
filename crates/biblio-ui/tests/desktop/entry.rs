@@ -303,6 +303,8 @@ fn late_sources_keep_the_active_editor_and_page() -> Result<(), String> {
     app.press_key("escape")?;
     drop_path(&mut app, "This category is empty", &earlier)?;
     assert_eq!(wait_began.recv_timeout(WAIT).unwrap(), "Earlier");
+    app.wait_for("Checking sources…")?;
+    app.wait_for("1 sources scanning")?;
 
     app.press("id:navigation >> label:Second shelf")?;
     app.wait_for("This category is empty")?;

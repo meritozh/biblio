@@ -349,18 +349,28 @@ impl ImportBatches {
     }
 
     pub fn register(&self, target: EntryTarget, paths: Vec<PathBuf>) -> GestureTicket {
-        let mut state = self.app.imports.state.lock().unwrap();
-        state.next_gesture += 1;
-        let id = state.next_gesture;
-        if target.library == self.app.imports.id {
-            state.gestures.insert(
-                id,
-                Gesture {
-                    target: target.clone(),
-                    stage: GestureStage::Validating(Footprint::Unknown),
-                },
-            );
-        }
+        let mut changes = Changes::default();
+        let id = {
+            let mut state = self.app.imports.state.lock().unwrap();
+            state.next_gesture += 1;
+            let id = state.next_gesture;
+            if target.library == self.app.imports.id {
+                let batch = state.ensure_batch(target.category);
+                let view = state.batch_mut(batch).unwrap();
+                view.pending_sources += 1;
+                changes.changed(view);
+                state.gestures.insert(
+                    id,
+                    Gesture {
+                        batch,
+                        target: target.clone(),
+                        stage: GestureStage::Validating(Footprint::Unknown),
+                    },
+                );
+            }
+            id
+        };
+        self.publish(changes);
         GestureTicket {
             id,
             paths: paths.into(),
@@ -416,25 +426,30 @@ impl ImportBatches {
                 return Err("IMPORT_GESTURE_SETTLED".into());
             }
             let mut gesture = state.gestures.remove(&ticket.id).unwrap();
-            result = checked.result.map(|scans| {
-                let batch = state.ensure_batch(gesture.target.category);
-                let view = state.batch_mut(batch).unwrap();
-                let mut sources = Vec::new();
-                for scan in scans {
-                    view.feedback.extend(
-                        scan.skipped
-                            .into_iter()
-                            .map(|skip| SourceFeedback::Skipped(Arc::new(skip))),
-                    );
-                    sources.extend(scan.candidates);
+            let batch = gesture.batch;
+            let view = state.batch_mut(batch).unwrap();
+            view.pending_sources -= 1;
+            changes.changed(view);
+            result = match checked.result {
+                Ok(scans) => {
+                    let mut sources = Vec::new();
+                    for scan in scans {
+                        view.feedback.extend(
+                            scan.skipped
+                                .into_iter()
+                                .map(|skip| SourceFeedback::Skipped(Arc::new(skip))),
+                        );
+                        sources.extend(scan.candidates);
+                    }
+                    view.pending_sources += sources.len();
+                    gesture.stage = GestureStage::Scanned(sources);
+                    state.gestures.insert(ticket.id, gesture);
+                    Ok(batch)
                 }
-                view.pending_sources += sources.len();
-                changes.changed(view);
-                gesture.stage = GestureStage::Scanned { batch, sources };
-                state.gestures.insert(ticket.id, gesture);
-                batch
-            });
+                Err(error) => Err(error),
+            };
             state.arbitrate(&mut changes);
+            state.finish_batch(batch, &mut changes);
         }
         self.publish(changes);
         result
@@ -450,12 +465,11 @@ impl ImportBatches {
             let Some(gesture) = state.gestures.remove(&ticket.id) else {
                 return false;
             };
-            if let GestureStage::Scanned { batch, sources } = gesture.stage {
-                let view = state.batch_mut(batch).unwrap();
-                view.pending_sources -= sources.len();
-                changes.changed(view);
-            }
+            let view = state.batch_mut(gesture.batch).unwrap();
+            view.pending_sources -= gesture.pending_sources();
+            changes.changed(view);
             state.arbitrate(&mut changes);
+            state.finish_batch(gesture.batch, &mut changes);
         }
         self.publish(changes);
         true
@@ -626,12 +640,10 @@ impl ImportBatches {
                 if !change.applies(gesture.target.category, &gesture.target.rules) {
                     return true;
                 }
-                if let GestureStage::Scanned { batch, sources } = &gesture.stage {
-                    removed.push((*batch, sources.len()));
-                }
+                removed.push((gesture.batch, gesture.pending_sources()));
                 false
             });
-            for (batch, count) in removed {
+            for &(batch, count) in &removed {
                 let view = state.batch_mut(batch).unwrap();
                 view.pending_sources -= count;
                 changes.changed(view);
@@ -680,6 +692,9 @@ impl ImportBatches {
                 state.covers.remove(&attempt);
             }
             state.arbitrate(&mut changes);
+            for (batch, _) in removed {
+                state.finish_batch(batch, &mut changes);
+            }
         }
         self.publish(changes);
     }

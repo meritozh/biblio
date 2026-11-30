@@ -154,7 +154,7 @@ impl ImportBatches {
                     state.covers.remove(&attempt);
                     state.arbitrate(&mut changes);
                 }
-                state.finish_batch(attempt.batch);
+                state.finish_batch(attempt.batch, &mut changes);
             }
             imports.publish(changes);
             result
@@ -263,7 +263,7 @@ impl ImportBatches {
             state.by_category.remove(&view.category);
             state
                 .gestures
-                .retain(|_, gesture| gesture.target.category != view.category);
+                .retain(|_, gesture| gesture.batch != batch);
             for row in &view.items {
                 if row.is_terminal() || row.state == AnalysisState::Writing {
                     continue;
@@ -333,7 +333,7 @@ impl ImportBatches {
                 transfer.interrupt.cancel();
             }
             state.arbitrate(&mut changes);
-            state.finish_batch(attempt.batch);
+            state.finish_batch(attempt.batch, &mut changes);
         }
         self.publish(changes);
         true
@@ -426,11 +426,13 @@ impl State {
             .filter(|(batch, _)| !batch.cancelled && !batch.finished)
     }
 
-    pub(super) fn finish_batch(&mut self, id: BatchId) {
+    pub(super) fn finish_batch(&mut self, id: BatchId, changes: &mut Changes) {
         let Some(batch) = self.batch_mut(id) else {
             return;
         };
         if batch.cancelled
+            || batch.finished
+            || batch.submitting
             || batch.pending_sources != 0
             || batch.items.is_empty()
             || batch
@@ -441,6 +443,7 @@ impl State {
             return;
         }
         batch.finished = true;
+        changes.changed(batch);
         let category = batch.category;
         if self.by_category.get(&category) == Some(&id) {
             self.by_category.remove(&category);

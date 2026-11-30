@@ -13,6 +13,8 @@ use tokio::sync::mpsc::{self, UnboundedReceiver};
 
 #[path = "batches_filename_tests.rs"]
 mod filename;
+#[path = "batches/ownership_tests.rs"]
+mod ownership;
 
 const WAIT: Duration = Duration::from_secs(10);
 

@@ -4,16 +4,23 @@ use crate::commands::file::folder_import::{
 };
 
 pub(super) struct Gesture {
+    pub(super) batch: BatchId,
     pub(super) target: EntryTarget,
     pub(super) stage: GestureStage,
 }
 
 pub(super) enum GestureStage {
     Validating(Footprint),
-    Scanned {
-        batch: BatchId,
-        sources: Vec<SourceCandidate>,
-    },
+    Scanned(Vec<SourceCandidate>),
+}
+
+impl Gesture {
+    pub(super) fn pending_sources(&self) -> usize {
+        match &self.stage {
+            GestureStage::Validating(_) => 1,
+            GestureStage::Scanned(sources) => sources.len(),
+        }
+    }
 }
 
 pub(super) enum Footprint {
@@ -172,7 +179,7 @@ impl State {
     pub(super) fn arbitrate(&mut self, changes: &mut Changes) {
         let mut blockers = Vec::new();
         for (id, mut gesture) in std::mem::take(&mut self.gestures) {
-            let GestureStage::Scanned { batch, sources } = gesture.stage else {
+            let GestureStage::Scanned(sources) = gesture.stage else {
                 if let GestureStage::Validating(ref footprint) = gesture.stage {
                     blockers.push(match footprint {
                         Footprint::Unknown => Footprint::Unknown,
@@ -186,6 +193,7 @@ impl State {
                 self.gestures.insert(id, gesture);
                 continue;
             };
+            let batch = gesture.batch;
             let mut waiting = Vec::new();
             let authors = crate::commands::processing::scanned_parent_authors(
                 &sources,
@@ -245,12 +253,11 @@ impl State {
                 }
                 changes.changed(view);
             }
-            if !waiting.is_empty() {
+            if waiting.is_empty() {
+                self.finish_batch(batch, changes);
+            } else {
                 blockers.push(Footprint::Candidates(waiting.clone()));
-                gesture.stage = GestureStage::Scanned {
-                    batch,
-                    sources: waiting,
-                };
+                gesture.stage = GestureStage::Scanned(waiting);
                 self.gestures.insert(id, gesture);
             }
         }

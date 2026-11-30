@@ -441,14 +441,25 @@ fn register(
     warning: Option<String>,
 ) {
     let state = app.import_entry;
+    if !state.current(intent) {
+        return;
+    }
     let imports = app.db().imports();
     let before = state
         .options
         .with(|options| options.before_completion.clone());
     let fixture_paths = before.as_ref().map(|_| paths.clone());
     let category = target.category();
-    state.checking.set(true);
     let ticket = imports.register(target, paths);
+    let pinned = state.pinned_batch.get_untracked();
+    if app.page.get_untracked() != Page::Import
+        || state.category.get_untracked() != Some(category)
+        || pinned.is_some_and(|pinned| Some(pinned) != imports.active_batch(category))
+    {
+        choose_batch(app, category, None);
+    }
+    let intent = state.intent();
+    state.checking.set(true);
     let task = run_service(async move {
         let checked = imports.validate(&ticket).await;
         if let Some((before, paths)) = before.zip(fixture_paths) {
@@ -470,12 +481,7 @@ fn register(
             }
             state.checking.set(false);
             match result {
-                Ok(batch) => {
-                    if app.page.get_untracked() != Page::Import
-                        || untracked(|| state.batch(app)) != Some(batch)
-                    {
-                        choose_batch(app, category, None);
-                    }
+                Ok(_) => {
                     if let Some(warning) = warning {
                         state.error.set(warning);
                     }

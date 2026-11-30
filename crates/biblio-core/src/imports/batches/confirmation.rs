@@ -361,7 +361,7 @@ impl ImportBatches {
                 changes.changed(batch);
             }
             state.active_confirmations.remove(&confirmation.batch);
-            state.finish_batch(confirmation.batch);
+            state.finish_batch(confirmation.batch, &mut changes);
         }
         self.publish(changes);
     }
