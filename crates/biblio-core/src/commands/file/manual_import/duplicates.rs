@@ -117,11 +117,9 @@ pub(crate) async fn dispose(app: &ServiceState, review: DuplicateReview) -> Resu
         let entry = Entry::read(&parent, leaf).map_err(error)?;
         match &entry {
             Entry::Link(identity) if selected.link_identity() == Some(*identity) => {
-                for row in catalog {
-                    let stored = row.resolve(&configured);
-                    if locations::same_location(&path, &stored)? {
-                        return Err(format!("{} uses {}", row.display_name, stored.display()));
-                    }
+                if let Some(reason) = locations::catalog_link_overlap(&catalog, &configured, &path)?
+                {
+                    return Err(reason);
                 }
             }
             Entry::Directory(object) | Entry::File(object) => {
