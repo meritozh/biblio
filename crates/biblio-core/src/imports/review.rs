@@ -138,6 +138,7 @@ impl ImportRules {
 pub struct CatalogConflict {
     pub id: i64,
     pub display_name: String,
+    pub path: String,
 }
 
 pub(crate) struct CatalogTitles(Vec<CatalogConflict>);
@@ -145,7 +146,10 @@ pub(crate) struct CatalogTitles(Vec<CatalogConflict>);
 impl CatalogTitles {
     pub(crate) async fn load(db: &mut SqliteConnection, category: i64) -> Result<Self, String> {
         let rows = sqlx::query_as(
-            "SELECT id, display_name FROM files
+            "SELECT id, display_name,
+                    CASE WHEN storage_kind = 'remote'
+                         THEN COALESCE(NULLIF(original_path, ''), path) ELSE path END AS path
+             FROM files
              WHERE category_id = ? OR category_id IS NULL
              ORDER BY (category_id IS NOT NULL) DESC, updated_at DESC, id DESC",
         )

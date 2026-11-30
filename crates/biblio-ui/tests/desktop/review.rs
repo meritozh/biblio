@@ -105,6 +105,69 @@ fn existing_item_actions_remain_reachable() -> Result<(), String> {
 }
 
 #[test]
+fn multiple_existing_books_can_be_selected_by_path_for_replacement() -> Result<(), String> {
+    use nsh_testing::DialogAnswer;
+    use std::fs;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let config = shelf(&root, vec!["Existing".into(), "Existing".into()]);
+    let older = root.join("books/shelf/Existing.txt");
+    let newer = root.join("books/shelf/Existing (1).txt");
+    fs::write(&older, "Older catalog entry").unwrap();
+    fs::write(&newer, "Newer catalog entry").unwrap();
+    let source = root.join("Incoming.txt");
+    fs::write(&source, "Selected replacement bytes").unwrap();
+    let mut app = window(&config);
+    app.wait_for("id:navigation >> label:Shelf")?;
+    app.press("id:navigation >> label:Shelf")?;
+    app.press_key("mod+i")?;
+    app.wait_for("label:Choose files")?;
+    drop_path(&mut app, "label:Choose files", &source)?;
+    app.wait_for("label:Title")?;
+    app.clear("label:Title")?;
+    app.type_text("label:Title", "Existing")?;
+    app.wait_for("label:Incoming.txt · Possible duplicate")?;
+    app.wait_for("label:Keep both · Existing · Source · Incoming.txt")?;
+    app.wait_for("label:Skip Existing · Source · Incoming.txt")?;
+
+    app.on_dialog(|dialog| {
+        assert_eq!(dialog.title.as_deref(), Some("Move the incoming file to the Trash?"));
+        let message = dialog.message.as_deref().unwrap_or_default();
+        assert!(message.contains("Source · Incoming.txt"));
+        assert!(message.contains("Existing library files stay"));
+        DialogAnswer::Press("Cancel".into())
+    });
+    app.wait_for("label:Move Existing source to Trash · Source · Incoming.txt")?;
+    app.press("label:Move Existing source to Trash · Source · Incoming.txt")?;
+    assert_eq!(fs::read(&source).unwrap(), b"Selected replacement bytes");
+    assert_eq!(fs::read(&older).unwrap(), b"Older catalog entry");
+    assert_eq!(fs::read(&newer).unwrap(), b"Newer catalog entry");
+
+    app.press("label:Existing book to replace")?;
+    app.wait_for("label:shelf/Existing (1).txt · Book #2")?;
+    app.press("label:shelf/Existing.txt · Book #1")?;
+    app.press("label:Replace existing file with Existing · Source · Incoming.txt")?;
+    app.wait_for("Replace shelf/Existing.txt · Book #1")?;
+    app.press("label:Confirm import")?;
+    app.wait_for("label:Incoming.txt · Imported")?;
+    assert!(!older.exists(), "{:?}", app.screen().texts());
+    assert!(!source.exists());
+    assert_eq!(fs::read(&newer).unwrap(), b"Newer catalog entry");
+
+    drop(app);
+    wait_for_profile_closed(&config)?;
+    seed(&config, |db| async move {
+        use biblio_core::commands::file::create_replace::file_get;
+        assert!(file_get(db.clone(), 1).await.is_err());
+        assert_eq!(fs::read(file_get(db.clone(), 2).await?.path).unwrap(), b"Newer catalog entry");
+        assert_eq!(fs::read(file_get(db, 3).await?.path).unwrap(), b"Selected replacement bytes");
+        Ok(())
+    });
+    Ok(())
+}
+
+#[test]
 fn mixed_and_background_results_keep_current_page() -> Result<(), String> {
     use biblio_core::commands::category::category_create;
     use nsh_testing::DialogAnswer;

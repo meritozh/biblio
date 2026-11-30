@@ -11,7 +11,7 @@ use biblio_core::{
             AnalysisState, Attempt, BatchAction, BatchView, ItemView, NodeStatus, ReviewAction,
             SubmitScope, VndbReview,
         },
-        review::{CoverSource, ReviewCover},
+        review::{CatalogConflict, CoverSource, ReviewCover},
     },
 };
 use nsh_core::prelude::*;
@@ -100,6 +100,7 @@ pub(super) fn screen(
                 .into_element()
         })
     });
+    let replacement = signal(None::<i64>);
     let actions = dynamic(move || {
         let Some(batch) = snapshot.get() else {
             return view().into_element();
@@ -185,27 +186,48 @@ pub(super) fn screen(
             })
             .accessibility_label(action_label(format!("Skip {title}"))),
         );
-        if item.catalog_conflicts.len() == 1 {
+        if let Some(conflict) = item.catalog_conflicts.first() {
             let replace_focus = element_ref();
-            let conflict = &item.catalog_conflicts[0];
-            let old = conflict.id;
-            problems = problems.child(caption(format!(
-                "Possible duplicate · {}",
-                conflict.display_name
-            )));
+            let old = if item.catalog_conflicts.len() == 1 {
+                problems = problems.child(caption(format!(
+                    "Possible duplicate · {}",
+                    conflict.display_name
+                )));
+                Some(conflict.id)
+            } else {
+                let options = item.catalog_conflicts.iter().map(|conflict| {
+                    (conflict.id.to_string(), catalog_book_label(conflict))
+                }).collect();
+                let selected = replacement.get().filter(|id| {
+                    item.catalog_conflicts.iter().any(|conflict| conflict.id == *id)
+                });
+                problems = problems.child(
+                    view().gap_1()
+                        .child(field_label("Existing book to replace"))
+                        .child(select(
+                            "Existing book to replace",
+                            options,
+                            move || replacement.get().map(|id| id.to_string()),
+                            move |id| replacement.set(id.parse().ok()),
+                        )),
+                );
+                selected
+            };
             actions = actions
                 .child(
                     button("Replace existing file", move || {
-                        submit(ReviewAction::Replace(old), replace_focus)
+                        if let Some(old) = old {
+                            submit(ReviewAction::Replace(old), replace_focus)
+                        }
                     })
                     .accessibility_label(action_label(format!(
                         "Replace existing file with {title}"
                     )))
                     .element_ref(&replace_focus)
-                    .disabled(batch.submitting || !item.can_submit_review()),
+                    .disabled(old.is_none() || batch.submitting || !item.can_submit_review()),
                 )
                 .child(
-                    trash_duplicate(app, attempt, old, item.source.path().to_owned())
+                    trash_duplicate(app, attempt, conflict.id, item.source.path().to_owned())
                         .accessibility_label(action_label(format!("Move {title} source to Trash"))),
                 );
         }
@@ -304,6 +326,10 @@ pub(super) fn screen(
         .into_element()
 }
 
+pub(super) fn catalog_book_label(book: &CatalogConflict) -> String {
+    format!("{} · Book #{}", book.path, book.id)
+}
+
 fn trash_duplicate(
     app: App,
     attempt: Attempt,
@@ -344,7 +370,7 @@ fn trash_duplicate(
                 let source = source_label(&path, snapshot.as_deref());
                 let answer = nsh_base::alert_dialog()
                     .title("Move the incoming file to the Trash?")
-                    .description(format!("{source}\nThe copy in the library stays. The selected source moves to the Trash."))
+                    .description(format!("{source}\nExisting library files stay. The selected source moves to the Trash."))
                     .cancel("cancel", "Cancel")
                     .destructive("trash", "Move incoming source to Trash")
                     .close_on_escape(true)

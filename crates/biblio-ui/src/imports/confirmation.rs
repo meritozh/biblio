@@ -96,6 +96,10 @@ impl ConfirmImport {
                 let mut titles = view().gap_1().test_id("confirmation-files");
                 for item in confirmation.items() {
                     titles = titles.child(label(item.title.clone()));
+                    if let Some(book) = item.replacement() {
+                        let target = super::review::catalog_book_label(book);
+                        titles = titles.child(caption(format!("Replace {target}")).selectable(true));
+                    }
                     if duplicate {
                         titles = titles.child(
                             caption(source_label(&item.path, snapshot.as_deref())).selectable(true),

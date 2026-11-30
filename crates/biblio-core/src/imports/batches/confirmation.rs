@@ -60,6 +60,13 @@ pub struct ConfirmationItem {
     review: manual_import::ReviewCheck,
 }
 
+impl ConfirmationItem {
+    pub fn replacement(&self) -> Option<&CatalogConflict> {
+        let replace = self.review.replacement.as_ref()?;
+        self.review.conflicts.iter().find(|conflict| conflict.id == replace.id)
+    }
+}
+
 impl ImportBatches {
     pub async fn prepare(
         &self,
