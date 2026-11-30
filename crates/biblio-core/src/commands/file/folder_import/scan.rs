@@ -62,7 +62,16 @@ pub async fn scan_sources(
     storage: PathBuf,
     mode: ImportMode,
 ) -> Result<Vec<SourceScan>, String> {
-    scan_for_target(paths, schema, storage, mode, None).await
+    scan_for_target(
+        paths,
+        schema,
+        storage,
+        mode,
+        None,
+        #[cfg(test)]
+        None,
+    )
+    .await
 }
 
 pub(crate) async fn scan_for_target(
@@ -71,6 +80,7 @@ pub(crate) async fn scan_for_target(
     storage: PathBuf,
     mode: ImportMode,
     expected: Option<FileIdentity>,
+    #[cfg(test)] before_scan: Option<Box<dyn FnOnce() + Send>>,
 ) -> Result<Vec<SourceScan>, String> {
     let policy = ScanPolicy {
         legacy_directory: false,
@@ -86,6 +96,10 @@ pub(crate) async fn scan_for_target(
             StorageScope::open(&storage).map_err(|e| format!("Storage path unavailable: {e}"))?;
         if expected.is_some_and(|identity| identity != last_identity(&storage.ancestors)) {
             return Err("STORAGE_ROOT_CHANGED".into());
+        }
+        #[cfg(test)]
+        if let Some(before_scan) = before_scan {
+            before_scan();
         }
         Ok(scan(paths, &policy, Some(&storage)))
     })

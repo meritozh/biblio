@@ -312,6 +312,8 @@ impl ImportBatches {
             current.storage,
             mode,
             Some(current.storage_identity),
+            #[cfg(test)]
+            None,
         ).await?;
         for scan in &mut result {
             let mut retained = Vec::new();

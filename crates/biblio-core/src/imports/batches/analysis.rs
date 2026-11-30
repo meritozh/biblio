@@ -139,34 +139,37 @@ impl ImportBatches {
             }
             row.analysis_running = true;
         }
-        let validate = async {
-            let (target, mode) = target::capture(&self.app, category).await?;
-            let mut scanned = scan_for_target(
-                vec![origin.source.path().into()],
-                &target.rules.schema,
-                target.storage.clone(),
-                mode,
-                Some(target.storage_identity),
-            )
-            .await?;
-            let source = scanned
-                .pop()
-                .and_then(|scan| {
-                    scan.candidates.into_iter().find(|source| {
-                        source.identity() == origin.source.identity()
-                            && source.entry_path() == origin.source.entry_path()
-                    })
-                })
-                .ok_or_else(|| {
-                    "The source is no longer accepted by the target schema".to_string()
-                })?;
-            Ok::<_, String>((target, source))
-        };
-        let (target, source) = tokio::select! {
+        let (target, mode) = tokio::select! {
             biased;
             _ = origin.interrupt.cancelled(), if moving => return Err("Transfer was cancelled".into()),
-            result = validate => result?,
+            result = target::capture(&self.app, category) => result?,
         };
+        #[cfg(test)]
+        let before_scan = self.app.test_transfer_scan.lock().unwrap().take();
+        // Dropping a blocking scan's future does not stop the worker. Keep the
+        // original claim until the scan has actually finished using the source.
+        let mut scanned = scan_for_target(
+            vec![origin.source.path().into()],
+            &target.rules.schema,
+            target.storage.clone(),
+            mode,
+            Some(target.storage_identity),
+            #[cfg(test)]
+            before_scan,
+        )
+        .await?;
+        if moving && origin.interrupt.is_cancelled() {
+            return Err("Transfer was cancelled".into());
+        }
+        let source = scanned
+            .pop()
+            .and_then(|scan| {
+                scan.candidates.into_iter().find(|source| {
+                    source.identity() == origin.source.identity()
+                        && source.entry_path() == origin.source.entry_path()
+                })
+            })
+            .ok_or_else(|| "The source is no longer accepted by the target schema".to_string())?;
         let mut changes = Changes::default();
         {
             let mut state = self.app.imports.state.lock().unwrap();

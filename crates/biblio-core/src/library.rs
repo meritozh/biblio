@@ -26,6 +26,8 @@ pub struct ServiceState {
     pub(crate) test_batch_write: std::sync::Mutex<Option<tokio::sync::mpsc::UnboundedSender<crate::imports::batches::TestBatchWrite>>>,
     #[cfg(test)]
     pub(crate) test_remote_disposal: std::sync::Mutex<Option<Arc<dyn crate::commands::remote::disposal::RemoteDisposal>>>,
+    #[cfg(test)]
+    pub(crate) test_transfer_scan: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
     pub(crate) cache_access: tokio::sync::RwLock<()>,
     pub(crate) covers: PreparedCoverCache,
     pub(crate) cancel: Arc<ProcessingCancel>,
@@ -136,6 +138,8 @@ impl Library {
             test_batch_write: Default::default(),
             #[cfg(test)]
             test_remote_disposal: Default::default(),
+            #[cfg(test)]
+            test_transfer_scan: Default::default(),
             config_dir,
             transfer_dir,
             _profile_lock: profile_lock,

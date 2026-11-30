@@ -204,3 +204,63 @@ async fn incoming_transfer_keeps_destination_open_and_settles_once() {
         assert!(!source.exists());
     }
 }
+
+#[tokio::test]
+async fn discarded_transfer_holds_the_directory_until_its_scan_stops() {
+    use crate::commands::file::create_replace::file_get;
+    use std::sync::mpsc;
+
+    let mut fixture = Fixture::new().await;
+    let origin_category = fixture.category("Origin", "galgame").await;
+    let target_category = fixture.category("Target", "galgame").await;
+    let next_category = fixture.category("Next", "galgame").await;
+    let member = fixture.write("Game/Game.exe", b"Game file under transfer");
+    let source = member.parent().unwrap().to_path_buf();
+    let origin = fixture.add(origin_category, vec![source.clone()]).await;
+    let item = fixture.finished(origin, 1).await.items[0].attempt.item;
+
+    let (entered, entered_scan) = tokio::sync::oneshot::channel();
+    let (release, hold_scan) = mpsc::channel();
+    *fixture.app.test_transfer_scan.lock().unwrap() = Some(Box::new(move || {
+        entered.send(()).unwrap();
+        let _ = hold_scan.recv_timeout(WAIT);
+    }));
+    let imports = fixture.imports.clone();
+    let mut transfer = tokio::spawn(async move {
+        imports
+            .action(origin, BatchAction::Transfer(item, target_category))
+            .await
+    });
+    tokio::time::timeout(WAIT, entered_scan).await.unwrap().unwrap();
+    assert!(fixture.imports.cancel(origin));
+
+    let premature = tokio::time::timeout(Duration::from_millis(100), &mut transfer).await;
+    assert!(premature.is_err(), "transfer settled while its scan was running: {premature:?}");
+    assert!(!fixture.imports.snapshot(origin).unwrap().can_dismiss());
+    let waiting = fixture.add(next_category, vec![source.clone()]).await;
+    let view = fixture.finished(waiting, 0).await;
+    assert!(matches!(&view.feedback[..], [SourceFeedback::Held { batch, .. }] if *batch == origin));
+    assert_eq!(catalog_count(&fixture.app).await, 0);
+    assert_eq!(fs::read(&member).unwrap(), b"Game file under transfer");
+
+    release.send(()).unwrap();
+    let result = tokio::time::timeout(WAIT, transfer).await.unwrap().unwrap();
+    assert!(result.is_err());
+    assert!(fixture.imports.snapshot(origin).unwrap().can_dismiss());
+    let next = fixture.add(next_category, vec![source.clone()]).await;
+    assert_eq!(next, waiting);
+    fixture.finished(next, 1).await;
+    submit_ordinary(&mut fixture, next, 1).await;
+    let view = fixture.imports.snapshot(next).unwrap();
+    let AnalysisState::Imported(receipt) = &view.items[0].state else {
+        panic!("the directory must be accepted after the transfer scan stops");
+    };
+    assert_eq!(catalog_count(&fixture.app).await, 1);
+    let book = file_get(fixture.app.clone(), receipt.file_id).await.unwrap();
+    assert_eq!(book.category.unwrap().id, next_category);
+    let mut zip = zip::ZipArchive::new(fs::File::open(book.path).unwrap()).unwrap();
+    let mut actual = Vec::new();
+    zip.by_name("Game.exe").unwrap().read_to_end(&mut actual).unwrap();
+    assert_eq!(actual, b"Game file under transfer");
+    assert!(!member.exists());
+}
