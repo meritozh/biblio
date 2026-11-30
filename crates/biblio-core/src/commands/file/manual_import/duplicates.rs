@@ -1,6 +1,6 @@
 use std::{
     fs::File,
-    io,
+    io::{self, Read},
     path::{Path, PathBuf},
 };
 
@@ -17,7 +17,7 @@ use super::{
 };
 use crate::{
     commands::file::folder_import::{FileIdentity, SourceCandidate, identity::is_link},
-    imports::review::CatalogTitles,
+    imports::review::{CatalogConflict, CatalogTitles},
     library::ServiceState,
 };
 
@@ -26,6 +26,7 @@ pub(crate) struct DuplicateReview {
     pub title: String,
     pub old: i64,
     pub digest: String,
+    pub conflicts: Vec<CatalogConflict>,
     pub source: SourceCandidate,
     pub target: ImportTarget,
 }
@@ -84,15 +85,21 @@ struct Disposal {
 
 pub(crate) async fn dispose(app: &ServiceState, review: DuplicateReview) -> Result<(), String> {
     let _writer = app.import_writer.lock().await;
-    let _old = app.book_locks.lock(review.old).await;
+    let mut confirmed = review.conflicts;
+    confirmed.sort_unstable_by_key(|book| book.id);
+    let mut books = Vec::with_capacity(confirmed.len());
+    for book in &confirmed {
+        books.push(app.book_locks.lock(book.id).await);
+    }
     let _position = app.positions.lock().await;
     let mut tx = app.pool.begin().await.map_err(error)?;
     super::check_rules(&mut tx, &review.target).await?;
-    if !CatalogTitles::load(&mut tx, review.target.category_id)
+    let mut current = CatalogTitles::load(&mut tx, review.target.category_id)
         .await?
-        .conflicts(&review.title)
-        .iter()
-        .any(|row| row.id == review.old)
+        .conflicts(&review.title);
+    current.sort_unstable_by_key(|book| book.id);
+    if current != confirmed
+        || !confirmed.iter().any(|book| book.id == review.old)
         || replacement::edit_digest(&mut tx, review.old)
             .await?
             .as_ref()
@@ -108,15 +115,32 @@ pub(crate) async fn dispose(app: &ServiceState, review: DuplicateReview) -> Resu
     let catalog = locations::paths(&mut tx).await?;
     let configured = locations::root(&mut tx).await?;
     tx.commit().await.map_err(error)?;
+    let previous = confirmed
+        .into_iter()
+        .map(|book| {
+            let path = catalog
+                .iter()
+                .filter(|row| row.id == book.id && !row.path.is_empty())
+                .min_by_key(|row| row.cache)
+                .map(|row| row.resolve(&configured))
+                .ok_or_else(|| unverified_book(&book, "no local copy to verify"))?;
+            Ok((book, path))
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    let verify = previous.clone();
     let key = Uuid::new_v4();
     let selected = review.source.clone();
     let path = selected.entry_path().to_path_buf();
     let (source, locations, isolation) = blocking(move || {
+        verify_previous(&verify)?;
         let (parent, leaf) = disk::parent(&path).map_err(error)?;
         let parent_id = Object::of(&parent).map_err(error)?;
         let entry = Entry::read(&parent, leaf).map_err(error)?;
         match &entry {
             Entry::Link(identity) if selected.link_identity() == Some(*identity) => {
+                selected.open_file().map_err(|e| {
+                    format!("Cannot verify the selected source: {e}. Review the duplicate again")
+                })?;
                 if let Some(reason) = locations::catalog_link_overlap(&catalog, &configured, &path)?
                 {
                     return Err(reason);
@@ -218,23 +242,56 @@ pub(crate) async fn dispose(app: &ServiceState, review: DuplicateReview) -> Resu
     let isolated = isolation.clone();
     #[cfg(test)]
     let fake = app.test_platform_disposal.lock().unwrap().clone();
-    blocking(move || {
+    let recheck = blocking(move || {
         let (private, name) = disk::parent(&isolated).map_err(error)?;
         private_identity.check(&private).map_err(error)?;
         expected.check(&private, name)?;
+        if let Err(reason) = verify_previous(&previous) {
+            return Ok(Some(reason));
+        }
         #[cfg(test)]
         if let Some(fake) = fake {
-            return fake(&isolated);
+            return fake(&isolated).map(|()| None);
         }
-        crate::commands::file::delete_move::trash_source(&isolated)
+        crate::commands::file::delete_move::trash_source(&isolated).map(|()| None)
     })
     .await?;
+    if let Some(reason) = recheck {
+        if let Some(row) = load(app, &key.to_string()).await? {
+            settle(app, &row, &auth)
+                .await
+                .map_err(|error| format!("{reason}. {error}"))?;
+        }
+        return Err(reason);
+    }
     sqlx::query("UPDATE duplicate_source_disposals SET phase = 'handed-off', platform_receipt = 'accepted' WHERE operation = ?")
         .bind(key.to_string()).execute(&app.pool).await.map_err(error)?;
     if let Some(row) = load(app, &key.to_string()).await? {
         let _ = settle(app, &row, &auth).await?;
     }
     Ok(())
+}
+
+fn verify_previous(books: &[(CatalogConflict, PathBuf)]) -> Result<(), String> {
+    for (book, path) in books {
+        let readable = || {
+            let mut file = disk::open(&path.canonicalize()?)?;
+            if !file.metadata()?.is_file() {
+                return Err(io::Error::other("expected a regular file"));
+            }
+            file.read(&mut [0; 1])?;
+            Ok(())
+        };
+        readable().map_err(|error| unverified_book(book, error))?;
+    }
+    Ok(())
+}
+
+fn unverified_book(book: &CatalogConflict, reason: impl std::fmt::Display) -> String {
+    format!(
+        "Cannot verify book #{} ({}) at {}: {reason}. Review the duplicate again",
+        book.id, book.display_name, book.path
+    )
 }
 
 async fn load(app: &ServiceState, key: &str) -> Result<Option<Disposal>, String> {

@@ -1,9 +1,18 @@
 use super::*;
 use crate::commands::file::create_replace::{file_create, file_get};
 
-#[tokio::test]
-async fn duplicate_disposal_hands_off_only_the_incoming_source() {
-    let mut fixture = Fixture::new().await;
+struct DuplicateSources {
+    batch: BatchId,
+    item: ItemId,
+    confirmation: super::super::actions::DuplicateConfirmation,
+    source: PathBuf,
+    disposed: PathBuf,
+    existing: Vec<(i64, String, &'static [u8])>,
+}
+
+const INCOMING: &[u8] = b"Only this source may be disposed";
+
+async fn confirmed_duplicate(fixture: &mut Fixture) -> DuplicateSources {
     let category = fixture.category("Books", "novel").await;
     let mut existing = Vec::new();
     for (name, bytes) in [
@@ -31,7 +40,7 @@ async fn duplicate_disposal_hands_off_only_the_incoming_source() {
         existing.push((book.id, path, bytes));
     }
 
-    let source = fixture.write("Incoming.txt", b"Only this source may be disposed");
+    let source = fixture.write("Incoming.txt", INCOMING);
     let batch = fixture.add(category, vec![source.clone()]).await;
     let view = fixture.finished(batch, 1).await;
     let item = view.items[0].attempt.item;
@@ -51,32 +60,104 @@ async fn duplicate_disposal_hands_off_only_the_incoming_source() {
     let fixture_root = fixture.root.path().canonicalize().unwrap();
     *fixture.app.test_platform_disposal.lock().unwrap() = Some(Arc::new(move |isolated| {
         assert!(isolated.starts_with(&fixture_root));
-        assert_eq!(
-            fs::read(isolated).unwrap(),
-            b"Only this source may be disposed"
-        );
+        assert_eq!(fs::read(isolated).unwrap(), INCOMING);
         fs::rename(isolated, &received).map_err(|error| error.to_string())
     }));
-    let confirmed = fixture
+    let confirmation = fixture
         .imports
         .prepare_duplicate(batch, item, conflicts[0].id)
         .await
         .unwrap();
+    let selected = conflicts[0].id;
+    existing.sort_by_key(|(id, _, _)| *id != selected);
+    DuplicateSources {
+        batch,
+        item,
+        confirmation,
+        source,
+        disposed,
+        existing,
+    }
+}
+
+#[tokio::test]
+async fn duplicate_disposal_hands_off_only_the_incoming_source() {
+    let mut fixture = Fixture::new().await;
+    let DuplicateSources {
+        batch,
+        confirmation,
+        source,
+        disposed,
+        existing,
+        ..
+    } = confirmed_duplicate(&mut fixture).await;
     assert!(source.is_file());
     fixture
         .imports
-        .action(batch, BatchAction::TrashDuplicateSource(confirmed))
+        .action(batch, BatchAction::TrashDuplicateSource(confirmation))
         .await
         .unwrap();
     assert!(!source.exists());
-    assert_eq!(
-        fs::read(disposed).unwrap(),
-        b"Only this source may be disposed"
-    );
+    assert_eq!(fs::read(disposed).unwrap(), INCOMING);
     assert_eq!(catalog_count(&fixture.app).await, 2);
     for (id, path, bytes) in existing {
         assert_eq!(file_get(fixture.app.clone(), id).await.unwrap().path, path);
         assert_eq!(fs::read(path).unwrap(), bytes);
+    }
+}
+
+#[tokio::test]
+async fn duplicate_disposal_rechecks_all_confirmed_books_for_readability() {
+    for missing in [1, 2] {
+        let mut fixture = Fixture::new().await;
+        let DuplicateSources {
+            batch,
+            item,
+            confirmation,
+            source,
+            disposed,
+            existing,
+        } = confirmed_duplicate(&mut fixture).await;
+        let mut held = Vec::new();
+        // In the first run the selected book is still readable, but the other
+        // book's record now points to a directory. In the second both are gone.
+        for (id, path, bytes) in existing.iter().rev().take(missing) {
+            assert_eq!(fs::read(path).unwrap(), *bytes);
+            let aside = fixture.root.path().join(format!("saved-{id}.txt"));
+            fs::rename(path, &aside).unwrap();
+            if missing == 1 {
+                fs::create_dir(path).unwrap();
+            }
+            held.push((path, aside));
+        }
+
+        let result = fixture
+            .imports
+            .action(batch, BatchAction::TrashDuplicateSource(confirmation))
+            .await;
+        let reason = result.expect_err("a confirmed book has become unreadable");
+        assert!(reason.contains("Review the duplicate again"), "{reason}");
+        let view = fixture.imports.snapshot(batch).unwrap();
+        let row = view
+            .items
+            .iter()
+            .find(|row| row.attempt.item == item)
+            .unwrap();
+        assert_eq!(row.state, AnalysisState::Review);
+        assert_eq!(row.issue.as_deref(), Some(reason.as_str()));
+        assert_eq!(fs::read(&source).unwrap(), INCOMING);
+        assert!(!disposed.exists());
+        assert_eq!(catalog_count(&fixture.app).await, 2);
+        for (path, aside) in held {
+            if missing == 1 {
+                fs::remove_dir(path).unwrap();
+            }
+            fs::rename(aside, path).unwrap();
+        }
+        for (id, path, bytes) in existing {
+            assert_eq!(file_get(fixture.app.clone(), id).await.unwrap().path, path);
+            assert_eq!(fs::read(path).unwrap(), bytes);
+        }
     }
 }
 

@@ -251,7 +251,9 @@ pub(super) async fn checkpoint(phase: &str, app: &ServiceState, path: Option<&Pa
     let isolated_directory = requested.as_deref() == Some("isolated-dir")
         && phase == "isolated"
         && path.is_some_and(Path::is_dir);
-    if requested.as_deref() != Some(phase) && !isolated_directory {
+    let recheck_duplicate = requested.as_deref() == Some("duplicate-before-trash")
+        && phase == "duplicate-isolated";
+    if requested.as_deref() != Some(phase) && !isolated_directory && !recheck_duplicate {
         return;
     }
     let marker = app.config_dir.join("marker");
@@ -281,11 +283,16 @@ async fn import_interruption_child() {
     let category = make_category(&app, &schema).await;
     let target = target(&app, category).await.unwrap();
     let original = legacy_source(&target, source).await.unwrap();
-    if phase == "duplicate-isolated" {
+    if matches!(phase.as_str(), "duplicate-isolated" | "duplicate-before-trash") {
         let old = prior_book(&app, category, original.path()).await;
         *app.test_platform_disposal.lock().unwrap() = Some(std::sync::Arc::new(|_| panic!("child must stop before platform handoff")));
         let review = duplicate_review(&app, target, original, old).await;
-        dispose_duplicate(&app, review).await.unwrap();
+        let result = dispose_duplicate(&app, review).await;
+        if phase == "duplicate-before-trash" {
+            assert!(result.unwrap_err().contains("Review the duplicate again"));
+        } else {
+            result.unwrap();
+        }
         return;
     }
     if phase == "replacement-recorded" {
@@ -664,8 +671,9 @@ async fn prior_book(app: &Library, category: i64, source: &Path) -> i64 {
 async fn duplicate_review(app: &Library, target: ImportTarget, source: SourceCandidate, old: i64) -> DuplicateReview {
     let mut tx = app.pool.begin().await.unwrap();
     let version = replacement_version(&mut tx, old).await.unwrap();
+    let conflicts = CatalogTitles::load(&mut tx, target.category_id).await.unwrap().conflicts("Atlas");
     tx.commit().await.unwrap();
-    DuplicateReview { title: "Atlas".into(), old, digest: version.edit, source, target }
+    DuplicateReview { title: "Atlas".into(), old, digest: version.edit, conflicts, source, target }
 }
 
 #[tokio::test]
@@ -701,6 +709,35 @@ async fn duplicate_disposal_reopens_without_handing_off_the_source() {
         assert_eq!(ids.len(), 1);
         assert_book(&app, ids[0], &fixture.storage.join("shelf/Atlas.txt"), b"The previous curated book").await;
     }
+}
+
+#[tokio::test]
+async fn duplicate_disposal_restores_source_if_the_old_book_goes_missing_after_isolation() {
+    let fixture = Fixture::new("Atlas.txt");
+    fs::write(&fixture.source, BODY).unwrap();
+    let mut child = fixture.child("duplicate-before-trash", "novel", false, Uuid::new_v4());
+    let isolated = fixture.wait_for_stage(&mut child).await;
+    let old = fixture.storage.join("shelf/Atlas.txt");
+    let held = fixture.storage.join("held.txt");
+    fs::rename(&old, &held).unwrap();
+    fs::write(fixture.profile.join("resume"), b"").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        if let Some(status) = child.0.try_wait().unwrap() {
+            assert!(status.success(), "{status}");
+            break;
+        }
+        assert!(Instant::now() < deadline, "disposal did not settle");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(fs::read(&fixture.source).unwrap(), BODY);
+    assert!(!isolated.exists());
+    fs::rename(held, &old).unwrap();
+    let app = fixture.open().await;
+    assert!(recover(&app, RecoveryScope::Pending).await.unwrap().is_empty());
+    let ids = file_ids(&app).await;
+    assert_eq!(ids.len(), 1);
+    assert_book(&app, ids[0], &old, b"The previous curated book").await;
 }
 
 #[tokio::test]

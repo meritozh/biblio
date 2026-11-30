@@ -99,6 +99,7 @@ impl ImportBatches {
                 title: draft.display_name.clone(),
                 old,
                 digest: version.edit,
+                conflicts,
                 source: row.source.clone(),
                 target,
             },
