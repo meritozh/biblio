@@ -179,7 +179,6 @@ pub fn move_category(name: &str, category: &str) -> Confirmation {
     }
 }
 
-#[expect(dead_code, reason = "wired by the import-review step")]
 pub fn replace(existing: &Item, incoming: &str, move_source: bool) -> Confirmation {
     let storage = match existing.stored {
         Stored::Local => " Its file in the storage folder is deleted.",
@@ -204,7 +203,6 @@ pub fn replace(existing: &Item, incoming: &str, move_source: bool) -> Confirmati
     }
 }
 
-#[expect(dead_code, reason = "wired by the import-review step")]
 pub fn import_others(count: usize, move_source: bool) -> Confirmation {
     let mut detail = "Possible duplicates stay in review.".to_owned();
     if move_source {
@@ -221,7 +219,6 @@ pub fn import_others(count: usize, move_source: bool) -> Confirmation {
     }
 }
 
-#[expect(dead_code, reason = "wired by the Settings step")]
 pub fn encrypt_legacy(count: i64) -> Confirmation {
     Confirmation {
         title: format!("Encrypt {count} remote {}?", if count == 1 { "file" } else { "files" }),
@@ -230,7 +227,6 @@ pub fn encrypt_legacy(count: i64) -> Confirmation {
     }
 }
 
-#[expect(dead_code, reason = "wired by the import-review step")]
 pub fn trash_label(name: &str, is_folder: bool) -> String {
     if is_folder {
         format!("Move folder “{name}” and everything in it to the Trash")
@@ -368,5 +364,98 @@ mod tests {
         assert_eq!(confirmation.title, "Move file to new category folder?");
         assert!(confirmation.detail.contains("“A Book”"));
         assert!(confirmation.detail.contains("folder for “New Category”"));
+    }
+
+    #[test]
+    fn replace_names_the_remote_copy_cache_and_reading_position() {
+        let existing = item(7, "Remote book", Stored::Remote { cached: true });
+        let confirmation = replace(&existing, "Incoming book", true);
+        assert_eq!(
+            confirmation.title,
+            "Replace “Remote book” with “Incoming book”?"
+        );
+        assert!(
+            confirmation
+                .detail
+                .contains("imports “Incoming book” as a new record first")
+        );
+        assert!(
+            confirmation
+                .detail
+                .contains("After that succeeds, it deletes the existing record")
+        );
+        assert!(confirmation.detail.contains("local cache"));
+        assert!(confirmation.detail.contains("reading position"));
+        assert!(
+            confirmation
+                .detail
+                .contains("Baidu Netdisk copy and all its parts are deleted")
+        );
+        assert!(
+            confirmation
+                .detail
+                .contains("incoming source is removed from its original location")
+        );
+    }
+
+    #[test]
+    fn replace_names_an_external_file_as_kept() {
+        let existing = item(7, "External book", Stored::External);
+        let confirmation = replace(&existing, "Copy", false);
+        assert_eq!(confirmation.title, "Replace “External book” with “Copy”?");
+        assert!(confirmation.detail.contains("Only the record is removed"));
+        assert!(
+            confirmation
+                .detail
+                .contains("Its file stays at its original path")
+        );
+        assert!(confirmation.detail.contains("reading position"));
+        assert!(!confirmation.detail.contains("incoming source is removed"));
+    }
+
+    #[test]
+    fn import_others_mentions_moving_sources() {
+        let confirmation = import_others(2, true);
+        assert_eq!(confirmation.title, "Import 2 remaining files?");
+        assert!(
+            confirmation
+                .detail
+                .contains("Possible duplicates stay in review")
+        );
+        assert!(
+            confirmation
+                .detail
+                .contains("sources of imported files are removed from their original locations")
+        );
+        assert!(!import_others(2, false).detail.contains("removed"));
+    }
+
+    #[test]
+    fn trash_label_names_a_folder_and_its_contents() {
+        assert_eq!(
+            trash_label("Book scans", true),
+            "Move folder “Book scans” and everything in it to the Trash"
+        );
+        assert_eq!(
+            trash_label("Book.txt", false),
+            "Move “Book.txt” to the Trash"
+        );
+    }
+
+    #[test]
+    fn encrypt_legacy_says_the_unencrypted_copy_is_deleted() {
+        let confirmation = encrypt_legacy(3);
+        assert_eq!(confirmation.title, "Encrypt 3 remote files?");
+        assert!(
+            confirmation
+                .detail
+                .contains("downloads each unencrypted remote copy")
+        );
+        assert!(confirmation.detail.contains("encrypts it on this computer"));
+        assert!(
+            confirmation
+                .detail
+                .contains("uploads it again, and deletes the old unencrypted remote copy")
+        );
     }
 }

@@ -1,4 +1,4 @@
-use crate::{app::App, ui::*};
+use crate::{app::App, consequences, ui::*};
 use biblio_core::{
     commands::{llm, remote, settings as prefs},
     database::recovery,
@@ -362,17 +362,13 @@ fn remote_form(app: App, config: &remote::RemoteConfig) -> AnyElement {
             .child(app.load(remote::remote_legacy_count(app.db()), move |n| {
                 let n = *n;
                 if n > 0 {
-                    confirm(
-                        format!("Encrypt {n} legacy remote files"),
-                        format!("Encrypt {n} legacy remote files?"),
-                        "Each file is downloaded, encrypted on this computer and uploaded again.",
-                        false,
-                        move || {
+                    button(format!("Encrypt {n} legacy remote files"), move || {
+                        consequences::ask(consequences::encrypt_legacy(n), move || {
                             app.local_job(remote::file_reencrypt_legacy(app.db()), move |n| {
                                 app.message.set(format!("Queued {n} files"))
                             })
-                        },
-                    )
+                        });
+                    })
                     .into_element()
                 } else {
                     view().into_element()

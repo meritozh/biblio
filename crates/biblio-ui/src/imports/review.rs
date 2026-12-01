@@ -1,11 +1,12 @@
-use crate::{app::App, detail, ui::*};
+use crate::{app::App, consequences, detail, ui::*};
 use base64::Engine;
 use biblio_core::{
     Library,
     commands::{
         self as api,
-        file::{self, folder_import},
+        file::{self, folder_import, listing::file_list_by_ids},
         processing::{self, FilePreparedImport},
+        settings::settings_get,
     },
 };
 use nsh_core::prelude::*;
@@ -254,7 +255,12 @@ pub(super) fn screen(app: App, item: FilePreparedImport) -> AnyElement {
             },
         ));
     }
-    let dupe = item.duplicate_of.as_ref().map(|d| d.existing_file_id);
+    let dupe = item.duplicate_of.as_ref().map(|d| {
+        (
+            d.existing_file_id,
+            consequences::trash_label(&item.file_name, item.source_is_directory),
+        )
+    });
     if let Some(d) = &item.duplicate_of {
         body = body.child(label(format!(
             "Possible duplicate · {}",
@@ -288,28 +294,49 @@ pub(super) fn screen(app: App, item: FilePreparedImport) -> AnyElement {
             move |warning| {
                 remove(app, &path);
                 app.refresh();
-                app.message
-                    .set(warning.unwrap_or_else(|| "Imported".into()));
+                let message = match warning {
+                    Some(warning) => format!("Imported · {warning}"),
+                    None => "Imported".into(),
+                };
+                app.message.set(message);
             },
         );
     };
     let mut actions = wrap()
         .gap_2()
         .child(primary("Import this file", move || commit(None)));
-    if let Some(id) = dupe {
-        actions = actions.child(confirm(
+    if let Some((id, trash_label)) = dupe {
+        actions = actions.child(control(
             "Replace existing file",
-            "Replace the existing file?",
-            "The library record keeps its place; its file is replaced by this one.",
-            true,
-            move || commit(Some(id)),
+            Variant::Danger,
+            ButtonSize::Md,
+            None,
+            move || {
+                let db = app.db();
+                let incoming = name.get_untracked();
+                app.local_job(
+                    async move {
+                        let rows = file_list_by_ids(db.clone(), vec![id]).await?;
+                        let existing =
+                            consequences::Item::from(rows.first().ok_or("File not found")?);
+                        let incoming = if incoming.trim().is_empty() {
+                            &existing.name
+                        } else {
+                            &incoming
+                        };
+                        let move_source = moves_import_sources(db).await?;
+                        Ok(consequences::replace(&existing, incoming, move_source))
+                    },
+                    move |confirmation| consequences::ask(confirmation, move || commit(Some(id))),
+                );
+            },
         ));
         let source = path.clone();
-        actions = actions.child(confirm(
-            "Move incoming source to Trash",
-            "Move the incoming file to the Trash?",
-            "It is not imported; the copy already in the library stays.",
-            true,
+        actions = actions.child(control(
+            trash_label,
+            Variant::Danger,
+            ButtonSize::Md,
+            None,
             move || {
                 let db = app.db();
                 let p = source.clone();
@@ -349,77 +376,91 @@ pub(super) fn screen(app: App, item: FilePreparedImport) -> AnyElement {
         move || app.pending.with(Vec::len) > 1,
         move || {
             let keep = keep.clone();
-            confirm(
-                "Import other non-duplicate files as analyzed",
-                "Import the other analyzed files as they are?",
-                "Files that may be duplicates stay for review.",
-                false,
-                move || {
-                    let mut other = app.pending.get_untracked();
-                    let mut counts = std::collections::HashMap::new();
-                    for p in &other {
-                        *counts
-                            .entry((p.category_id, p.display_name.trim().to_lowercase()))
-                            .or_insert(0) += 1;
-                    }
-                    other.retain(|p| {
-                        p.path != keep
-                            && p.duplicate_of.is_none()
-                            && counts[&(p.category_id, p.display_name.trim().to_lowercase())] == 1
-                    });
-                    let other = app.roots.with(|r| {
-                        other
-                            .into_iter()
-                            .map(|p| {
-                                let root = r.get(&p.path).cloned();
-                                (p, root)
-                            })
-                            .collect::<Vec<_>>()
-                    });
-                    let db = app.db();
-                    app.job(
-                        async move {
-                            let mut complete = Vec::new();
-                            let mut issues = Vec::new();
-                            for (p, root) in other {
-                                let path = p.path.clone();
-                                let authors = p.unresolved_author_names.join("\n");
-                                match commit_review(
-                                    db.clone(),
-                                    p,
-                                    None,
-                                    String::new(),
-                                    authors,
-                                    CoverChoice::Staged,
-                                    root,
-                                )
-                                .await
-                                {
-                                    Ok(note) => {
-                                        complete.push(path);
-                                        issues.extend(note);
-                                    }
-                                    Err(e) => issues.push(format!("{path} · {e}")),
-                                }
-                            }
-                            Ok((complete, issues))
-                        },
-                        move |(complete, issues)| {
-                            let count = complete.len();
-                            for p in complete {
-                                remove(app, &p);
-                            }
-                            app.refresh();
-                            app.message
-                                .set(format!("{count} imported {}", issues.join("\n")));
-                        },
-                    );
-                },
-            )
+            button("Import other non-duplicate files as analyzed", move || {
+                import_others(app, &keep)
+            })
         },
     ))
     .into_element()
 }
+
+async fn moves_import_sources(db: Library) -> Result<bool, String> {
+    Ok(settings_get(db, "import_mode".into()).await?.as_deref() != Some("copy"))
+}
+
+fn import_others(app: App, keep: &str) {
+    let mut other = app.pending.get_untracked();
+    let mut counts = std::collections::HashMap::new();
+    for p in &other {
+        *counts
+            .entry((p.category_id, p.display_name.trim().to_lowercase()))
+            .or_insert(0) += 1;
+    }
+    other.retain(|p| {
+        p.path != keep
+            && p.duplicate_of.is_none()
+            && counts[&(p.category_id, p.display_name.trim().to_lowercase())] == 1
+    });
+    if other.is_empty() {
+        app.message
+            .set("No other non-duplicate files are ready to import.".into());
+        return;
+    }
+    let other = app.roots.with(|r| {
+        other
+            .into_iter()
+            .map(|p| {
+                let root = r.get(&p.path).cloned();
+                (p, root)
+            })
+            .collect::<Vec<_>>()
+    });
+    let db = app.db();
+    app.local_job(moves_import_sources(db.clone()), move |move_source| {
+        let confirmation = consequences::import_others(other.len(), move_source);
+        consequences::ask(confirmation, move || {
+            app.job(
+                async move {
+                    let mut complete = Vec::new();
+                    let mut issues = Vec::new();
+                    for (p, root) in other {
+                        let path = p.path.clone();
+                        let authors = p.unresolved_author_names.join("\n");
+                        match commit_review(
+                            db.clone(),
+                            p,
+                            None,
+                            String::new(),
+                            authors,
+                            CoverChoice::Staged,
+                            root,
+                        )
+                        .await
+                        {
+                            Ok(warning) => {
+                                complete.push(path);
+                                issues.extend(warning);
+                            }
+                            Err(e) => issues.push(format!("{path} · {e}")),
+                        }
+                    }
+                    Ok((complete, issues))
+                },
+                move |(complete, issues)| {
+                    let count = complete.len();
+                    for path in complete {
+                        remove(app, &path);
+                    }
+                    app.refresh();
+                    let mut summary = vec![format!("{count} imported")];
+                    summary.extend(issues);
+                    app.message.set(summary.join(" · "));
+                },
+            );
+        });
+    });
+}
+
 #[derive(Clone, PartialEq)]
 enum CoverChoice {
     Staged,
@@ -574,7 +615,10 @@ async fn commit_review(
     } else {
         None
     };
-    Ok(result.warning.or(cleanup))
+    Ok(result
+        .warning
+        .or(cleanup)
+        .map(|warning| warning.replace('\n', " · ")))
 }
 fn remove(app: App, path: &str) {
     app.roots.with(|r| r.remove(path));
