@@ -8,7 +8,7 @@ use biblio_core::commands::{
     self as api, author, cache, cover as artwork, file, metadata, remote, tag,
 };
 use nsh_core::prelude::*;
-use std::{path::Path, rc::Rc};
+use std::rc::Rc;
 
 async fn cover_uri(db: biblio_core::Library, id: i64) -> Result<Option<String>, String> {
     match artwork::cover_get(db, id).await {
@@ -336,8 +336,6 @@ fn form(app: App, file: &api::FileWithDetails) -> View {
     let progress = signal(file.progress.clone().unwrap_or_default());
     let cat = signal(file.category_id);
     let original = file.category_id;
-    let managed = file.in_storage && file.storage_kind.as_deref() != Some("remote");
-    let path = file.path.clone();
     let original_name = file.display_name.clone();
     let mut body = view()
         .gap_4()
@@ -369,10 +367,10 @@ fn form(app: App, file: &api::FileWithDetails) -> View {
                             Some(progress),
                         ));
                     };
-                    if let Some(category) = category.filter(|_| managed) {
+                    if let Some(category) = category {
                         let title = original_name.clone();
                         app.job(
-                            category_move(app.db(), path.clone(), category),
+                            file::update_favorite::file_category_move_preview(app.db(), id, category),
                             move |destination| {
                                 if let Some(destination) = destination {
                                     consequences::ask(
@@ -520,33 +518,6 @@ fn form(app: App, file: &api::FileWithDetails) -> View {
         ),
     );
     body.child(meta)
-}
-
-/// Returns the name of the category if saving would move the stored file.
-async fn category_move(
-    db: biblio_core::Library,
-    path: String,
-    category: i64,
-) -> Result<Option<String>, String> {
-    let category = api::category::category_get(db.clone(), category).await?;
-    let storage = api::settings::storage_get_path(db)
-        .await?
-        .filter(|path| !path.is_empty())
-        .ok_or("STORAGE_PATH_NOT_CONFIGURED")?;
-    let storage = Path::new(&storage);
-    let canonical_storage = storage
-        .canonicalize()
-        .map_err(|error| format!("Failed to resolve storage path: {error}"))?;
-    let folder = category
-        .folder_name
-        .unwrap_or_else(|| api::validation::sanitize_folder_name(&category.name));
-    let target = canonical_storage.join(folder);
-    let source = Path::new(&path);
-    let source = match source.strip_prefix(storage) {
-        Ok(relative) => canonical_storage.join(relative),
-        Err(_) => source.to_path_buf(),
-    };
-    Ok((source.parent() != Some(target.as_path())).then_some(category.name))
 }
 
 fn metadata_field(app: App, id: i64, key: String, initial: String, ty: String) -> AnyElement {

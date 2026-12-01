@@ -128,6 +128,49 @@ fn category_change_asks_before_moving_the_file() -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(unix)]
+#[test]
+fn category_change_keeps_a_file_already_in_the_destination_through_an_alias() -> Result<(), String> {
+    let dir = tempfile::tempdir().unwrap();
+    let library = dir.path().join("library");
+    fs::create_dir(&library).unwrap();
+    let alias = dir.path().join("alias");
+    std::os::unix::fs::symlink(&library, &alias).unwrap();
+    let config = shelf(&alias, vec!["Alias Book.epub".into()]);
+    seed(&config, |db| async move {
+        category::category_create(db, "Other shelf".into(), None, "novel".into(), None).await?;
+        Ok(())
+    });
+
+    let book = alias.join("books/other shelf/Alias Book.epub");
+    fs::rename(alias.join("books/shelf/Alias Book.epub.epub"), &book).unwrap();
+    // A library may retain an absolute catalog path through the storage alias.
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    runtime.block_on(async {
+        let options = SqliteConnectOptions::new().filename(config.join("biblio.db"));
+        let mut db = SqliteConnection::connect_with(&options).await.unwrap();
+        sqlx::query("UPDATE files SET path = ? WHERE display_name = 'Alias Book.epub'")
+            .bind(book.to_str().unwrap())
+            .execute(&mut db)
+            .await
+            .unwrap();
+    });
+
+    let mut app = window(&config);
+    grid_details(&mut app, "label:Alias Book.epub")?;
+    app.wait_for("label:Category")?;
+    app.press("label:Category")?;
+    app.press("role:option[Other shelf]")?;
+    app.on_dialog(|dialog| panic!("unexpected confirmation: {:?}", dialog.title));
+    app.press("label:Save file")?;
+    app.wait_for("Saved")?;
+    assert_eq!(
+        fs::read_to_string(book).expect("keep the existing path"),
+        "Text of Alias Book.epub"
+    );
+    Ok(())
+}
+
 #[test]
 fn bulk_clear_cache_continues_past_a_failure_and_counts_both() -> Result<(), String> {
     let dir = tempfile::tempdir().unwrap();

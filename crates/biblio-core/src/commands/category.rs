@@ -272,6 +272,7 @@ async fn rename_category_folder(
     let root = Path::new(storage_path);
     let old_path = root.join(old_folder);
     let new_path = root.join(new_folder);
+    let canonical_old_path = root.canonicalize().ok().map(|root| root.join(old_folder));
     let moved = if old_path.try_exists().map_err(|error| error.to_string())? {
         Some(UndoableMove::start(&old_path, &new_path)?)
     } else {
@@ -293,7 +294,10 @@ async fn rename_category_folder(
     .map_err(|error| error.to_string())?;
     for (file_id, path) in files {
         let path = crate::path_resolve::to_absolute("local", &path, storage_path, "");
-        let Ok(relative) = path.strip_prefix(&old_path) else {
+        let relative = path.strip_prefix(&old_path).ok().or_else(|| {
+            path.strip_prefix(canonical_old_path.as_ref()?).ok()
+        });
+        let Some(relative) = relative else {
             continue;
         };
         let new_relative = Path::new(new_folder).join(relative);
@@ -376,5 +380,70 @@ mod tests {
         assert_eq!(saved.folder_name, original.folder_name);
         assert_eq!(fs::read(folder.join("book.txt")).unwrap(), b"book contents");
         assert_eq!(fs::read_dir(target).unwrap().count(), 0);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn category_rename_updates_books_under_a_storage_alias() {
+        use crate::commands::file::create_replace::{file_create, file_get};
+
+        let profile = Profile::new().await;
+        let alias = profile.sources.join("storage-alias");
+        std::os::unix::fs::symlink(&profile.storage, &alias).unwrap();
+        settings::settings_set(
+            profile.app.clone(),
+            "storage_path".into(),
+            alias.to_str().unwrap().into(),
+        )
+        .await
+        .unwrap();
+        let category = profile.category(NOVEL).await;
+        let mut books = Vec::new();
+        for name in ["First Book", "Second Book"] {
+            let source = profile.sources.join(format!("{name}.txt"));
+            fs::write(&source, name).unwrap();
+            let book = file_create(
+                profile.app.clone(),
+                source.to_str().unwrap().into(),
+                name.into(),
+                Some(category),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+            books.push((book.id, name));
+        }
+
+        category_update(
+            profile.app.clone(),
+            category,
+            Some("Renamed".into()),
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+        for (id, name) in books {
+            let book = file_get(profile.app.clone(), id).await.unwrap();
+            let expected = profile.storage.join("renamed").join(format!("{name}.txt"));
+            assert_eq!(fs::read_to_string(&expected).unwrap(), name);
+            assert_eq!(
+                Path::new(&book.path)
+                    .canonicalize()
+                    .expect("catalog path after rename"),
+                expected.canonicalize().unwrap()
+            );
+        }
     }
 }

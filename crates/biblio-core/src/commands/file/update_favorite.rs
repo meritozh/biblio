@@ -1,5 +1,18 @@
 use super::*;
 
+/// Returns the destination category name when saving would move the local file.
+pub async fn file_category_move_preview(
+    app: Library,
+    id: i64,
+    category_id: i64,
+) -> Result<Option<String>, String> {
+    let roots = settings::load_path_roots(&app.pool).await?;
+    let mut db = app.pool.acquire().await.map_err(|error| error.to_string())?;
+    Ok(category_move(&mut db, id, category_id, &roots.storage_path)
+        .await?
+        .map(|(_, _, name)| name))
+}
+
 pub async fn file_update(
     app: Library,
     id: i64,
@@ -52,11 +65,30 @@ async fn move_to_category(
     category_id: i64,
     storage_path: &str,
 ) -> Result<Option<UndoableMove>, String> {
+    let Some((source, target_folder, _)) = category_move(tx, id, category_id, storage_path).await?
+    else {
+        return Ok(None);
+    };
+    let filename = source.file_name().ok_or("Invalid filename")?;
+    fs::create_dir_all(&target_folder).map_err(|error| format!("Failed to create folder: {error}"))?;
+    let target = get_unique_destination(&target_folder.join(filename));
+    storage_files::move_stored_file(tx, id, &source, &target, storage_path)
+        .await
+        .map(Some)
+}
+
+async fn category_move(
+    db: &mut sqlx::SqliteConnection,
+    id: i64,
+    category_id: i64,
+    storage_path: &str,
+) -> Result<Option<(PathBuf, PathBuf, String)>, String> {
     let file: Option<(String, bool, Option<i64>)> = sqlx::query_as(
-        "SELECT path, in_storage, category_id FROM files WHERE id = ?",
+        "SELECT path, in_storage AND COALESCE(storage_kind, 'local') <> 'remote', category_id
+         FROM files WHERE id = ?",
     )
     .bind(id)
-    .fetch_optional(&mut **tx)
+    .fetch_optional(&mut *db)
     .await
     .map_err(|error| error.to_string())?;
     let Some((stored_path, in_storage, current_category)) = file else {
@@ -69,7 +101,7 @@ async fn move_to_category(
     let (folder, name): (Option<String>, String) =
         sqlx::query_as("SELECT folder_name, name FROM categories WHERE id = ?")
             .bind(category_id)
-            .fetch_optional(&mut **tx)
+            .fetch_optional(db)
             .await
             .map_err(|error| error.to_string())?
             .ok_or("CATEGORY_NOT_FOUND")?;
@@ -80,23 +112,21 @@ async fn move_to_category(
     if storage_path.is_empty() {
         return Err("STORAGE_PATH_NOT_CONFIGURED".into());
     }
-    let storage = PathBuf::from(storage_path)
+    let root = std::path::Path::new(storage_path);
+    let storage = root
         .canonicalize()
         .map_err(|error| format!("Failed to resolve storage path: {error}"))?;
-    let storage_path = storage.to_string_lossy();
     let folder = folder.unwrap_or_else(|| sanitize_folder_name(&name));
-    let target_folder = storage.join(folder);
-    let source = crate::path_resolve::to_absolute("local", &stored_path, &storage_path, "");
-    if source.parent() == Some(target_folder.as_path()) {
+    let source = crate::path_resolve::to_absolute("local", &stored_path, storage_path, "");
+    let source_folder = source
+        .parent()
+        .ok_or("Invalid filename")?
+        .canonicalize()
+        .map_err(|error| format!("Failed to resolve source folder: {error}"))?;
+    if !source_folder.starts_with(&storage) || source_folder == storage.join(&folder) {
         return Ok(None);
     }
-
-    let filename = source.file_name().ok_or("Invalid filename")?;
-    fs::create_dir_all(&target_folder).map_err(|error| format!("Failed to create folder: {error}"))?;
-    let target = get_unique_destination(&target_folder.join(filename));
-    storage_files::move_stored_file(tx, id, &source, &target, &storage_path)
-        .await
-        .map(Some)
+    Ok(Some((source, root.join(folder), name)))
 }
 
 #[derive(Serialize)]
