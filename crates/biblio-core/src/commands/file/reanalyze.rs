@@ -39,13 +39,8 @@ pub async fn file_count_novels_missing_tags(app: Library) -> Result<i64, String>
 
 /// Find novel-schema files that have zero `file_tags` rows, run them
 /// through the import-time LLM content-extraction pipeline, and apply the
-/// returned tags + category. Used by `/cleanup`'s Debug actions.
-///
-/// Re-uses `extract_content_metadata` / `sample_text_content` so the
-/// behavior matches what the import flow does for fresh files. Tags the
-/// LLM proposes that don't exist yet are created on the spot (same
-/// validation path as `tag_create`); category names that don't match any
-/// existing category are ignored (the file's current category stays).
+/// returned tags. Used by `/cleanup`'s Debug actions.
+/// Tags proposed by the LLM are created if they don't already exist.
 ///
 /// Per-file failures are collected into the `errors` list and don't stop
 /// the run. The whole thing is one blocking IPC; live progress is a v2.
@@ -64,12 +59,10 @@ pub async fn file_reanalyze_missing_tags(app: Library) -> Result<ReanalyzeRespon
         path: String,
         local_cache_path: Option<String>,
         storage_kind: Option<String>,
-        category_id: Option<i64>,
     }
 
     let candidates: Vec<Candidate> = sqlx::query_as(
-        "SELECT f.id, f.display_name, f.path, f.local_cache_path,
-                f.storage_kind, f.category_id
+        "SELECT f.id, f.display_name, f.path, f.local_cache_path, f.storage_kind
          FROM files f
          JOIN categories c ON c.id = f.category_id
          WHERE c.schema_slug = 'novel'
@@ -90,13 +83,11 @@ pub async fn file_reanalyze_missing_tags(app: Library) -> Result<ReanalyzeRespon
         });
     }
 
-    // Pre-load categories + tags once. The LLM gets the name lists in its
-    // prompt; we use the ids to resolve its string output back to rows.
-    let categories: Vec<(i64, String)> = sqlx::query_as("SELECT id, name FROM categories")
+    // Load category and tag names for the prompt and tag IDs for linking files.
+    let category_names: Vec<String> = sqlx::query_scalar("SELECT name FROM categories")
         .fetch_all(&pool)
         .await
         .map_err(|e| e.to_string())?;
-    let category_names: Vec<String> = categories.iter().map(|(_, n)| n.clone()).collect();
     let mut existing_tags: Vec<(i64, String)> = sqlx::query_as("SELECT id, name FROM tags")
         .fetch_all(&pool)
         .await
@@ -217,23 +208,6 @@ pub async fn file_reanalyze_missing_tags(app: Library) -> Result<ReanalyzeRespon
                 continue;
             }
         };
-
-        // Apply category — only if the LLM picked one that maps to an
-        // existing row and it's different from the file's current. Move
-        // via the existing primitive so the disk move happens too.
-        if let Some(new_cat_name) = meta.category.as_deref() {
-            if let Some((new_cat_id, _)) = categories.iter().find(|(_, n)| n == new_cat_name) {
-                if Some(*new_cat_id) != c.category_id {
-                    if let Err(e) = file_move_category(app.clone(), c.id, Some(*new_cat_id)).await {
-                        errors.push(ReanalyzeError {
-                            file_id: c.id,
-                            display_name: c.display_name.clone(),
-                            message: format!("category move failed: {e}"),
-                        });
-                    }
-                }
-            }
-        }
 
         // Apply tags — resolve names to ids, creating any unknown ones
         // via INSERT OR IGNORE so a race with a concurrent insert (e.g.

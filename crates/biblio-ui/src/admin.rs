@@ -319,7 +319,9 @@ fn cleanup_tools(app: App) -> AnyElement {
                 view()
                     .child(setting(
                         "Missing tags",
-                        Some("Run analysis again on novels that have no tags."),
+                        Some(
+                            "Run analysis again on novels that have no tags. It adds tags and never changes a category.",
+                        ),
                         button(format!("Analyze {n} novels missing tags"), move || {
                             app.local_job(
                                 file::reanalyze::file_reanalyze_missing_tags(app.db()),
