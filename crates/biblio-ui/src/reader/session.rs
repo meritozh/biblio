@@ -484,6 +484,13 @@ impl ReaderSession {
                                 .on_submit(move |_: &str| search(Direction::Next))
                                 .flex_1(),
                         )
+                        .child(
+                            text(move || self.find_status.get())
+                                .text_size(px(12.))
+                                .text_color(secondary)
+                                .max_w(move || px(window().width.0 * 0.25))
+                                .number_of_lines(1),
+                        )
                         .child(icon_button(
                             "Previous match",
                             Icon::ArrowUp,
@@ -501,13 +508,7 @@ impl ReaderSession {
                             query.set(String::new());
                             self.find(String::new(), Direction::Next);
                         }))
-                        .child(
-                            text(move || self.find_status.get())
-                                .text_size(px(12.))
-                                .text_color(secondary)
-                                .max_w(move || px(window().width.0 * 0.25))
-                                .number_of_lines(1),
-                        )
+
                 },
             ))
             .child(when(
