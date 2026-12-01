@@ -248,14 +248,12 @@ fn finish_folder_zip(
 /// A rename inside the storage folder that is undone when dropped, unless
 /// `keep` is called. Works for files and directories.
 #[must_use]
-#[cfg_attr(not(test), expect(dead_code, reason = "Callers migrate in step 7"))]
 pub(crate) struct UndoableMove {
     from: PathBuf,
     to: PathBuf,
     kept: bool,
 }
 
-#[cfg_attr(not(test), expect(dead_code, reason = "Callers migrate in step 7"))]
 impl UndoableMove {
     /// Renames `from` to `to`, returning `TARGET_EXISTS` if `to` exists.
     pub(crate) fn start(from: &Path, to: &Path) -> Result<Self, String> {
@@ -297,37 +295,24 @@ impl Drop for UndoableMove {
     }
 }
 
-/// Move a file, handling cross-drive moves
-/// Returns the final destination path
-pub(super) fn move_file(
-    source: &std::path::Path,
-    dest: &std::path::Path,
-) -> Result<PathBuf, String> {
-    let final_dest = get_unique_destination(dest);
-
-    // Try rename first (fast, same filesystem)
-    if fs::rename(source, &final_dest).is_ok() {
-        return Ok(final_dest);
-    }
-
-    // Fall back to copy + delete (cross-drive)
-    fs::copy(source, &final_dest).map_err(|e| {
-        // Map common filesystem errors to user-friendly codes
-        let err_str = e.to_string().to_lowercase();
-        if err_str.contains("permission denied") {
-            "PERMISSION_DENIED".to_string()
-        } else if err_str.contains("disk full") || err_str.contains("no space") {
-            "DISK_FULL".to_string()
-        } else if err_str.contains("being used") || err_str.contains("locked") {
-            "FILE_LOCKED".to_string()
-        } else {
-            format!("Failed to copy file: {}", e)
-        }
-    })?;
-
-    fs::remove_file(source).map_err(|e| format!("Failed to remove original: {}", e))?;
-
-    Ok(final_dest)
+/// Stages a file move and updates its catalog path within the caller's transaction.
+pub(super) async fn move_stored_file(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    id: i64,
+    from: &Path,
+    to: &Path,
+    storage_path: &str,
+) -> Result<UndoableMove, String> {
+    let moved = UndoableMove::start(from, to)?;
+    let stored_path =
+        crate::path_resolve::to_relative_local(&moved.to().to_string_lossy(), storage_path);
+    sqlx::query("UPDATE files SET path = ? WHERE id = ?")
+        .bind(stored_path)
+        .bind(id)
+        .execute(&mut **tx)
+        .await
+        .map_err(|error| error.to_string())?;
+    Ok(moved)
 }
 
 #[cfg(test)]

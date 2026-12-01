@@ -420,97 +420,69 @@ pub async fn file_create(
     })
 }
 
-/// Rename a file on disk to match current metadata, updating DB atomically.
-/// Only renames .txt files. No-op for other extensions.
-/// Uses a transaction: DB update first, then fs rename; rollback on rename failure.
+/// Rename a stored TXT file to match its metadata and commit its new path.
 pub async fn rename_file_to_match_metadata(
     pool: &sqlx::SqlitePool,
     file_id: i64,
 ) -> Result<(), String> {
-    let file_info: Option<(String, String, Option<String>, String)> = sqlx::query_as(
-        "SELECT path, display_name, progress, COALESCE(storage_kind, 'local') FROM files WHERE id = ?"
+    let roots = crate::commands::settings::load_path_roots(pool).await?;
+    let mut tx = pool.begin().await.map_err(|error| error.to_string())?;
+    let renamed = rename_stored_text(&mut tx, file_id, &roots.storage_path).await?;
+    tx.commit().await.map_err(|error| error.to_string())?;
+    if let Some(renamed) = renamed {
+        renamed.keep();
+    }
+    Ok(())
+}
+
+pub(super) async fn rename_stored_text(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    file_id: i64,
+    storage_path: &str,
+) -> Result<Option<UndoableMove>, String> {
+    let file: Option<(String, String, Option<String>)> = sqlx::query_as(
+        "SELECT path, display_name, progress FROM files
+         WHERE id = ? AND in_storage = 1 AND COALESCE(storage_kind, 'local') = 'local'",
     )
     .bind(file_id)
-    .fetch_optional(pool)
+    .fetch_optional(&mut **tx)
     .await
-    .map_err(|e| e.to_string())?;
-
-    let Some((stored_path, display_name, progress, storage_kind)) = file_info else {
-        return Ok(());
+    .map_err(|error| error.to_string())?;
+    let Some((stored_path, display_name, progress)) = file else {
+        return Ok(None);
     };
 
-    // The stored path is relative to storage_path (post-v11). Resolve to
-    // an absolute path for the on-disk rename, then strip the prefix
-    // again on the way back into the DB.
-    let roots = crate::commands::settings::load_path_roots(pool).await?;
-    let current_path = crate::path_resolve::to_absolute(
-        &storage_kind,
-        &stored_path,
-        &roots.storage_path,
-        &roots.app_root,
-    );
-
-    let ext_lower = current_path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|e| e.to_lowercase());
-
-    // Only rename text files
-    if !matches!(ext_lower.as_deref(), Some("txt")) {
-        return Ok(());
+    let current_path = crate::path_resolve::to_absolute("local", &stored_path, storage_path, "");
+    let ext = current_path.extension().and_then(|ext| ext.to_str());
+    if !ext.is_some_and(|ext| ext.eq_ignore_ascii_case("txt")) {
+        return Ok(None);
     }
-    let ext_with_dot = ext_lower
-        .as_ref()
-        .map(|e| format!(".{}", e))
-        .unwrap_or_default();
+    let Some(parent) = current_path.parent() else {
+        return Ok(None);
+    };
 
-    let author_rows: Vec<(String,)> = sqlx::query_as(
-        "SELECT a.name FROM authors a JOIN file_authors fa ON a.id = fa.author_id WHERE fa.file_id = ?"
+    let author_names: Vec<String> = sqlx::query_scalar(
+        "SELECT a.name FROM authors a JOIN file_authors fa ON a.id = fa.author_id WHERE fa.file_id = ?",
     )
     .bind(file_id)
-    .fetch_all(pool)
+    .fetch_all(&mut **tx)
     .await
-    .unwrap_or_default();
-    let author_names_vec: Vec<String> = author_rows.into_iter().map(|(n,)| n).collect();
-
-    let clean = build_novel_filename(
+    .map_err(|error| error.to_string())?;
+    let filename = sanitize_filename(&build_novel_filename(
         &display_name,
         progress.as_deref(),
-        &author_names_vec,
-        &ext_with_dot,
-    );
-    let sanitized = sanitize_filename(&clean);
-
-    let Some(parent) = current_path.parent() else {
-        return Ok(());
-    };
-
-    let new_path = get_unique_destination(&parent.join(&sanitized));
-    if new_path == current_path {
-        return Ok(());
+        &author_names,
+        ".txt",
+    ));
+    let target = parent.join(filename);
+    if target == current_path {
+        return Ok(None);
     }
-    let new_path_str = new_path.to_string_lossy().to_string();
-    let new_stored = crate::path_resolve::to_relative_local(&new_path_str, &roots.storage_path);
 
-    // Transaction: update DB first, then rename file
-    let mut tx = pool.begin().await.map_err(|e| e.to_string())?;
-    sqlx::query("UPDATE files SET path = ? WHERE id = ?")
-        .bind(&new_stored)
-        .bind(file_id)
-        .execute(&mut *tx)
+    let target = get_unique_destination(&target);
+    storage_files::move_stored_file(tx, file_id, &current_path, &target, storage_path)
         .await
-        .map_err(|e| e.to_string())?;
-
-    match fs::rename(&current_path, &new_path) {
-        Ok(_) => {
-            tx.commit().await.map_err(|e| e.to_string())?;
-            Ok(())
-        }
-        Err(e) => {
-            let _ = tx.rollback().await;
-            Err(format!("Failed to rename file: {}", e))
-        }
-    }
+        .map(Some)
 }
 
 #[derive(Serialize)]
@@ -519,110 +491,6 @@ pub struct FileCreateResponse {
     pub source_disposed: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub warning: Option<String>,
-}
-
-/// Physically move a file into the target category's folder and update
-/// `files.path`. No category-equality or in_storage guards — the caller
-/// decides whether the move should be attempted. Returns `Ok(true)` when
-/// the file was actually moved, `Ok(false)` when it was already in the
-/// destination folder.
-async fn relocate_file_to_category_folder(
-    pool: &sqlx::SqlitePool,
-    file_id: i64,
-    stored_path: &str,
-    target_category_id: i64,
-) -> Result<bool, String> {
-    let storage_row: Option<(String,)> =
-        sqlx::query_as("SELECT value FROM app_settings WHERE key = 'storage_path'")
-            .fetch_optional(pool)
-            .await
-            .map_err(|e| e.to_string())?;
-
-    let storage_path = match storage_row {
-        Some((p,)) if !p.is_empty() => PathBuf::from(&p),
-        _ => return Err("STORAGE_PATH_NOT_CONFIGURED".to_string()),
-    };
-    let storage_canonical = storage_path
-        .canonicalize()
-        .map_err(|e| format!("Failed to resolve storage path: {}", e))?;
-    let storage_canonical_str = storage_canonical.to_string_lossy().to_string();
-
-    let cat_row: Option<(Option<String>, String)> =
-        sqlx::query_as("SELECT folder_name, name FROM categories WHERE id = ?")
-            .bind(target_category_id)
-            .fetch_optional(pool)
-            .await
-            .map_err(|e| e.to_string())?;
-    let folder_name = match cat_row {
-        Some((Some(folder), _)) => folder,
-        Some((None, name)) => sanitize_folder_name(&name),
-        None => return Err("CATEGORY_NOT_FOUND".to_string()),
-    };
-
-    let dest_folder = storage_canonical.join(&folder_name);
-    if !dest_folder.exists() {
-        fs::create_dir_all(&dest_folder).map_err(|e| format!("Failed to create folder: {}", e))?;
-    }
-
-    // Caller passes the stored (relative) path. Resolve to an absolute
-    // filesystem path for the on-disk operations; the relativizer at the
-    // bottom strips the prefix again before UPDATE.
-    let current_pb =
-        crate::path_resolve::to_absolute("local", stored_path, &storage_canonical_str, "");
-    if let Some(parent) = current_pb.parent() {
-        if parent == dest_folder {
-            return Ok(false);
-        }
-    }
-
-    let filename = current_pb
-        .file_name()
-        .and_then(|n| n.to_str())
-        .ok_or("Invalid filename")?;
-
-    let dest_path = dest_folder.join(filename);
-    let final_path = move_file(&current_pb, &dest_path)?;
-    let final_path_str = final_path.to_string_lossy().to_string();
-    let new_stored =
-        crate::path_resolve::to_relative_local(&final_path_str, &storage_canonical_str);
-
-    sqlx::query("UPDATE files SET path = ? WHERE id = ?")
-        .bind(&new_stored)
-        .bind(file_id)
-        .execute(pool)
-        .await
-        .map_err(|e| e.to_string())?;
-
-    Ok(true)
-}
-
-/// Move a file to the folder of a different category when category_id changes.
-/// Updates files.path in the DB to match. No-op when the file isn't in storage,
-/// the category hasn't actually changed, or the file is already in the target
-/// folder. Caller is responsible for updating files.category_id.
-pub(super) async fn move_file_to_category_folder(
-    pool: &sqlx::SqlitePool,
-    file_id: i64,
-    new_category_id: Option<i64>,
-) -> Result<(), String> {
-    let file_info: Option<(String, bool, Option<i64>)> =
-        sqlx::query_as("SELECT path, in_storage, category_id FROM files WHERE id = ?")
-            .bind(file_id)
-            .fetch_optional(pool)
-            .await
-            .map_err(|e| e.to_string())?;
-
-    let Some((current_path, in_storage, current_category)) = file_info else {
-        return Ok(());
-    };
-
-    if !in_storage || current_category == new_category_id {
-        return Ok(());
-    }
-
-    let cat_id = new_category_id.ok_or_else(|| "CATEGORY_REQUIRED".to_string())?;
-    relocate_file_to_category_folder(pool, file_id, &current_path, cat_id).await?;
-    Ok(())
 }
 
 #[cfg(test)]

@@ -1,7 +1,9 @@
 use crate::Library;
 use crate::commands::*;
+use crate::commands::file::UndoableMove;
 use crate::commands::schemas::schema_exists;
 use crate::commands::validation::{sanitize_folder_name, validate_category_name};
+use std::path::Path;
 
 pub async fn category_list(app: Library) -> Result<Vec<Category>, String> {
     let pool = app.pool.clone();
@@ -118,7 +120,10 @@ fn normalize_view_config(raw: Option<String>) -> Result<Option<String>, String> 
     }
 }
 
-async fn get_unique_folder_name(pool: &sqlx::SqlitePool, base: &str) -> Result<String, String> {
+async fn get_unique_folder_name<'e>(
+    executor: impl sqlx::SqliteExecutor<'e>,
+    base: &str,
+) -> Result<String, String> {
     // Escape LIKE wildcards (`_`, `%`) and the escape char itself so a
     // `base` containing them matches literally rather than as a pattern.
     let escaped = base
@@ -129,7 +134,7 @@ async fn get_unique_folder_name(pool: &sqlx::SqlitePool, base: &str) -> Result<S
         "SELECT folder_name FROM categories WHERE folder_name LIKE ? ESCAPE '\\'"
     )
     .bind(format!("{}%", escaped))
-    .fetch_all(pool)
+    .fetch_all(executor)
     .await
     .map_err(|e| e.to_string())?;
 
@@ -157,144 +162,219 @@ pub async fn category_update(
     view_config: Option<String>,
     clear_view_config: Option<bool>,
 ) -> Result<CategoryUpdateResponse, String> {
-    let pool = app.pool.clone();
+    let pool = &app.pool;
+    let name = name.as_deref().map(validate_category_name).transpose()?;
+    let schema_slug = if let Some(slug) = schema_slug {
+        if !schema_exists(pool, &slug).await? {
+            return Err("INVALID_SCHEMA_SLUG".into());
+        }
+        Some(slug.trim().to_ascii_lowercase())
+    } else {
+        None
+    };
 
-    if let Some(n) = name {
-        let validated_name = validate_category_name(&n)?;
+    // An omitted config keeps the current value. An explicit clear or a
+    // blank config replaces it with NULL.
+    let view_config = if clear_view_config.unwrap_or(false) {
+        Some(None)
+    } else {
+        view_config
+            .map(|raw| normalize_view_config(Some(raw)))
+            .transpose()?
+    };
 
-        // Check if name is actually changing
-        let current: (String, Option<String>) = sqlx::query_as(
-            "SELECT name, folder_name FROM categories WHERE id = ?"
-        )
-        .bind(id)
-        .fetch_one(&pool)
-        .await
-        .map_err(|e| e.to_string())?;
+    if name.is_none()
+        && icon.is_none()
+        && description.is_none()
+        && schema_slug.is_none()
+        && view_config.is_none()
+    {
+        return Ok(CategoryUpdateResponse { success: true });
+    }
 
-        if validated_name != current.0 {
-            // Get storage path
-            let storage_path: Option<(String,)> = sqlx::query_as(
-                "SELECT value FROM app_settings WHERE key = 'storage_path'"
-            )
-            .fetch_optional(&pool)
-            .await
-            .map_err(|e| e.to_string())?;
+    let roots = settings::load_path_roots(pool).await?;
+    let mut tx = pool.begin().await.map_err(|error| error.to_string())?;
+    let mut folder_name = None;
+    let mut moved = None;
 
-            // Generate new folder name
-            let base_folder = sanitize_folder_name(&validated_name);
-            let new_folder = get_unique_folder_name(&pool, &base_folder).await?;
-
-            // Rename folder if it exists
-            if let Some((storage,)) = storage_path {
-                if !storage.is_empty() {
-                    if let Some(old_folder) = &current.1 {
-                        let old_path = std::path::PathBuf::from(&storage).join(old_folder);
-                        let new_path = std::path::PathBuf::from(&storage).join(&new_folder);
-
-                        if old_path.exists() {
-                            std::fs::rename(&old_path, &new_path)
-                                .map_err(|e| format!("Failed to rename folder: {}", e))?;
-                        }
-                    }
-
-                    // Update file paths. Only local rows have a
-                    // category folder spliced into their path — remote
-                    // rows use opaque, extension-less object names that
-                    // must never be rewritten, so filter them out.
-                    let files: Vec<(i64, String)> = sqlx::query_as(
-                        "SELECT id, path FROM files WHERE category_id = ? AND COALESCE(storage_kind, 'local') = 'local'"
-                    )
-                    .bind(id)
-                    .fetch_all(&pool)
+    if let Some(name) = &name {
+        let (current_name, current_folder): (String, Option<String>) =
+            sqlx::query_as("SELECT name, folder_name FROM categories WHERE id = ?")
+                .bind(id)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(|error| error.to_string())?;
+        if name != &current_name {
+            let duplicate: bool =
+                sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM categories WHERE name = ?)")
+                    .bind(name)
+                    .fetch_one(&mut *tx)
                     .await
-                    .map_err(|e| e.to_string())?;
-
-                    for (file_id, old_path) in files {
-                        // `old_path` is now relative to storage_path
-                        // (post-v11). Just take the basename and pin
-                        // it under the new folder name — the result is
-                        // also relative, no need to join with storage.
-                        let path = std::path::PathBuf::from(&old_path);
-                        if let Some(filename) = path.file_name() {
-                            let new_rel_path = std::path::PathBuf::from(&new_folder)
-                                .join(filename);
-                            sqlx::query("UPDATE files SET path = ? WHERE id = ?")
-                                .bind(new_rel_path.to_string_lossy().to_string())
-                                .bind(file_id)
-                                .execute(&pool)
-                                .await
-                                .map_err(|e| e.to_string())?;
-                        }
-                    }
-                }
+                    .map_err(|error| error.to_string())?;
+            if duplicate {
+                return Err("CATEGORY_NAME_EXISTS".into());
             }
 
-            // Update category
-            sqlx::query("UPDATE categories SET name = ?, folder_name = ? WHERE id = ?")
-                .bind(&validated_name)
-                .bind(&new_folder)
-                .bind(id)
-                .execute(&pool)
-                .await
-                .map_err(|e| e.to_string())?;
+            let new_folder = get_unique_folder_name(&mut *tx, &sanitize_folder_name(name)).await?;
+            if !roots.storage_path.is_empty() {
+                let old_folder =
+                    current_folder.unwrap_or_else(|| sanitize_folder_name(&current_name));
+                moved = rename_category_folder(
+                    &mut tx,
+                    id,
+                    &roots.storage_path,
+                    &old_folder,
+                    &new_folder,
+                )
+                .await?;
+            }
+            folder_name = Some(new_folder);
         }
     }
 
-    if let Some(i) = icon {
-        sqlx::query("UPDATE categories SET icon = ? WHERE id = ?")
-            .bind(&i)
-            .bind(id)
-            .execute(&pool)
-            .await
-            .map_err(|e| e.to_string())?;
-    }
+    sqlx::query(
+        "UPDATE categories SET name = COALESCE(?, name), folder_name = COALESCE(?, folder_name),
+         icon = COALESCE(?, icon), description = COALESCE(?, description),
+         schema_slug = COALESCE(?, schema_slug),
+         view_config = CASE WHEN ? THEN ? ELSE view_config END WHERE id = ?",
+    )
+    .bind(name)
+    .bind(folder_name)
+    .bind(icon)
+    .bind(description)
+    .bind(schema_slug)
+    .bind(view_config.is_some())
+    .bind(view_config.flatten())
+    .bind(id)
+    .execute(&mut *tx)
+    .await
+    .map_err(|error| error.to_string())?;
 
-    if let Some(d) = description {
-        sqlx::query("UPDATE categories SET description = ? WHERE id = ?")
-            .bind(&d)
-            .bind(id)
-            .execute(&pool)
-            .await
-            .map_err(|e| e.to_string())?;
-    }
-
-    if let Some(s) = schema_slug {
-        if !schema_exists(&pool, &s).await? {
-            return Err("INVALID_SCHEMA_SLUG".to_string());
-        }
-        let canonical = s.trim().to_ascii_lowercase();
-        sqlx::query("UPDATE categories SET schema_slug = ? WHERE id = ?")
-            .bind(canonical)
-            .bind(id)
-            .execute(&pool)
-            .await
-            .map_err(|e| e.to_string())?;
-    }
-
-    // Two ways to clear: explicit `clear_view_config: true`, or send
-    // `view_config: ""`. Both collapse to NULL in the column. Sending
-    // `view_config: null` is treated as "no change" so callers can omit
-    // the field without erasing existing settings.
-    if clear_view_config.unwrap_or(false) {
-        sqlx::query("UPDATE categories SET view_config = NULL WHERE id = ?")
-            .bind(id)
-            .execute(&pool)
-            .await
-            .map_err(|e| e.to_string())?;
-    } else if let Some(raw) = view_config {
-        let normalized = normalize_view_config(Some(raw))?;
-        sqlx::query("UPDATE categories SET view_config = ? WHERE id = ?")
-            .bind(&normalized)
-            .bind(id)
-            .execute(&pool)
-            .await
-            .map_err(|e| e.to_string())?;
+    tx.commit().await.map_err(|error| error.to_string())?;
+    if let Some(moved) = moved {
+        moved.keep();
     }
 
     Ok(CategoryUpdateResponse { success: true })
 }
 
+async fn rename_category_folder(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    id: i64,
+    storage_path: &str,
+    old_folder: &str,
+    new_folder: &str,
+) -> Result<Option<UndoableMove>, String> {
+    if old_folder == new_folder {
+        return Ok(None);
+    }
+
+    let root = Path::new(storage_path);
+    let old_path = root.join(old_folder);
+    let new_path = root.join(new_folder);
+    let moved = if old_path.try_exists().map_err(|error| error.to_string())? {
+        Some(UndoableMove::start(&old_path, &new_path)?)
+    } else {
+        match std::fs::symlink_metadata(&new_path) {
+            Ok(_) => return Err("TARGET_EXISTS".into()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.to_string()),
+        }
+        None
+    };
+
+    let files: Vec<(i64, String)> = sqlx::query_as(
+        "SELECT id, path FROM files WHERE category_id = ? AND in_storage = 1
+         AND COALESCE(storage_kind, 'local') = 'local'",
+    )
+    .bind(id)
+    .fetch_all(&mut **tx)
+    .await
+    .map_err(|error| error.to_string())?;
+    for (file_id, path) in files {
+        let path = crate::path_resolve::to_absolute("local", &path, storage_path, "");
+        let Ok(relative) = path.strip_prefix(&old_path) else {
+            continue;
+        };
+        let new_relative = Path::new(new_folder).join(relative);
+        sqlx::query("UPDATE files SET path = ? WHERE id = ?")
+            .bind(new_relative.to_string_lossy().as_ref())
+            .bind(file_id)
+            .execute(&mut **tx)
+            .await
+            .map_err(|error| error.to_string())?;
+    }
+    Ok(moved)
+}
+
 #[derive(serde::Serialize)]
 pub struct CategoryUpdateResponse {
     pub success: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{commands::test_helpers::Profile, schema::NOVEL};
+    use std::{fs, path::PathBuf};
+
+    async fn category_with_file(profile: &Profile) -> (Category, PathBuf) {
+        let id = profile.category(NOVEL).await;
+        let category = category_get(profile.app.clone(), id).await.unwrap();
+        let folder = profile.storage.join(category.folder_name.as_ref().unwrap());
+        fs::write(folder.join("book.txt"), b"book contents").unwrap();
+        (category, folder)
+    }
+
+    #[tokio::test]
+    async fn category_rename_with_invalid_view_config_moves_nothing() {
+        let profile = Profile::new().await;
+        let (original, folder) = category_with_file(&profile).await;
+        let result = category_update(
+            profile.app.clone(),
+            original.id,
+            Some("Renamed".into()),
+            None,
+            Some("New description".into()),
+            Some(NOVEL.into()),
+            Some("{".into()),
+            None,
+        )
+        .await;
+
+        assert!(result.err().unwrap().starts_with("INVALID_VIEW_CONFIG_JSON:"));
+        let saved = category_get(profile.app.clone(), original.id).await.unwrap();
+        assert_eq!(saved.name, original.name);
+        assert_eq!(saved.folder_name, original.folder_name);
+        assert_eq!(saved.description, original.description);
+        assert_eq!(saved.view_config, original.view_config);
+        assert_eq!(fs::read(folder.join("book.txt")).unwrap(), b"book contents");
+        assert!(!profile.storage.join("renamed").exists());
+    }
+
+    #[tokio::test]
+    async fn category_rename_refuses_an_existing_folder() {
+        let profile = Profile::new().await;
+        let (original, folder) = category_with_file(&profile).await;
+        let target = profile.storage.join("occupied");
+        fs::create_dir(&target).unwrap();
+        let result = category_update(
+            profile.app.clone(),
+            original.id,
+            Some("Occupied".into()),
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await;
+
+        assert_eq!(result.err().as_deref(), Some("TARGET_EXISTS"));
+        let saved = category_get(profile.app.clone(), original.id).await.unwrap();
+        assert_eq!(saved.name, original.name);
+        assert_eq!(saved.folder_name, original.folder_name);
+        assert_eq!(fs::read(folder.join("book.txt")).unwrap(), b"book contents");
+        assert_eq!(fs::read_dir(target).unwrap().count(), 0);
+    }
 }

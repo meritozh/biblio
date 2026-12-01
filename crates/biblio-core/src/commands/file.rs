@@ -23,13 +23,13 @@ pub mod update_favorite;
 mod tests;
 
 pub(crate) use create_replace::rename_file_to_match_metadata;
+pub(super) use storage_files::UndoableMove;
 pub use query_filter::FilterCondition;
 
-use create_replace::{FileCreateResponse, file_create, move_file_to_category_folder};
+use create_replace::{FileCreateResponse, file_create};
 use listing::{FileListResponse, hydrate_file_items};
 use query_filter::{build_filter_sql, custom_sort_clause, order_by_clause};
 use search_lucky_status::{SearchFilter, prepare_search_filter};
 use storage_files::{
-    build_novel_filename, copy_file, get_unique_destination, move_file, sanitize_filename, zip_dir,
-    zip_image_dir,
+    build_novel_filename, copy_file, get_unique_destination, sanitize_filename, zip_dir, zip_image_dir,
 };
