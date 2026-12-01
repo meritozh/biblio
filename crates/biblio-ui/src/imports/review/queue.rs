@@ -89,6 +89,7 @@ pub(in crate::imports) fn queue(app: App) -> AnyElement {
             control(name, Variant::Ghost, ButtonSize::Sm, None, move || {
                 current.set(Some(kind))
             })
+            .gap_1()
             .selected(move || tab.get() == kind)
             .bg(move || if tab.get() == kind { tint() } else { clear() })
             .child(count_caption(move || {
@@ -115,7 +116,11 @@ pub(in crate::imports) fn queue(app: App) -> AnyElement {
                     wrap()
                         .child(note(format!("{path} · {message}")))
                         .child(small("Retry analysis", move || {
-                            super::super::receive(app, vec![path.clone()])
+                            super::super::receive(
+                                app,
+                                vec![path.clone()],
+                                app.import.category.get_untracked(),
+                            )
                         })),
                 );
             }
@@ -415,6 +420,14 @@ fn submit(app: App) {
                             });
                         }
                         remove(app, &path);
+                    }
+                    if errors.is_empty()
+                        && app.pending.with_untracked(Vec::is_empty)
+                        && app.analyzing.with_untracked(Vec::is_empty)
+                        && app.import.failed.with_untracked(BTreeMap::is_empty)
+                        && app.sources.with_untracked(Vec::is_empty)
+                    {
+                        app.import.open.set(false);
                     }
                     app.refresh();
                     app.message.set(

@@ -113,7 +113,7 @@ pub fn restore(app: App) -> AnyElement {
     .into_element()
 }
 
-pub fn pick(app: App, folders: bool) {
+pub fn pick(app: App, folders: bool, destination: Option<i64>) {
     let dialog = rfd::FileDialog::new();
     let paths = if folders {
         dialog.pick_folders()
@@ -127,11 +127,12 @@ pub fn pick(app: App, folders: bool) {
                 .into_iter()
                 .map(|p| p.to_string_lossy().into_owned())
                 .collect(),
+            destination,
         );
     }
 }
 
-fn receive(app: App, paths: Vec<String>) {
+fn receive(app: App, paths: Vec<String>, destination: Option<i64>) {
     if paths.is_empty() {
         return;
     }
@@ -140,13 +141,14 @@ fn receive(app: App, paths: Vec<String>) {
     } else {
         app.import.minimized.set(false);
     }
-    add_sources(app, paths);
-    if app.import.category.get_untracked().is_some() && !app.busy.get_untracked() {
-        analyze(app);
+    app.import.category.set(destination);
+    add_sources(app, paths.clone());
+    if destination.is_some() && !app.busy.get_untracked() {
+        analyze(app, paths);
     }
 }
 
-pub fn drop_urls(app: App, urls: &[String]) {
+pub fn drop_urls(app: App, urls: &[String], destination: Option<i64>) {
     let paths = urls
         .iter()
         .filter_map(|s| {
@@ -159,7 +161,7 @@ pub fn drop_urls(app: App, urls: &[String]) {
                 .ok()
         })
         .collect();
-    receive(app, paths);
+    receive(app, paths, destination);
 }
 fn add_sources(app: App, paths: Vec<String>) {
     app.sources.update(|old| {
@@ -213,7 +215,7 @@ pub fn screen(app: App) -> AnyElement {
     let mut pickers = row().gap_2();
     for (name, folder) in [("Choose files", false), ("Choose folders", true)] {
         pickers = pickers.child(button(name, move || {
-            pick(app, folder);
+            pick(app, folder, app.import.category.get_untracked());
         }));
     }
     let drop_area = view()
@@ -271,7 +273,9 @@ pub fn screen(app: App) -> AnyElement {
     });
     let controls = wrap()
         .gap_2()
-        .child(primary("Analyze selected files", move || analyze(app)))
+        .child(primary("Analyze selected files", move || {
+            analyze(app, app.sources.get_untracked())
+        }))
         .child(
             text(move || {
                 format!(
@@ -292,7 +296,7 @@ pub fn screen(app: App) -> AnyElement {
         .on_file_drag_leave(move |_: &()| dragging.set(false))
         .on_file_drop(move |e: &FileDropEvent| {
             dragging.set(false);
-            drop_urls(app, &e.uris);
+            drop_urls(app, &e.uris, app.import.category.get_untracked());
         })
         .child(
             view()
@@ -307,8 +311,13 @@ pub fn screen(app: App) -> AnyElement {
                     move || reviewing.get(),
                     move || {
                         wrap()
-                            .child(button("Add files…", move || pick(app, false)))
-                            .child(button("Add folders…", move || pick(app, true)))
+                            .child(button("Add files…", move || {
+                                pick(app, false, app.import.category.get_untracked())
+                            }))
+                            .child(button("Add folders…", move || {
+                                pick(app, true, app.import.category.get_untracked())
+                            }))
+                            .child(discard(app))
                             .child(when(
                                 move || !app.analyzing.with(Vec::is_empty),
                                 move || {
@@ -338,19 +347,18 @@ pub fn screen(app: App) -> AnyElement {
                     }
                 }))
                 .child(when(
-                    move || reviewing.get() || !app.sources.with(Vec::is_empty),
+                    move || !reviewing.get() && !app.sources.with(Vec::is_empty),
                     move || discard(app),
                 ))
                 .child(when(move || reviewing.get(), move || review::queue(app))),
         )
         .into_element()
 }
-fn analyze(app: App) {
+fn analyze(app: App, sources: Vec<String>) {
     let Some(cat) = app.import.category.get_untracked() else {
         app.message.set("Choose an import category".into());
         return;
     };
-    let sources = app.sources.get_untracked();
     if sources.is_empty() {
         app.message.set("Choose files or folders first".into());
         return;

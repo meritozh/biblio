@@ -719,3 +719,49 @@ fn duplicate_import_waits_for_a_decision_and_keeps_the_other_copy_in_review() ->
     reopened.wait_for("label:Rain at Noon.txt")?;
     reopened.wait_for("1 file")
 }
+
+#[test]
+fn dropping_on_two_shelves_keeps_each_destination_and_closes_the_finished_batch()
+-> Result<(), String> {
+    use nsh_testing::DialogAnswer;
+    let dir = tempfile::tempdir().unwrap();
+    let config = shelf(dir.path(), vec![]);
+    seed(&config, |db| async move {
+        biblio_core::commands::category::category_create(
+            db,
+            "Essays".into(),
+            None,
+            "novel".into(),
+            None,
+        )
+        .await?;
+        Ok(())
+    });
+    let mut app = window(&config);
+    for (category, name) in [("Shelf", "Daybreak.txt"), ("Essays", "After dark.txt")] {
+        let nav = format!("id:navigation >> label:{category}");
+        app.wait_for(&nav)?;
+        app.press(&nav)?;
+        app.wait_for("This category is empty")?;
+        let source = dir.path().join(name);
+        std::fs::write(&source, name).unwrap();
+        app.drop_files(
+            "This category is empty",
+            vec![url::Url::from_file_path(&source).unwrap().to_string()],
+        )?;
+        app.wait_for(&format!("label:Review {name}"))?;
+        if category == "Shelf" {
+            app.press("label:Minimize")?;
+            app.wait_for("label:Restore Import files. 1 ready for review")?;
+        }
+    }
+    app.wait_for("2 of 2 selected")?;
+    app.on_dialog(|_| DialogAnswer::Press("Confirm".into()));
+    app.press("label:Import selected")?;
+    app.wait_for_gone("label:Import selected", WAIT)?;
+    app.wait_for("id:shelf >> label:After dark.txt")?;
+    app.wait_for("1 file")?;
+    app.press("id:navigation >> label:Shelf")?;
+    app.wait_for("id:shelf >> label:Daybreak.txt")?;
+    app.wait_for("1 file")
+}

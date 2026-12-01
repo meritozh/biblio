@@ -353,12 +353,12 @@ fn browse(
                         .child(label("Add").text_color(on_accent)),
                 )
                 .child(menu_item("Choose files…", Some(Icon::Book), move || {
-                    imports::pick(app, false)
+                    imports::pick(app, false, cat_id)
                 }))
                 .child(menu_item(
                     "Choose folders…",
                     Some(Icon::Categories),
-                    move || imports::pick(app, true),
+                    move || imports::pick(app, true, cat_id),
                 ))
                 .child(menu_separator())
                 .child(menu_item("Import review", Some(Icon::Import), move || {
@@ -633,7 +633,7 @@ fn browse(
     .on_file_drag_leave(move |_: &()| dragging.set(false))
     .on_file_drop(move |e: &FileDropEvent| {
         dragging.set(false);
-        imports::drop_urls(app, &e.uris)
+        imports::drop_urls(app, &e.uris, cat_id)
     })
     .into_element()
 }
