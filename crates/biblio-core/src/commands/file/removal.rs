@@ -63,8 +63,13 @@ pub(crate) async fn remove_with(
             .await
             .map_err(|error| format!("file: {error}"))?;
         let path = to_absolute("local", &path, &roots.storage_path, "");
-        remove_file(&path).map_err(|error| format!("file: {error}"))?;
-        Removed::Gone
+        let storage = fs::canonicalize(&roots.storage_path).ok();
+        if is_inside_storage(&path, storage.as_deref()) {
+            remove_file(&path).map_err(|error| format!("file: {error}"))?;
+            Removed::Gone
+        } else {
+            Removed::RecordOnly
+        }
     } else {
         Removed::RecordOnly
     };
@@ -96,6 +101,13 @@ pub(crate) async fn remove_with(
         .map_err(|error| format!("record: {error}"))?;
 
     Ok(removed)
+}
+
+pub(super) fn is_inside_storage(path: &Path, canonical_storage: Option<&Path>) -> bool {
+    canonical_storage.is_some_and(|storage| {
+        path.canonicalize()
+            .is_ok_and(|resolved| resolved != storage && resolved.starts_with(storage))
+    })
 }
 
 async fn remove_remote(
@@ -278,6 +290,65 @@ mod tests {
         assert_eq!(remove(&profile.app, id).await.unwrap(), Removed::RecordOnly);
         assert_eq!(fs::read(external).unwrap(), b"external book");
         assert_record_gone(&profile, id).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn delete_keeps_a_book_at_its_old_storage_path() {
+        use crate::{commands::file::create_replace::file_create, schema::NOVEL};
+
+        let profile = Profile::new().await;
+        let alias = profile.sources.join("storage-alias");
+        std::os::unix::fs::symlink(&profile.storage, &alias).unwrap();
+        settings_set(
+            profile.app.clone(),
+            "storage_path".into(),
+            alias.to_str().unwrap().into(),
+        )
+        .await
+        .unwrap();
+        let category = profile.category(NOVEL).await;
+        let source = profile.sources.join("old-book.txt");
+        fs::write(&source, b"old book").unwrap();
+        let created = file_create(
+            profile.app.clone(),
+            source.to_str().unwrap().into(),
+            "Old Book".into(),
+            Some(category),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let book = file_get(profile.app.clone(), created.id).await.unwrap();
+        assert_eq!(fs::read(&book.path).unwrap(), b"old book");
+
+        let new_storage = profile.sources.join("new-storage");
+        fs::create_dir(&new_storage).unwrap();
+        settings_set(
+            profile.app.clone(),
+            "storage_path".into(),
+            new_storage.to_str().unwrap().into(),
+        )
+        .await
+        .unwrap();
+        assert!(
+            file_delete(profile.app.clone(), created.id)
+                .await
+                .unwrap()
+                .success
+        );
+        assert_record_gone(&profile, created.id).await;
+        assert_eq!(
+            fs::read(&book.path).expect("keep the old storage file"),
+            b"old book"
+        );
     }
 
     #[tokio::test]

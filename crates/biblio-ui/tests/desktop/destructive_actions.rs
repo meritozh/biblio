@@ -43,6 +43,46 @@ fn cached_remote_file_has_no_download_command() -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(unix)]
+#[test]
+fn delete_confirmation_keeps_a_book_at_its_old_storage_path() -> Result<(), String> {
+    let dir = tempfile::tempdir().unwrap();
+    let library = dir.path().join("library");
+    fs::create_dir(&library).unwrap();
+    let alias = dir.path().join("alias");
+    std::os::unix::fs::symlink(&library, &alias).unwrap();
+    let config = shelf(&alias, vec!["Old Book".into()]);
+    let new_storage = dir.path().join("new-storage");
+    fs::create_dir(&new_storage).unwrap();
+    seed(&config, |db| async move {
+        biblio_core::commands::settings::settings_set(
+            db,
+            "storage_path".into(),
+            new_storage.to_str().unwrap().into(),
+        )
+        .await
+    });
+
+    let book = library.join("books/shelf/Old Book.txt");
+    assert!(book.is_file());
+    let mut app = window(&config);
+    grid_details(&mut app, "label:Old Book")?;
+    app.on_dialog(|dialog| {
+        let detail = dialog.message.as_deref().unwrap();
+        assert!(
+            detail.contains("only the library record is deleted"),
+            "{detail}"
+        );
+        DialogAnswer::Press("Delete".into())
+    });
+    app.wait_for("label:More actions")?;
+    app.press("label:More actions")?;
+    app.press("label:Delete file and library record")?;
+    app.wait_for("Your library is empty")?;
+    assert_eq!(fs::read_to_string(book).unwrap(), "Text of Old Book");
+    Ok(())
+}
+
 #[test]
 fn category_change_asks_before_moving_the_file() -> Result<(), String> {
     let dir = tempfile::tempdir().unwrap();

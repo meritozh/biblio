@@ -4,7 +4,7 @@ use biblio_core::{
     Library,
     commands::{
         self as api,
-        file::{self, folder_import, listing::file_list_by_ids},
+        file::{self, folder_import},
         processing::{self, FilePreparedImport},
         settings::settings_get,
     },
@@ -316,7 +316,8 @@ pub(super) fn screen(app: App, item: FilePreparedImport) -> AnyElement {
                 let incoming = name.get_untracked();
                 app.local_job(
                     async move {
-                        let rows = file_list_by_ids(db.clone(), vec![id]).await?;
+                        let rows =
+                            file::delete_move::file_removal_preview(db.clone(), vec![id]).await?;
                         let existing =
                             consequences::Item::from(rows.first().ok_or("File not found")?);
                         let incoming = if incoming.trim().is_empty() {

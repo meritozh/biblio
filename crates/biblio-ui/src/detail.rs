@@ -238,17 +238,16 @@ fn actions(app: App, file: &api::FileWithDetails) -> impl IntoElement {
         "Delete file and library record",
         Icon::Trash,
         move || {
-            if let Plan::Ask(confirmation, ids) = consequences::delete(&scope) {
-                consequences::ask(confirmation, move || {
-                    app.job(
-                        file::delete_move::file_delete(app.db(), ids[0]),
-                        move |_| {
+            app.job(Scope::for_removal(app.db(), vec![id]), move |scope| {
+                if let Plan::Ask(confirmation, _) = consequences::delete(&scope) {
+                    consequences::ask(confirmation, move || {
+                        app.job(file::delete_move::file_delete(app.db(), id), move |_| {
                             app.page.set(Page::Library);
                             app.refresh();
-                        },
-                    );
-                });
-            }
+                        });
+                    });
+                }
+            });
         },
     ))
 }

@@ -105,7 +105,7 @@ impl Selection {
                     "Delete selected files",
                     Icon::Trash,
                     move || {
-                        with_scope(app, ids(), move |scope| {
+                        app.job(Scope::for_removal(app.db(), ids()), move |scope| {
                             match consequences::delete(&scope) {
                                 Plan::Ask(confirmation, ids) => {
                                     consequences::ask(confirmation, move || {

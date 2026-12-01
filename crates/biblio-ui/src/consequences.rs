@@ -63,6 +63,11 @@ impl Scope {
     pub fn new(items: Vec<Item>) -> Self {
         Self(items)
     }
+
+    pub async fn for_removal(db: biblio_core::Library, ids: Vec<i64>) -> Result<Self, String> {
+        let rows = api::file::delete_move::file_removal_preview(db, ids).await?;
+        Ok(Self::new(rows.iter().map(Item::from).collect()))
+    }
 }
 
 pub struct Confirmation {

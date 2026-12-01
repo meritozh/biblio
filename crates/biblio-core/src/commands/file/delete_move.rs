@@ -10,6 +10,21 @@ pub async fn file_delete(app: Library, id: i64) -> Result<FileDeleteResponse, St
     Ok(FileDeleteResponse { success: true })
 }
 
+/// Lists the records being removed with their current local storage membership.
+pub async fn file_removal_preview(app: Library, ids: Vec<i64>) -> Result<Vec<FileListItem>, String> {
+    let storage = settings::storage_get_path(app.clone())
+        .await?
+        .and_then(|path| fs::canonicalize(path).ok());
+    let mut files = listing::file_list_by_ids(app, ids).await?;
+    for file in &mut files {
+        if file.storage_kind.as_deref() != Some("remote") && file.in_storage {
+            file.in_storage =
+                removal::is_inside_storage(std::path::Path::new(&file.path), storage.as_deref());
+        }
+    }
+    Ok(files)
+}
+
 #[derive(Serialize)]
 pub struct FileDeleteResponse {
     pub success: bool,
