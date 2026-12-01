@@ -341,8 +341,9 @@ pub(super) fn screen(app: App, item: FilePreparedImport) -> AnyElement {
             move || {
                 let db = app.db();
                 let p = source.clone();
+                let root = app.roots.with(|r| r.get(&p).cloned());
                 app.job(
-                    file::delete_move::file_delete_source(db.clone(), p.clone()),
+                    file::delete_move::file_delete_source(db.clone(), p.clone(), root),
                     move |_| {
                         processing::discard_prepared_cover(&db, &p);
                         remove(app, &p);
@@ -479,6 +480,9 @@ async fn commit_review(
     cover: CoverChoice,
     root: Option<String>,
 ) -> Result<Option<String>, String> {
+    if let Some(root) = root.as_deref() {
+        folder_import::check_import_root(&db, std::path::Path::new(root)).await?;
+    }
     data.tag_ids = named_ids(&db, true, tags, data.tag_ids).await?;
     data.author_ids = named_ids(&db, false, authors, data.author_ids).await?;
     let mut meta: Vec<_> = data

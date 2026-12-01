@@ -2,7 +2,14 @@ use super::*;
 use std::path::Path;
 
 /// Moves an incoming duplicate to the Trash during import review.
-pub async fn file_delete_source(app: Library, path: String) -> Result<(), String> {
+pub async fn file_delete_source(
+    app: Library,
+    path: String,
+    folder_root: Option<String>,
+) -> Result<(), String> {
+    if let Some(root) = folder_root.as_deref() {
+        folder_import::check_import_root(&app, Path::new(root)).await?;
+    }
     let path = Path::new(&path);
     if let Some(storage) = settings::storage_get_path(app.clone())
         .await?
@@ -12,7 +19,9 @@ pub async fn file_delete_source(app: Library, path: String) -> Result<(), String
             .map_err(|error| format!("Failed to resolve storage path: {error}"))?;
         // Trash moves the picked entry, including a symlink itself.
         let parent_is_stored = path.parent().is_some_and(|parent| {
-            parent.canonicalize().is_ok_and(|parent| parent.starts_with(&storage))
+            parent
+                .canonicalize()
+                .is_ok_and(|parent| parent.starts_with(&storage))
         });
         if parent_is_stored || path.canonicalize().is_ok_and(|path| path.starts_with(&storage)) {
             return Err("SOURCE_ALREADY_IN_STORAGE".into());
@@ -59,7 +68,7 @@ mod tests {
         fs::write(&stored, b"stored").unwrap();
 
         for path in [&stored, &profile.storage] {
-            let result = file_delete_source(profile.app.clone(), path.to_str().unwrap().into())
+            let result = file_delete_source(profile.app.clone(), path.to_str().unwrap().into(), None)
                 .await;
             assert_eq!(result.err().as_deref(), Some("SOURCE_ALREADY_IN_STORAGE"));
         }
@@ -73,7 +82,7 @@ mod tests {
         let source = failed.sources.join("duplicate.txt");
         fs::write(&source, b"incoming").unwrap();
         assert!(
-            file_delete_source(failed.app.clone(), source.to_str().unwrap().into())
+            file_delete_source(failed.app.clone(), source.to_str().unwrap().into(), None)
                 .await
                 .is_err()
         );
@@ -92,10 +101,10 @@ mod tests {
         fs::write(&source, b"incoming").unwrap();
         let path = source.to_str().unwrap();
 
-        file_delete_source(profile.app.clone(), path.into())
+        file_delete_source(profile.app.clone(), path.into(), None)
             .await
             .unwrap();
-        file_delete_source(profile.app.clone(), path.into())
+        file_delete_source(profile.app.clone(), path.into(), None)
             .await
             .unwrap();
 

@@ -198,7 +198,7 @@ fn analyze(app: App) {
                 return Err("Choose a writable storage folder in Settings".into());
             }
             let category = api::category::category_get(db.clone(), cat).await?;
-            let schemas = api::schemas::schema_list(db).await?;
+            let schemas = api::schemas::schema_list(db.clone()).await?;
             let schema = schemas
                 .iter()
                 .find(|s| s.schema.id == category.schema_slug)
@@ -206,6 +206,7 @@ fn analyze(app: App) {
             let allowed: Vec<String> = serde_json::from_str(&schema.schema.accepted_extensions)
                 .map_err(|e| e.to_string())?;
             let mut picked = folder_import::expand_drop_paths(
+                db,
                 sources,
                 Some(schema.schema.pipeline_template.clone()),
             )

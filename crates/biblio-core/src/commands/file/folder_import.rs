@@ -148,6 +148,7 @@ pub struct DropExpansion {
 /// are skipped silently (a stale Finder drag can race a filesystem move
 /// and a hard error would block the rest of the batch).
 pub async fn expand_drop_paths(
+    app: Library,
     paths: Vec<String>,
     schema_slug: Option<String>,
 ) -> Result<DropExpansion, String> {
@@ -167,6 +168,7 @@ pub async fn expand_drop_paths(
         if p.is_file() {
             files.push(raw);
         } else if p.is_dir() {
+            check_import_root(&app, p).await?;
             let scanned = scan_folder_root(p, &schema)
                 .map_err(|e| format!("Failed to scan folder {raw}: {e}"))?;
             if scanned.is_empty() {
@@ -185,6 +187,23 @@ pub async fn expand_drop_paths(
         path_folder_roots,
         empty_folders,
     })
+}
+
+pub async fn check_import_root(app: &Library, root: &Path) -> Result<(), String> {
+    let Some(storage) = settings::storage_get_path(app.clone())
+        .await?
+        .filter(|path| !path.is_empty())
+    else {
+        return Ok(());
+    };
+    let storage = fs::canonicalize(storage)
+        .map_err(|error| format!("Failed to resolve storage path: {error}"))?;
+    let root = root.canonicalize()
+        .map_err(|error| format!("Failed to resolve folder root: {error}"))?;
+    if storage.starts_with(root) {
+        return Err("SOURCE_CONTAINS_STORAGE".into());
+    }
+    Ok(())
 }
 
 /// Removes the directories that this import left empty: for each path in
@@ -259,7 +278,40 @@ pub async fn import_finalize(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{commands::test_helpers::Profile, schema::COMIC};
+    use crate::{
+        commands::test_helpers::Profile,
+        schema::{COMIC, NOVEL},
+    };
+
+    #[tokio::test]
+    async fn expansion_refuses_a_picked_root_containing_storage() {
+        let profile = Profile::new().await;
+        let root = &profile.sources;
+        let storage = root.join("storage");
+        let sibling = root.join("new.txt");
+        fs::create_dir(&storage).unwrap();
+        fs::write(&sibling, b"new book").unwrap();
+        settings::settings_set(
+            profile.app.clone(),
+            "storage_path".into(),
+            storage.to_str().unwrap().into(),
+        )
+        .await
+        .unwrap();
+
+        for picked in [root, &storage] {
+            let result = expand_drop_paths(
+                profile.app.clone(),
+                vec![picked.to_str().unwrap().into()],
+                Some(NOVEL.into()),
+            )
+            .await;
+            assert_eq!(result.err().as_deref(), Some("SOURCE_CONTAINS_STORAGE"));
+        }
+        assert_eq!(fs::read(sibling).unwrap(), b"new book");
+        assert!(storage.is_dir());
+        assert!(profile.trash.put_paths().is_empty());
+    }
 
     #[tokio::test]
     async fn finalize_removes_only_directories_emptied_by_this_import() {
