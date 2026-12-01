@@ -205,20 +205,78 @@ async fn uncached_open_joins_download_and_resolves_committed_copy() {
         );
     }
 
-    // A completed file may be explicitly refreshed. Its existing readable
-    // copy stays usable during the transfer and after a transfer failure.
+    // An explicit download after publication resolves to the same cache.
     file_download_from_remote(f.app.clone(), vec![2])
         .await
         .unwrap();
-    let refresh = f.fetch("second").await;
     assert_eq!(*readable_copy(&f.app, 2).await.unwrap().borrow(), ready);
-    refresh.send(Err("network failure".into())).unwrap();
-    assert_eq!(f.event().await["status"], "downloading");
     assert_eq!(
         f.event().await,
-        json!({"file_id":2, "file_name":"Book", "status":"error", "error":"network failure"})
+        json!({"file_id": 2, "file_name": "Book", "status": "success", "local_cache_path": f.path(2)})
     );
+    assert!(matches!(
+        f.fetches.try_recv(),
+        Err(mpsc::error::TryRecvError::Empty)
+    ));
     assert_eq!(fs::read(f.path(2)).unwrap(), b"book");
+}
+
+#[tokio::test]
+async fn download_of_a_cached_file_keeps_its_cache() {
+    let mut f = Fixture::new().await;
+    f.remote(1, None, Some("raw"), None).await;
+    let cache_dir = f.storage.join(".cache");
+    fs::create_dir(&cache_dir).unwrap();
+    let cached = cache_dir.join("existing.txt");
+    let stored = cached.to_str().unwrap();
+    fs::write(&cached, b"edited cache").unwrap();
+    sqlx::query("UPDATE files SET local_cache_path = ? WHERE id = 1")
+        .bind(stored)
+        .execute(&f.app.pool)
+        .await
+        .unwrap();
+
+    file_download_from_remote(f.app.clone(), vec![1])
+        .await
+        .unwrap();
+
+    assert_eq!(
+        f.event().await,
+        json!({"file_id": 1, "file_name": "Book", "status": "success", "local_cache_path": cached})
+    );
+    assert!(matches!(
+        f.fetches.try_recv(),
+        Err(mpsc::error::TryRecvError::Empty)
+    ));
+    assert_eq!(f.stored(1).await.as_deref(), Some(stored));
+    assert_eq!(fs::read(&cached).unwrap(), b"edited cache");
+    assert_eq!(fs::read_dir(cache_dir).unwrap().count(), 1);
+}
+
+#[tokio::test]
+async fn download_never_replaces_an_untracked_file() {
+    let mut f = Fixture::new().await;
+    f.remote(1, None, Some("raw"), None).await;
+    let cache_dir = f.storage.join(".cache");
+    fs::create_dir(&cache_dir).unwrap();
+    let first = f.path(1);
+    let second = cache_dir.join("1-2_book.txt");
+    fs::write(&first, b"first untracked file").unwrap();
+    fs::write(&second, b"second untracked file").unwrap();
+
+    let download = readable_copy(&f.app, 1).await.unwrap();
+    f.fetch("raw").await.send(Ok(b"download".to_vec())).unwrap();
+    let published = cache_dir.join("1-3_book.txt");
+
+    assert_eq!(
+        terminal(download).await,
+        CopyState::Ready(published.clone())
+    );
+    assert_eq!(fs::read(&first).unwrap(), b"first untracked file");
+    assert_eq!(fs::read(&second).unwrap(), b"second untracked file");
+    assert_eq!(fs::read(&published).unwrap(), b"download");
+    let stored = Path::new(".cache").join("1-3_book.txt");
+    assert_eq!(f.stored(1).await.as_deref(), stored.to_str());
 }
 
 #[tokio::test]
@@ -307,11 +365,6 @@ async fn download_decrypts_single_objects_and_checks_ordered_split_plaintext() {
 async fn download_catalog_failure_rolls_back_cache_publication() {
     let mut f = Fixture::new().await;
     f.remote(1, None, Some("raw"), None).await;
-    f.remote(2, None, Some("new"), None).await;
-    let old = readable_copy(&f.app, 1).await.unwrap();
-    f.fetch("raw").await.send(Ok(b"original".to_vec())).unwrap();
-    assert_eq!(terminal(old).await, CopyState::Ready(f.path(1)));
-    let stored = f.stored(1).await;
     sqlx::query(
         "CREATE TRIGGER reject_cache BEFORE UPDATE OF local_cache_path ON files
                  BEGIN SELECT RAISE(ABORT, 'injected catalog failure'); END",
@@ -319,22 +372,13 @@ async fn download_catalog_failure_rolls_back_cache_publication() {
     .execute(&f.app.pool)
     .await
     .unwrap();
-    file_download_from_remote(f.app.clone(), vec![1])
-        .await
-        .unwrap();
-    f.fetch("raw")
-        .await
-        .send(Ok(b"replacement".to_vec()))
-        .unwrap();
-    let fresh = readable_copy(&f.app, 2).await.unwrap();
-    f.fetch("new").await.send(Ok(b"new".to_vec())).unwrap();
+    let fresh = readable_copy(&f.app, 1).await.unwrap();
+    f.fetch("raw").await.send(Ok(b"new".to_vec())).unwrap();
     assert!(
         matches!(terminal(fresh).await, CopyState::Failed(e) if e.contains("injected catalog failure"))
     );
-    assert_eq!(fs::read(f.path(1)).unwrap(), b"original");
-    assert_eq!(f.stored(1).await, stored);
-    assert_eq!(f.stored(2).await, None);
-    assert_eq!(fs::read_dir(f.storage.join(".cache")).unwrap().count(), 1);
+    assert_eq!(f.stored(1).await, None);
+    assert_eq!(fs::read_dir(f.storage.join(".cache")).unwrap().count(), 0);
 }
 
 #[tokio::test]

@@ -12,6 +12,7 @@
 use crate::{
     Services,
     commands::{remote::ensure_access_token, settings::load_path_roots},
+    path_resolve::cache_to_absolute,
     providers::baidu_netdisk::{download_to, get_download_dlink},
     services::container,
 };
@@ -19,10 +20,11 @@ use serde::Serialize;
 use std::{
     collections::HashMap,
     fs,
+    io::ErrorKind,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{RwLockReadGuard, mpsc, watch};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CopyState {
@@ -115,7 +117,7 @@ pub struct RemoteDownloadProgressEvent {
     /// `null`) holds, and store readers don't silently overwrite to `null`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
-    /// Absolute path of the newly-written cache file. Present only on the
+    /// Absolute path of the resolved cache file. Present only on the
     /// terminal `success` event — every other status omits it from the JSON.
     /// The frontend patches `files.local_cache_path` with this value so
     /// "Show in Finder" / Open / etc. can resolve to a real fs path without
@@ -133,17 +135,19 @@ fn spawn_with(app: Services, objects: impl DownloadObject + 'static) -> Download
     let (jobs, mut inbox) = mpsc::unbounded_channel::<DownloadJob>();
     tokio::spawn(async move {
         while let Some(job) = inbox.recv().await {
+            // Keep the catalog lookup and disk check together with respect to cache clearing.
+            let cache_read = app.cache_access.read().await;
             let row = sqlx::query_as::<_, DownloadFile>(
                 "SELECT path, display_name, original_path, remote_fs_id,
                         COALESCE(storage_kind, 'local') AS storage_kind, remote_container,
-                        remote_size FROM files WHERE id = ?",
+                        remote_size, local_cache_path FROM files WHERE id = ?",
             )
             .bind(job.file_id)
             .fetch_optional(&app.pool)
             .await;
             let (name, result) = match row {
                 Ok(Some(file)) => {
-                    let result = download(&app, &job, &file, &objects).await;
+                    let result = download(&app, &job, &file, &objects, cache_read).await;
                     (file.display_name, result)
                 }
                 Ok(None) => (String::new(), Err("File not found".into())),
@@ -177,6 +181,7 @@ struct DownloadFile {
     storage_kind: String,
     remote_container: Option<String>,
     remote_size: Option<i64>,
+    local_cache_path: Option<String>,
 }
 
 enum Source<'a> {
@@ -189,11 +194,20 @@ async fn download(
     job: &DownloadJob,
     file: &DownloadFile,
     objects: &dyn DownloadObject,
+    cache_read: RwLockReadGuard<'_, ()>,
 ) -> Result<PathBuf, String> {
     if file.storage_kind != "remote" {
         return Err("File is not in remote storage".into());
     }
     let roots = load_path_roots(&app.pool).await?;
+    if let Some(stored) = file.local_cache_path.as_deref().filter(|s| !s.is_empty()) {
+        let cached = cache_to_absolute(stored, &roots.storage_path);
+        if cached.is_file() {
+            return std::path::absolute(cached).map_err(|e| e.to_string());
+        }
+    }
+    drop(cache_read);
+
     let source = if is_multipart(file.remote_container.as_deref()) {
         let parts = sqlx::query_as(
             "SELECT part_index, object_name, fs_id FROM remote_parts
@@ -228,7 +242,6 @@ async fn download(
         file.original_path.as_deref(),
         &file.display_name,
     );
-    let stored = Path::new(".cache").join(format!("{}_{}", job.file_id, basename));
 
     // The provider may create its own temporary sibling. Keep its entire
     // workspace scoped to this attempt, including when the task is dropped.
@@ -268,15 +281,7 @@ async fn download(
         }
     }
 
-    publish(
-        app,
-        job.file_id,
-        &roots.storage_path,
-        &stored,
-        staged,
-        work.path(),
-    )
-    .await
+    publish(app, job.file_id, &roots.storage_path, &basename, staged).await
 }
 
 fn is_multipart(remote_container: Option<&str>) -> bool {
@@ -313,37 +318,36 @@ async fn download_split(
     Ok(())
 }
 
-/// Hold the previous bytes through the catalog commit, including on a failed
-/// explicit refresh. Both the backup and staged data are on the cache volume.
+/// Publish to an unused filename and keep it only if the catalog update succeeds.
 async fn publish(
     app: &Services,
     file_id: i64,
     storage_root: &str,
-    stored: &Path,
-    staged: tempfile::TempPath,
-    work: &Path,
+    basename: &str,
+    mut staged: tempfile::TempPath,
 ) -> Result<PathBuf, String> {
-    let path =
-        std::path::absolute(Path::new(storage_root).join(stored)).map_err(|e| e.to_string())?;
     let _write = app.cache_access.write().await;
-    let previous = if path.try_exists().map_err(|e| e.to_string())? {
-        let backup = work.join("previous");
-        // Some library volumes do not support hard links.
-        if fs::hard_link(&path, &backup).is_err() {
-            tokio::fs::copy(&path, &backup)
-                .await
-                .map_err(|e| format!("Cannot preserve {}: {e}", path.display()))?;
+    let root = std::path::absolute(storage_root).map_err(|e| e.to_string())?;
+    let mut suffix = 1_usize;
+    let (stored, path) = loop {
+        let filename = if suffix == 1 {
+            format!("{file_id}_{basename}")
+        } else {
+            format!("{file_id}-{suffix}_{basename}")
+        };
+        let stored = Path::new(".cache").join(filename);
+        let path = root.join(&stored);
+        match staged.persist_noclobber(&path) {
+            Ok(()) => break (stored, path),
+            Err(e) if e.error.kind() == ErrorKind::AlreadyExists => {
+                staged = e.path;
+                suffix += 1;
+            }
+            Err(e) => return Err(format!("Cannot publish {}: {e}", path.display())),
         }
-        Some(backup)
-    } else {
-        None
     };
-    staged
-        .persist(&path)
-        .map_err(|e| format!("Cannot publish {}: {e}", path.display()))?;
     let mut rollback = PublishedCopy {
         path: &path,
-        previous,
         committed: false,
     };
     let updated = sqlx::query(
@@ -366,23 +370,18 @@ async fn publish(
 
 struct PublishedCopy<'a> {
     path: &'a Path,
-    previous: Option<PathBuf>,
     committed: bool,
 }
 
 impl Drop for PublishedCopy<'_> {
     fn drop(&mut self) {
-        if !self.committed {
-            let result = match &self.previous {
-                Some(backup) => fs::rename(backup, self.path),
-                None => fs::remove_file(self.path),
-            };
-            if let Err(e) = result {
-                eprintln!(
-                    "Could not roll back cache publication at {}: {e}",
-                    self.path.display()
-                );
-            }
+        if !self.committed
+            && let Err(e) = fs::remove_file(self.path)
+        {
+            eprintln!(
+                "Could not roll back cache publication at {}: {e}",
+                self.path.display()
+            );
         }
     }
 }
