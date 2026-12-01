@@ -7,6 +7,7 @@ mod field;
 mod icon;
 mod layout;
 mod overlay;
+pub mod picker;
 mod table;
 #[cfg(test)]
 pub(crate) mod testing;
