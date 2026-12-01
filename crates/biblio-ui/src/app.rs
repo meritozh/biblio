@@ -60,6 +60,7 @@ pub struct App {
     pub sources: Signal<Vec<String>>,
     pub roots: Stored<std::collections::HashMap<String, String>>,
     pub browse: catalog::BrowseState,
+    pub editor: detail::editor::Editor,
     pub named_browse: catalog::BrowseState,
     pub named_records: Stored<Vec<(i64, String)>>,
     /// Bumped to ask the library's search field for the keyboard focus.
@@ -293,6 +294,7 @@ pub fn start(dir: PathBuf, writes: reader::writes::ReaderWrites) -> AnyElement {
                 workspace(App {
                     service: stored(db),
                     browse: catalog::BrowseState::new(),
+                    editor: detail::editor::Editor::new(),
                     named_browse: catalog::BrowseState::new(),
                     named_records: stored(Vec::new()),
                     find: signal(0),
@@ -511,6 +513,7 @@ fn workspace(app: App) -> AnyElement {
     view()
         .size_full()
         .child(pages)
+        .child(app.editor.dialog(app))
         .child(settings::dialog(app))
         .into_element()
 }

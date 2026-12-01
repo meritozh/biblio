@@ -1,4 +1,5 @@
 //! One file: its slip, the commands about it, and its form.
+pub mod editor;
 use crate::{
     app::{App, Page},
     ui::*,
@@ -130,7 +131,7 @@ pub fn screen(app: App, id: i64) -> AnyElement {
     .into_element()
 }
 
-fn reveal_in_folder(app: App, path: String) {
+pub(crate) fn reveal_in_folder(app: App, path: String) {
     #[cfg(target_os = "macos")]
     let result = std::process::Command::new("open")
         .arg("-R")
@@ -235,21 +236,28 @@ fn actions(app: App, file: &api::FileWithDetails) -> impl IntoElement {
             },
         ));
     }
-    m.child(menu_separator())
-        .child(menu_danger("Delete file and library record", Icon::Trash, move || {
-            ask(
-                format!("Delete “{name}”?"),
-                "The file is removed from storage, including any remote copy, and its library record is deleted. This cannot be undone.",
-                "Delete",
-                true,
-                move || {
-                    app.job(file::delete_move::file_delete(app.db(), id), move |_| {
-                        app.page.set(Page::Library);
-                        app.refresh();
-                    })
-                },
-            )
-        }))
+    m.child(menu_separator()).child(menu_danger(
+        "Delete file and library record",
+        Icon::Trash,
+        move || delete_file(app, id, &name),
+    ))
+}
+
+pub(crate) fn delete_file(app: App, id: i64, name: &str) {
+    ask(
+        format!("Delete “{name}”?"),
+        "The file and its library record are deleted, including any remote copy. This cannot be undone.",
+        "Delete",
+        true,
+        move || {
+            app.job(file::delete_move::file_delete(app.db(), id), move |_| {
+                if app.page.get_untracked() == Page::File(id) {
+                    crate::reader::navigation::back(app);
+                }
+                app.refresh();
+            });
+        },
+    )
 }
 
 fn file_page(app: App, file: &api::FileWithDetails) -> AnyElement {

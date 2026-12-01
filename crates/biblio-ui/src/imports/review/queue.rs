@@ -133,7 +133,10 @@ fn submit(app: App) {
     let mut duplicates = BTreeSet::new();
     for item in &all {
         let d = Draft::read(app, item);
-        let key = (d.category, d.name.trim().to_lowercase());
+        let key = (
+            d.values.category_id,
+            d.values.display_name.trim().to_lowercase(),
+        );
         if !names.insert(key.clone()) {
             duplicates.insert(key);
         }
@@ -142,11 +145,14 @@ fn submit(app: App) {
     for item in all.into_iter().filter(|p| selected.contains(&p.path)) {
         let draft = Draft::read(app, &item);
         if item.duplicate_of.is_some()
-            || duplicates.contains(&(draft.category, draft.name.trim().to_lowercase()))
+            || duplicates.contains(&(
+                draft.values.category_id,
+                draft.values.display_name.trim().to_lowercase(),
+            ))
         {
             app.message.set(format!(
                 "Review the duplicate “{}” before importing the selection.",
-                draft.name
+                draft.values.display_name
             ));
             return;
         }

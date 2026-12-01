@@ -10,6 +10,7 @@ pub mod collections;
 pub mod create_replace;
 pub mod delete_move;
 pub mod duplicates;
+pub mod edit;
 pub mod folder_import;
 pub mod listing;
 mod query_filter;

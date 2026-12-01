@@ -4,7 +4,7 @@ use super::*;
 use crate::reader::navigation;
 use biblio_core::commands::text_open::Entry;
 use nsh_base::{DataTable, DataTableApi, DataTableContextMenu, DataTableElement, DataTableRange};
-use nsh_core::element::desktop::{MenuItem, popup_menu_at};
+use nsh_core::element::desktop::popup_menu_at;
 
 fn press_file(app: App, id: i64, title: &str, selection: Selection) {
     if selection.active.get_untracked() {
@@ -154,6 +154,7 @@ pub(super) fn file_table(
         Col::muted("status", "Status", Some(140.)),
         Col::muted("added", "Added", Some(110.)),
         Col::custom("favorite", "", Some(44.)),
+        Col::custom("actions", "", Some(44.)),
     ];
     let keys: Rc<Vec<&'static str>> = Rc::new(cols.iter().map(|c| c.key).collect());
     let rows = move || {
@@ -178,6 +179,12 @@ pub(super) fn file_table(
     };
     let cell = move |c: &nsh_base::DataTableCell| -> AnyElement {
         let at = c.row as usize;
+        if c.key.as_str() == "actions" {
+            return files
+                .at(at)
+                .map(|s| actions::button(app, &s.file, selection))
+                .unwrap_or_else(|| view().into_element());
+        }
         if c.key.as_str() == "favorite" {
             let on = files.at(at).is_some_and(|s| s.file.is_favorite);
             return view()
@@ -264,6 +271,9 @@ pub(super) fn file_table(
                             return;
                         };
                         let id = item.file.id;
+                        if pressed_key(&keys, p) == Some("actions") {
+                            return;
+                        }
                         if pressed_key(&keys, p) == Some("favorite") {
                             app.save(file::update_favorite::file_set_favorite(
                                 app.db(),
@@ -282,12 +292,8 @@ pub(super) fn file_table(
                             api.clear_menu_target();
                             return;
                         };
-                        let id = item.file.id;
                         let closed = popup_menu_at(
-                            vec![
-                                MenuItem::new("View details")
-                                    .on_select(move || crate::reader::navigation::details(app, id)),
-                            ],
+                            actions::native(app, &item.file, selection),
                             point(hit.x, hit.y),
                         );
                         spawn(async move {
@@ -455,10 +461,20 @@ pub(super) fn lucky_picks(
                             view()
                                 .gap(px(6.))
                                 .min_w_0()
-                                .child(detail::card_face(app, file, move || {
-                                    open.set(false);
-                                    press_file(app, id, &title, selection);
-                                }))
+                                .child(
+                                    view()
+                                        .child(detail::card_face(app, file, move || {
+                                            open.set(false);
+                                            press_file(app, id, &title, selection);
+                                        }))
+                                        .child(
+                                            view()
+                                                .absolute()
+                                                .right(px(6.))
+                                                .bottom(px(6.))
+                                                .child(actions::button(app, file, selection)),
+                                        ),
+                                )
                                 .child(
                                     label(file.display_name.clone())
                                         .font_weight(FontWeight::MEDIUM)
@@ -527,6 +543,7 @@ fn favorite(app: App, id: i64, on: bool) -> impl IntoElement {
         .rounded(px(RADIUS))
         .bg(sheet)
         .opacity(if on { 1. } else { 0. })
+        .group_hover(|s| s.opacity(1.))
         .transition()
         .duration(tween(INSTANT))
         .hover(|s| s.opacity(1.))
@@ -565,39 +582,6 @@ fn storage_mark(file: &FileListItem) -> View {
         ))
 }
 
-/// The commands about one file, for its context menu.
-fn file_menu(app: App, file: &FileListItem, selection: Selection, about: View) -> impl IntoElement {
-    let id = file.id;
-    let on = file.is_favorite;
-    let path = file.path.clone();
-    context_menu(about)
-        .child(menu_item("View details", Some(Icon::Open), move || {
-            crate::reader::navigation::details(app, id)
-        }))
-        .child(menu_item(
-            if on { "Unfavorite" } else { "Favorite" },
-            Some(Icon::Star),
-            move || app.save(file::update_favorite::file_set_favorite(app.db(), id, !on)),
-        ))
-        .child(menu_item("Copy path", Some(Icon::Copy), move || {
-            set_clipboard(path.clone());
-            app.message.set("Path copied".into());
-        }))
-        .child(menu_separator())
-        .child(menu_item(
-            if selection.ids.with_untracked(|s| s.contains(&id)) {
-                "Deselect"
-            } else {
-                "Select"
-            },
-            Some(Icon::Select),
-            move || {
-                selection.active.set(true);
-                selection.toggle(id);
-            },
-        ))
-}
-
 /// One file on the grid: its cover (or typeset slip) with the favourite
 /// and storage marks, the title and the authors under it.
 fn slip(app: App, item: &Shelved, selection: Selection) -> AnyElement {
@@ -606,6 +590,7 @@ fn slip(app: App, item: &Shelved, selection: Selection) -> AnyElement {
     let title = file.display_name.clone();
     let authors = authors_of(file);
     let cover = view()
+        .group()
         .w_full()
         .child(detail::card_face(app, file, move || {
             press_file(app, id, &title, selection)
@@ -630,6 +615,13 @@ fn slip(app: App, item: &Shelved, selection: Selection) -> AnyElement {
                 .right(px(12.))
                 .child(selection.control(id, &file.display_name)),
         );
+    let cover = cover.child(
+        view()
+            .absolute()
+            .bottom(px(8.))
+            .right(px(8.))
+            .child(actions::button(app, file, selection)),
+    );
     let mut body = view().w_full().min_w_0().gap(px(4.)).child(cover).child(
         label(file.display_name.clone())
             .font_weight(FontWeight::MEDIUM)
@@ -642,5 +634,5 @@ fn slip(app: App, item: &Shelved, selection: Selection) -> AnyElement {
     for (name, value) in &item.fields {
         body = body.child(caption(format!("{name} · {value}")).number_of_lines(1));
     }
-    file_menu(app, file, selection, body).into_element()
+    actions::context(app, file, selection, body)
 }

@@ -97,6 +97,13 @@ impl Selection {
                             .text_color(ink)
                             .min_w(px(88.)),
                     )
+                    .child(menu(trigger("Select first",None,true,true)).children([10,25,50,100].map(|n|{
+                        menu_item(format!("First {n}"),None,move ||{
+                            self.ids.set(untracked(shown).into_iter().filter(|id|!app.transfers.active(*id)).take(n).collect());
+                        })
+                    })).child(menu_item("All eligible",None,move ||{
+                        self.ids.set(untracked(shown).into_iter().filter(|id|!app.transfers.active(*id)).collect());
+                    })))
                     .child(ghost("Select all shown", move || {
                         let shown = untracked(shown);
                         self.ids.update(|s| s.extend(shown));

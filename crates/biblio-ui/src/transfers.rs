@@ -76,6 +76,16 @@ impl Transfers {
         panel.shown.set(true);
     }
 
+    pub fn active(self, id: i64) -> bool {
+        self.0.iter().any(|p| {
+            p.rows.with(|rows| {
+                rows.iter().any(|r| {
+                    r.key == id && matches!(r.status, RowStatus::Queued | RowStatus::Running { .. })
+                })
+            })
+        })
+    }
+
     pub fn panels(self, import: AnyElement) -> AnyElement {
         let mut panels = vec![import];
         for p in self.0 {

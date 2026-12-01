@@ -470,10 +470,11 @@ pub async fn rename_file_to_match_metadata(
         return Ok(());
     };
 
-    let new_path = get_unique_destination(&parent.join(&sanitized));
-    if new_path == current_path {
+    let target = parent.join(&sanitized);
+    if target == current_path {
         return Ok(());
     }
+    let new_path = get_unique_destination(&target);
     let new_path_str = new_path.to_string_lossy().to_string();
     let new_stored = crate::path_resolve::to_relative_local(&new_path_str, &roots.storage_path);
 
@@ -516,6 +517,29 @@ async fn relocate_file_to_category_folder(
     stored_path: &str,
     target_category_id: i64,
 ) -> Result<bool, String> {
+    let Some((current_pb, dest_path, storage_canonical_str)) =
+        category_destination(pool, stored_path, target_category_id).await? else {
+        return Ok(false);
+    };
+    let final_path = move_file(&current_pb, &dest_path)?;
+    let final_path_str = final_path.to_string_lossy().to_string();
+    let new_stored =
+        crate::path_resolve::to_relative_local(&final_path_str, &storage_canonical_str);
+
+    sqlx::query("UPDATE files SET path = ? WHERE id = ?")
+        .bind(&new_stored)
+        .bind(file_id)
+        .execute(pool)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    Ok(true)
+}
+
+/// Prepare the physical paths for a local file changing category.
+pub(super) async fn category_destination(
+    pool: &sqlx::SqlitePool, stored_path: &str, target_category_id: i64,
+) -> Result<Option<(PathBuf,PathBuf,String)>,String> {
     let storage_row: Option<(String,)> =
         sqlx::query_as("SELECT value FROM app_settings WHERE key = 'storage_path'")
             .fetch_optional(pool)
@@ -555,7 +579,7 @@ async fn relocate_file_to_category_folder(
         crate::path_resolve::to_absolute("local", stored_path, &storage_canonical_str, "");
     if let Some(parent) = current_pb.parent() {
         if parent == dest_folder {
-            return Ok(false);
+            return Ok(None);
         }
     }
 
@@ -565,19 +589,7 @@ async fn relocate_file_to_category_folder(
         .ok_or("Invalid filename")?;
 
     let dest_path = dest_folder.join(filename);
-    let final_path = move_file(&current_pb, &dest_path)?;
-    let final_path_str = final_path.to_string_lossy().to_string();
-    let new_stored =
-        crate::path_resolve::to_relative_local(&final_path_str, &storage_canonical_str);
-
-    sqlx::query("UPDATE files SET path = ? WHERE id = ?")
-        .bind(&new_stored)
-        .bind(file_id)
-        .execute(pool)
-        .await
-        .map_err(|e| e.to_string())?;
-
-    Ok(true)
+    Ok(Some((current_pb,dest_path,storage_canonical_str)))
 }
 
 /// Move a file to the folder of a different category when category_id changes.

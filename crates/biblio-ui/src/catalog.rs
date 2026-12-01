@@ -18,6 +18,7 @@ use nsh_core::prelude::*;
 use serde_json::Value;
 use shelf::{file_grid, file_table, group_shelf, lucky_picks};
 use std::{rc::Rc, sync::Arc};
+mod actions;
 mod shelf;
 
 /// Files loaded at a time.
@@ -140,6 +141,7 @@ fn browse(
     category: Option<&Category>,
     named: Option<(bool, String, FilterCondition)>,
 ) -> AnyElement {
+    actions::watch_remote(app);
     let config = category
         .and_then(|c| c.view_config.as_deref())
         .and_then(|s| serde_json::from_str::<Value>(s).ok())
