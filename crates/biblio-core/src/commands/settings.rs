@@ -95,12 +95,13 @@ pub async fn settings_set(
                 }
             }
 
-            // Try to create a test file to verify write permission
-            let test_file = path.join(".biblio_test");
-            if std::fs::write(&test_file, b"").is_err() {
+            if tempfile::Builder::new()
+                .prefix(".biblio-write-check-")
+                .tempfile_in(&path)
+                .is_err()
+            {
                 return Err("STORAGE_PATH_NOT_WRITABLE".to_string());
             }
-            let _ = std::fs::remove_file(&test_file);
         }
     }
 
@@ -137,4 +138,36 @@ pub async fn storage_check_access(app: Library) -> Result<bool, String> {
 
     let path = std::path::PathBuf::from(&path);
     Ok(path.exists() && path.is_dir())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::commands::test_helpers::Profile;
+    use std::fs;
+
+    #[tokio::test]
+    async fn saving_storage_keeps_an_existing_biblio_test_file() {
+        let profile = Profile::new().await;
+        let new_storage = profile.sources;
+        let existing_file = new_storage.join(".biblio_test");
+        let existing_contents = b"existing file contents";
+        fs::write(&existing_file, existing_contents).unwrap();
+        let new_storage_path = new_storage.to_str().unwrap().to_owned();
+
+        settings_set(
+            profile.app.clone(),
+            "storage_path".into(),
+            new_storage_path.clone(),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            storage_get_path(profile.app).await.unwrap(),
+            Some(new_storage_path)
+        );
+        assert_eq!(fs::read(existing_file).unwrap(), existing_contents);
+        assert_eq!(fs::read_dir(new_storage).unwrap().count(), 1);
+    }
 }
