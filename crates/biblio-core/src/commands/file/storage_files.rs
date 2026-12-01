@@ -1,4 +1,6 @@
 use super::*;
+use std::path::Path;
+
 pub(super) fn get_unique_destination(dest: &std::path::Path) -> PathBuf {
     if !dest.exists() {
         return dest.to_path_buf();
@@ -222,6 +224,58 @@ pub(super) fn zip_dir(
     Ok(final_dest)
 }
 
+/// A rename inside the storage folder that is undone when dropped, unless
+/// `keep` is called. Works for files and directories.
+#[must_use]
+#[cfg_attr(not(test), expect(dead_code, reason = "Callers migrate in step 7"))]
+pub(crate) struct UndoableMove {
+    from: PathBuf,
+    to: PathBuf,
+    kept: bool,
+}
+
+#[cfg_attr(not(test), expect(dead_code, reason = "Callers migrate in step 7"))]
+impl UndoableMove {
+    /// Renames `from` to `to`, returning `TARGET_EXISTS` if `to` exists.
+    pub(crate) fn start(from: &Path, to: &Path) -> Result<Self, String> {
+        match fs::symlink_metadata(to) {
+            Ok(_) => return Err("TARGET_EXISTS".into()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.to_string()),
+        }
+
+        fs::rename(from, to).map_err(|error| error.to_string())?;
+        Ok(Self {
+            from: from.to_path_buf(),
+            to: to.to_path_buf(),
+            kept: false,
+        })
+    }
+
+    pub(crate) fn to(&self) -> &Path {
+        &self.to
+    }
+
+    /// Makes the move permanent.
+    pub(crate) fn keep(mut self) {
+        self.kept = true;
+    }
+}
+
+impl Drop for UndoableMove {
+    fn drop(&mut self) {
+        if !self.kept
+            && let Err(error) = fs::rename(&self.to, &self.from)
+        {
+            eprintln!(
+                "Could not move {} back to {}: {error}",
+                self.to.display(),
+                self.from.display()
+            );
+        }
+    }
+}
+
 /// Move a file, handling cross-drive moves
 /// Returns the final destination path
 pub(super) fn move_file(
@@ -253,4 +307,47 @@ pub(super) fn move_file(
     fs::remove_file(source).map_err(|e| format!("Failed to remove original: {}", e))?;
 
     Ok(final_dest)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn undoable_move_reverts_when_dropped() {
+        let storage = tempfile::tempdir().unwrap();
+        let from = storage.path().join("original");
+        let to = storage.path().join("renamed");
+        fs::create_dir(&from).unwrap();
+        fs::write(from.join("book.txt"), b"chapter one").unwrap();
+
+        let moved = UndoableMove::start(&from, &to).unwrap();
+        assert_eq!(moved.to(), to.as_path());
+        assert!(!from.exists());
+        assert_eq!(fs::read(to.join("book.txt")).unwrap(), b"chapter one");
+
+        drop(moved);
+        assert_eq!(fs::read(from.join("book.txt")).unwrap(), b"chapter one");
+        assert!(!to.exists());
+
+        UndoableMove::start(&from, &to).unwrap().keep();
+        assert!(!from.exists());
+        assert_eq!(fs::read(to.join("book.txt")).unwrap(), b"chapter one");
+    }
+
+    #[test]
+    fn undoable_move_refuses_an_existing_target() {
+        let storage = tempfile::tempdir().unwrap();
+        let from = storage.path().join("original.txt");
+        let to = storage.path().join("existing.txt");
+        fs::write(&from, b"original contents").unwrap();
+        fs::write(&to, b"existing contents").unwrap();
+
+        let error = UndoableMove::start(&from, &to)
+            .err()
+            .expect("the target already exists");
+        assert_eq!(error, "TARGET_EXISTS");
+        assert_eq!(fs::read(&from).unwrap(), b"original contents");
+        assert_eq!(fs::read(&to).unwrap(), b"existing contents");
+    }
 }
