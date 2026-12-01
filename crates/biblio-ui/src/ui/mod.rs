@@ -4,6 +4,7 @@
 mod button;
 mod choice;
 mod field;
+pub mod floating;
 mod icon;
 mod layout;
 mod overlay;

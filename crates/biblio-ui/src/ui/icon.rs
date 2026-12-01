@@ -26,6 +26,7 @@ pub enum Icon {
     Filter,
     Check,
     Close,
+    Minimize,
     Select,
     Shuffle,
     Copy,
@@ -81,6 +82,7 @@ impl Icon {
             Self::Filter => "M3.5 5h17l-6.5 8v6l-4 2v-8z",
             Self::Check => "M5 12.5l4.5 4.5L19 7.5",
             Self::Close => "M6.5 6.5l11 11 M17.5 6.5l-11 11",
+            Self::Minimize => "M5 12h14",
             Self::Select => "M4 4h16v16H4z M8 12.5l3 3 5-6.5",
             Self::Shuffle => {
                 "M3 7h3.5l11 10H21 M3 17h3.5l3.5-3.2 M14 10.2 17.5 7H21 M18.5 4.5 21 7l-2.5 2.5 M18.5 14.5 21 17l-2.5 2.5"
