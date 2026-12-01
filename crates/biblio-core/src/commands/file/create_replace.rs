@@ -182,10 +182,7 @@ pub async fn file_create(
 
     let (folder_name, schema_slug) = match cat_result {
         Some((Some(folder), _, slug)) => (folder, slug.to_ascii_lowercase()),
-        Some((None, name, slug)) => (
-            sanitize_folder_name(&name),
-            slug.to_ascii_lowercase(),
-        ),
+        Some((None, name, slug)) => (sanitize_folder_name(&name), slug.to_ascii_lowercase()),
         None => return Err("CATEGORY_NOT_FOUND".to_string()),
     };
 
@@ -413,7 +410,9 @@ pub async fn file_create(
         }
     };
 
-    if let Some(path) = staged_cover_path { app.covers.take(&path); }
+    if let Some(path) = staged_cover_path {
+        app.covers.take(&path);
+    }
     Ok(FileCreateResponse {
         id: file_id,
         source_disposed,
@@ -628,65 +627,14 @@ pub(super) async fn move_file_to_category_folder(
 
 #[cfg(test)]
 mod tests {
+    mod fixtures;
+
     use super::*;
     use crate::{
-        commands::{category::category_get, test_helpers::Profile},
+        commands::test_helpers::Profile,
         schema::{COMIC, GALGAME, NOVEL},
     };
-    use std::{io::Read, path::Path};
-
-    async fn import(
-        profile: &Profile,
-        source: &Path,
-        category_id: i64,
-    ) -> Result<FileCreateResponse, String> {
-        file_create(
-            profile.app.clone(),
-            source.to_str().unwrap().into(),
-            "Imported work".into(),
-            Some(category_id),
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-        )
-        .await
-    }
-
-    async fn stored_path(profile: &Profile, created: &FileCreateResponse) -> String {
-        file_get(profile.app.clone(), created.id)
-            .await
-            .unwrap()
-            .path
-    }
-
-    async fn assert_nothing_imported(profile: &Profile, category_id: i64) {
-        let listing = super::super::listing::file_list(
-            profile.app.clone(),
-            Some(category_id),
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-        )
-        .await
-        .unwrap();
-        assert_eq!(listing.total, 0);
-        let category = category_get(profile.app.clone(), category_id)
-            .await
-            .unwrap();
-        let folder = profile.storage.join(category.folder_name.unwrap());
-        assert!(fs::read_dir(folder).unwrap().next().is_none());
-        assert!(profile.trash.put_paths().is_empty());
-    }
+    use fixtures::{archive, assert_nothing_imported, entry_bytes, import, stored_path};
 
     #[tokio::test]
     async fn import_refuses_a_source_that_contains_the_storage_folder() {
@@ -755,16 +703,9 @@ mod tests {
         assert!(created.warning.is_none());
         assert!(!source.exists());
         assert_eq!(profile.trash.put_paths(), [canonical_source]);
-        let archive = fs::File::open(stored_path(&profile, &created).await).unwrap();
-        let mut archive = zip::ZipArchive::new(archive).unwrap();
-        assert_eq!(archive.len(), 1);
-        let mut page = Vec::new();
-        archive
-            .by_name("pages/page.png")
-            .unwrap()
-            .read_to_end(&mut page)
-            .unwrap();
-        assert_eq!(page, b"page");
+        let mut packed = archive(&profile, &created).await;
+        assert_eq!(packed.len(), 1);
+        assert_eq!(entry_bytes(&mut packed, "pages/page.png"), b"page");
     }
 
     #[tokio::test]
@@ -794,9 +735,8 @@ mod tests {
             assert!(!created.source_disposed);
             assert!(created.warning.is_none());
             assert!(source.join(name).is_file());
-            let archive = fs::File::open(stored_path(&profile, &created).await).unwrap();
-            let mut archive = zip::ZipArchive::new(archive).unwrap();
-            assert_eq!(archive.by_name(name).unwrap().size(), 0);
+            let mut packed = archive(&profile, &created).await;
+            assert_eq!(packed.by_name(name).unwrap().size(), 0);
         }
         assert!(profile.trash.put_paths().is_empty());
     }
@@ -813,7 +753,7 @@ mod tests {
         let created = import(&profile, &source, category).await.unwrap();
         assert!(!created.source_disposed);
         assert_eq!(
-            created.warning.unwrap(),
+            created.warning.as_deref().unwrap(),
             format!(
                 "The source stayed at {}: Trash is unavailable",
                 source.display()
@@ -821,16 +761,8 @@ mod tests {
         );
         assert_eq!(fs::read(source.join("game.dat")).unwrap(), b"game");
         assert_eq!(fs::read(source.join(".notes")).unwrap(), b"notes");
-        let record = file_get(profile.app.clone(), created.id).await.unwrap();
-        let archive = fs::File::open(record.path).unwrap();
-        let mut archive = zip::ZipArchive::new(archive).unwrap();
-        let mut bytes = Vec::new();
-        archive
-            .by_name("game.dat")
-            .unwrap()
-            .read_to_end(&mut bytes)
-            .unwrap();
-        assert_eq!(bytes, b"game");
+        let mut packed = archive(&profile, &created).await;
+        assert_eq!(entry_bytes(&mut packed, "game.dat"), b"game");
     }
 
     #[tokio::test]
