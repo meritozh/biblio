@@ -10,6 +10,7 @@ pub(crate) mod testing;
 mod icon;
 mod layout;
 mod overlay;
+pub mod picker;
 mod table;
 mod theme;
 

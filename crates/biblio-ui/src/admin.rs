@@ -233,7 +233,13 @@ fn category_form(
         cat.map(|c| c.schema_slug.clone())
             .unwrap_or_else(|| "novel".into()),
     );
-    let config = signal(cat.and_then(|c| c.view_config.clone()).unwrap_or_default());
+    let config = signal(
+        cat.and_then(|c| c.view_config.as_deref())
+            .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+            .filter(|v| v.is_object())
+            .unwrap_or_else(|| serde_json::json!({})),
+    );
+    let defs = stored(schemas_of(schemas));
     let mut options = wrap().gap(px(6.));
     for s in schemas {
         let id = s.schema.id.clone();
@@ -255,7 +261,11 @@ fn category_form(
             let name = name.get_untracked();
             let desc = Some(desc.get_untracked());
             let slug = slug.get_untracked();
-            let cfg = Some(config.get_untracked()).filter(|s| !s.trim().is_empty());
+            let cfg = config.with_untracked(|v| {
+                v.as_object()
+                    .filter(|o| !o.is_empty())
+                    .map(|_| v.to_string())
+            });
             let clear = cfg.is_none();
             let close = move || open.set(false);
             if let Some(id) = id {
@@ -285,14 +295,101 @@ fn category_form(
         .child(field("Category name", name))
         .child(field("Description", desc))
         .child(view().gap_1().child(field_label("Schema")).child(options))
-        .child(reveal("Advanced", None, advanced, move || {
-            view()
-                .pl(px(28.))
-                .child(field_help(
-                    "View defaults (JSON)",
-                    "Default sort, filters and grouping for this category.",
-                    config,
-                ))
+        .child(reveal("View defaults", None, advanced, move || {
+            let grouping = select(
+                "Default view",
+                vec![
+                    ("flat".into(), "All files".into()),
+                    ("author".into(), "By author".into()),
+                    ("name_prefix".into(), "By series".into()),
+                ],
+                move || Some(config.with(|v| v["view_mode"].as_str().unwrap_or("flat").to_owned())),
+                move |key| config.update(|v| v["view_mode"] = key.into()),
+            );
+            let sort = dynamic(move || {
+                let schema = slug.get();
+                let mut sorts = vec![
+                    ("name".into(), "Name".into()),
+                    ("created".into(), "Date added".into()),
+                    ("updated".into(), "Date modified".into()),
+                ];
+                defs.with(|defs| {
+                    if let Some(d) = defs.iter().find(|d| d.schema.id == schema) {
+                        sorts.extend(
+                            d.fields
+                                .iter()
+                                .filter(|f| f.semantic.is_none() && f.sortable)
+                                .map(|f| (format!("field:{}", f.field_key), f.label.clone())),
+                        );
+                    }
+                });
+                select(
+                    "Default sort",
+                    sorts,
+                    move || {
+                        Some(config.with(|v| v["sort"]["by"].as_str().unwrap_or("name").to_owned()))
+                    },
+                    move |key| config.update(|v| v["sort"]["by"] = key.into()),
+                )
+            });
+            let conditions = dynamic(move || {
+                let schema = slug.get();
+                let conditions = config.with_untracked(|v| {
+                    serde_json::from_value::<Vec<file::FilterCondition>>(v["conditions"].clone())
+                        .unwrap_or_default()
+                });
+                let fields = defs.with(|v| crate::filters::custom_fields(v, Some(&schema)));
+                let db = app.db();
+                app.load(
+                    async move {
+                        let names = crate::filters::condition_names(db, &conditions).await?;
+                        Ok((names, conditions))
+                    },
+                    move |(names, conditions)| {
+                        crate::filters::conditions_editor(
+                            app.db(),
+                            conditions.clone(),
+                            names.clone(),
+                            fields.clone(),
+                            crate::filters::Commit::Immediate(std::rc::Rc::new(move |cs| {
+                                config.update(|v| v["conditions"] = serde_json::json!(cs))
+                            })),
+                        )
+                    },
+                )
+            });
+            stack()
+                .child(field_label("Default view"))
+                .child(grouping)
+                .child(field_label("Default sort"))
+                .child(sort)
+                .child(
+                    tick(
+                        "Descending order".into(),
+                        move || config.with(|v| v["sort"]["desc"].as_bool().unwrap_or(false)),
+                        move || {
+                            config.update(|v| {
+                                v["sort"]["desc"] =
+                                    (!v["sort"]["desc"].as_bool().unwrap_or(false)).into()
+                            })
+                        },
+                    )
+                    .child(label("Descending order")),
+                )
+                .child(field_label("Default filters"))
+                .child(conditions)
+                .child(field_label("Open with"))
+                .child(
+                    input_face()
+                        .label("Open with")
+                        .placeholder("System default")
+                        .value(move || {
+                            config.with(|v| v["open_app"].as_str().unwrap_or("").to_owned())
+                        })
+                        .on_change(move |v: &str| {
+                            config.update(|c| c["open_app"] = v.trim().into())
+                        }),
+                )
                 .into_element()
         }))
         .child(dialog_actions(open, submit))
@@ -300,10 +397,10 @@ fn category_form(
 }
 
 fn cleanup_tools(app: App) -> AnyElement {
-    let from = signal(String::new());
-    let to = signal(String::new());
+    let from = signal(None);
+    let to = signal(None);
     let cat = signal(None);
-    let assign = signal(String::new());
+    let assign = signal(None);
     let db = app.db();
     view()
         .gap_2()
@@ -394,10 +491,9 @@ fn cleanup_tools(app: App) -> AnyElement {
             view()
                 .gap_2()
                 .child(
-                    row()
-                        .gap_2()
-                        .child(input("Source author ID", from).flex_1())
-                        .child(input("Destination author ID", to).flex_1()),
+                    wrap()
+                        .child(crate::names::choose(app, false, "Source author", from))
+                        .child(crate::names::choose(app, false, "Destination author", to)),
                 )
                 .child(confirm(
                     "Merge authors",
@@ -405,12 +501,10 @@ fn cleanup_tools(app: App) -> AnyElement {
                     "The source author's files move to the destination and the source is deleted.",
                     true,
                     move || {
-                        if let (Ok(a), Ok(b)) =
-                            (from.get_untracked().parse(), to.get_untracked().parse())
-                        {
+                        if let (Some(a), Some(b)) = (from.get_untracked(), to.get_untracked()) {
                             app.save(author::author_merge(app.db(), a, b));
                         } else {
-                            app.message.set("Enter both author IDs".into());
+                            app.message.set("Choose both authors".into());
                         }
                     },
                 )),
@@ -421,15 +515,14 @@ fn cleanup_tools(app: App) -> AnyElement {
             view()
                 .gap_2()
                 .child(crate::detail::category_picker(app, cat))
-                .child(input("Author ID", assign))
+                .child(crate::names::choose(app, false, "Choose author", assign))
                 .child(confirm(
                     "Assign to authorless files",
                     "Assign this author to every authorless file?",
                     "Only files in the chosen category without any author change.",
                     false,
                     move || {
-                        if let (Some(cat), Ok(id)) =
-                            (cat.get_untracked(), assign.get_untracked().parse())
+                        if let (Some(cat), Some(id)) = (cat.get_untracked(), assign.get_untracked())
                         {
                             app.local_job(
                                 file::reanalyze::file_assign_author_to_authorless(
@@ -440,8 +533,7 @@ fn cleanup_tools(app: App) -> AnyElement {
                                 move |r| app.message.set(format!("{} files updated", r.assigned)),
                             );
                         } else {
-                            app.message
-                                .set("Choose a category and enter an author ID".into());
+                            app.message.set("Choose a category and an author".into());
                         }
                     },
                 )),

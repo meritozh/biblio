@@ -106,6 +106,26 @@ pub fn select(
     value: impl Fn() -> Option<String> + Copy + 'static,
     choose: impl Fn(String) + 'static,
 ) -> nsh_base::SelectElement {
+    select_face(name, items, value, choose, false)
+}
+
+/// The select face sized for a condition row. The row sets its column width.
+pub(crate) fn row_select(
+    name: &str,
+    items: Vec<(String, String)>,
+    value: impl Fn() -> Option<String> + Copy + 'static,
+    choose: impl Fn(String) + 'static,
+) -> nsh_base::SelectElement {
+    select_face(name, items, value, choose, true)
+}
+
+fn select_face(
+    name: &str,
+    items: Vec<(String, String)>,
+    value: impl Fn() -> Option<String> + Copy + 'static,
+    choose: impl Fn(String) + 'static,
+    compact: bool,
+) -> nsh_base::SelectElement {
     let titles = items.clone();
     let current = move || {
         value().and_then(|v| {
@@ -144,8 +164,8 @@ pub fn select(
                 .items_center()
                 .justify_between()
                 .gap_2()
-                .min_h(px(32.))
-                .min_w(px(200.))
+                .min_h(px(if compact { 28. } else { 32. }))
+                .min_w(px(if compact { 0. } else { 200. }))
                 .px(px(10.))
                 .rounded(px(RADIUS))
                 .border_1()
@@ -155,7 +175,7 @@ pub fn select(
                 .focus(|s| s.border_color(accent).outline(px(2.)).outline_color(tint))
                 .child(
                     text(move || current().unwrap_or_else(|| "Choose…".into()))
-                        .text_size(px(14.))
+                        .text_size(px(if compact { 13. } else { 14. }))
                         .text_color(move || {
                             if value().is_some() {
                                 ink()

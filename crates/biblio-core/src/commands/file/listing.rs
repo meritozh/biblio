@@ -315,3 +315,14 @@ pub async fn card_metadata(
     }
     Ok(values)
 }
+
+/// Resolve only the dictionary entries used by the current filters.
+pub async fn filter_names(
+    db: Library, tags: Vec<i64>, authors: Vec<i64>,
+) -> Result<(Vec<(i64,String)>,Vec<(i64,String)>),String> {
+    let tags = sqlx::query_as("SELECT id,name FROM tags WHERE id IN (SELECT value FROM json_each(?))")
+        .bind(serde_json::json!(tags).to_string()).fetch_all(&db.pool).await.map_err(|e|e.to_string())?;
+    let authors = sqlx::query_as("SELECT id,name FROM authors WHERE id IN (SELECT value FROM json_each(?))")
+        .bind(serde_json::json!(authors).to_string()).fetch_all(&db.pool).await.map_err(|e|e.to_string())?;
+    Ok((tags,authors))
+}

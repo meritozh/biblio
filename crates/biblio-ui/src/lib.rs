@@ -4,6 +4,7 @@ mod catalog;
 mod detail;
 mod filters;
 mod imports;
+mod names;
 mod paged;
 mod reader;
 mod search;

@@ -3,6 +3,10 @@ use biblio_core::commands::{file::FilterCondition, settings as prefs};
 use nsh_core::prelude::*;
 use std::collections::BTreeMap;
 
+mod conditions;
+pub use conditions::{Commit, CustomField, NameKind, conditions_editor};
+use std::rc::Rc;
+
 const OPS: &[(&str, &str, &[&str])] = &[
     (
         "Authors",
@@ -38,7 +42,12 @@ const OPS: &[(&str, &str, &[&str])] = &[
 type Presets = BTreeMap<String, Vec<FilterCondition>>;
 /// The Filters button and its popover: build a condition (field,
 /// operator, value), add it, and keep named presets.
-pub fn editor(app: App, chips: Signal<Vec<Chip>>) -> AnyElement {
+pub fn editor(
+    app: App,
+    chips: Signal<Vec<Chip>>,
+    schema: Option<String>,
+    open: Signal<bool>,
+) -> AnyElement {
     let opener = trigger("Filters", Some(Icon::Filter), true, false)
         .border_color(clear)
         .child(dynamic(move || {
@@ -62,103 +71,109 @@ pub fn editor(app: App, chips: Signal<Vec<Chip>>) -> AnyElement {
                 )
                 .into_element()
         }));
+    let schema = stored(schema);
     popover(opener, move || {
-        let field = signal(0usize);
-        let op = signal("includes".to_owned());
-        let value = signal(String::new());
-        let key = signal(String::new());
-        let fields = OPS
-            .iter()
-            .enumerate()
-            .map(|(i, (name, _, _))| (i.to_string(), name.to_string()))
-            .collect::<Vec<_>>();
-        view()
-            .gap_3()
-            .child(subheading("Add a condition"))
-            .child(view().gap_1().child(field_label("Field")).child(select(
-                "Field",
-                fields,
-                move || Some(field.get().to_string()),
-                move |v| {
-                    let i = v.parse().unwrap_or(0);
-                    field.set(i);
-                    op.set(OPS[i].2[0].into());
-                    value.set(String::new());
-                },
-            )))
-            .child(dynamic(move || {
-                let mut ops = wrap().gap(px(6.));
-                for o in OPS[field.get()].2 {
-                    ops = ops.child(choice(
-                        op_caption(o),
-                        move || op.with(|v| v == o),
-                        move || op.set((*o).into()),
-                    ));
-                }
-                view().gap_1().child(field_label("Condition")).child(ops)
-            }))
-            .child(when(
-                move || OPS[field.get()].1 == "custom",
-                move || crate::ui::field("Metadata key", key),
-            ))
-            .child(dynamic(move || {
-                let f = OPS[field.get()].1;
-                let op = op.get();
-                if matches!(op.as_str(), "empty" | "not_empty") {
-                    return view().into_element();
-                }
-                let options: &[&str] = match f {
-                    "file_status" => &["available", "missing", "moved"],
-                    "storage_kind" => &["local", "remote"],
-                    "favorite" => &["true", "false"],
-                    _ => &[],
-                };
-                let name = match (f, op.as_str()) {
-                    ("authors", "includes") => "Author ID",
-                    ("tags", "includes" | "excludes") => "Tag ID",
-                    ("tags", "includes_any" | "excludes_any") => "Tag IDs, comma-separated",
-                    _ => "Value",
-                };
-                if options.is_empty() {
-                    return crate::ui::field(name, value).into_element();
-                }
-                let mut line = wrap().gap(px(6.));
-                for opt in options {
-                    line = line.child(choice(
-                        *opt,
-                        move || value.with(|v| v == opt),
-                        move || value.set((*opt).into()),
-                    ));
-                }
-                view()
-                    .gap_1()
-                    .child(field_label(name))
-                    .child(line)
-                    .into_element()
-            }))
-            .child(control(
-                "Add condition",
-                Variant::Primary,
-                ButtonSize::Sm,
-                Some(Icon::Plus),
-                move || match condition(
-                    OPS[field.get_untracked()].1,
-                    op.get_untracked(),
-                    value.get_untracked(),
-                    key.get_untracked(),
-                ) {
-                    Ok(c) => {
-                        chips.update(|v| v.push(chip(c)));
-                        value.set(String::new());
-                    }
-                    Err(e) => app.message.set(e),
-                },
-            ))
-            .child(separator())
-            .child(presets(app, chips))
+        let conditions =
+            chips.with_untracked(|v| v.iter().map(|c| c.1.clone()).collect::<Vec<_>>());
+        let db = app.db();
+        let scope = schema.get();
+        let form = app.load(
+            async move {
+                let defs = biblio_core::commands::schemas::schema_list(db.clone()).await?;
+                let fields = custom_fields(&defs, scope.as_deref());
+                let names = condition_names(db, &conditions).await?;
+                Ok((conditions, fields, names))
+            },
+            move |(conditions, fields, names)| {
+                conditions_editor(
+                    app.db(),
+                    conditions.clone(),
+                    names.clone(),
+                    fields.clone(),
+                    Commit::Buffered {
+                        apply: Rc::new(move |v| {
+                            chips.set(v.into_iter().map(chip).collect());
+                            open.set(false);
+                        }),
+                        cancel: Rc::new(move || open.set(false)),
+                    },
+                )
+            },
+        );
+        scroll()
+            .max_h(move || window().height * 0.62)
+            .child(
+                stack()
+                    .child(form)
+                    .child(separator())
+                    .child(presets(app, chips)),
+            )
             .into_element()
     })
+    .popup_style(|s| {
+        popup(s)
+            .p_3()
+            .w(move || (window().width - px(24.)).min(px(580.)))
+            .min_w_0()
+    })
+    .open(move || Some(open.get()))
+    .on_open_change(move |e: &nsh_base::PopoverEvent| {
+        if let nsh_base::PopoverEvent::OpenChange(next, _) = e {
+            open.set(*next);
+        }
+    })
     .into_element()
+}
+
+pub fn custom_fields(
+    defs: &[biblio_core::commands::schemas::SchemaDefinition],
+    schema: Option<&str>,
+) -> Vec<CustomField> {
+    let mut fields = BTreeMap::new();
+    for def in defs
+        .iter()
+        .filter(|d| schema.is_none_or(|s| d.schema.id == s))
+    {
+        for f in def
+            .fields
+            .iter()
+            .filter(|f| f.semantic.is_none() && f.filterable)
+        {
+            fields
+                .entry(f.field_key.clone())
+                .or_insert_with(|| f.label.clone());
+        }
+    }
+    fields
+        .into_iter()
+        .map(|(key, label)| CustomField { key, label })
+        .collect()
+}
+
+pub async fn condition_names(
+    db: biblio_core::Library,
+    conditions: &[FilterCondition],
+) -> Result<BTreeMap<(NameKind, i64), String>, String> {
+    let tags = conditions
+        .iter()
+        .flat_map(|c| {
+            c.tag_id
+                .into_iter()
+                .chain(c.tag_ids.iter().flatten().copied())
+        })
+        .collect();
+    let authors = conditions.iter().filter_map(|c| c.author_id).collect();
+    let (tags, authors) =
+        biblio_core::commands::file::listing::filter_names(db, tags, authors).await?;
+    Ok(tags
+        .into_iter()
+        .map(|(id, n)| ((NameKind::Tag, id), n))
+        .chain(
+            authors
+                .into_iter()
+                .map(|(id, n)| ((NameKind::Author, id), n)),
+        )
+        .collect())
 }
 /// How an operator reads in the condition builder.
 fn op_caption(op: &str) -> &'static str {
@@ -210,73 +225,6 @@ pub fn chip(c: FilterCondition) -> Chip {
         .to_owned(),
         c,
     )
-}
-fn condition(field: &str, op: String, raw: String, key: String) -> Result<FilterCondition, String> {
-    let mut c = FilterCondition {
-        field: field.into(),
-        op,
-        ..Default::default()
-    };
-    let value = raw.trim();
-    if field == "custom" {
-        if key.trim().is_empty() {
-            return Err("Enter a metadata key".into());
-        }
-        c.key = Some(key.trim().into());
-    }
-    match c.op.as_str() {
-        "empty" | "not_empty" => {}
-        "count_gte" | "count_lt" | "length_gte" | "length_lt" => {
-            c.n = Some(
-                value
-                    .parse::<i64>()
-                    .ok()
-                    .filter(|v| *v >= 0)
-                    .ok_or("Enter a nonnegative count")?,
-            )
-        }
-        "includes" | "excludes" => {
-            let id = value
-                .parse::<i64>()
-                .ok()
-                .filter(|v| *v > 0)
-                .ok_or("Enter a positive ID")?;
-            if field == "authors" {
-                c.author_id = Some(id)
-            } else {
-                c.tag_id = Some(id)
-            }
-        }
-        "includes_any" | "excludes_any" => {
-            c.tag_ids = Some(
-                value
-                    .split(',')
-                    .map(|s| {
-                        s.trim()
-                            .parse::<i64>()
-                            .ok()
-                            .filter(|v| *v > 0)
-                            .ok_or("Enter tag IDs separated by commas")
-                    })
-                    .collect::<Result<_, _>>()?,
-            )
-        }
-        _ if value.is_empty() => return Err("Enter a filter value".into()),
-        _ if field == "favorite" => {
-            c.value = Some(serde_json::json!(
-                value.parse::<bool>().map_err(|_| "Choose true or false")?
-            ))
-        }
-        _ if field == "file_status" && !["available", "missing", "moved"].contains(&value) => {
-            return Err("Choose a status".into());
-        }
-        _ if field == "storage_kind" && !["local", "remote"].contains(&value) => {
-            return Err("Choose a storage kind".into());
-        }
-        _ if matches!(field, "file_status" | "storage_kind") => c.value = Some(value.into()),
-        _ => c.text = Some(value.into()),
-    }
-    Ok(c)
 }
 fn presets(app: App, chips: Signal<Vec<Chip>>) -> AnyElement {
     let name = signal(String::new());

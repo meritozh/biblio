@@ -64,6 +64,7 @@ pub(super) fn prompt_list(app: App) -> AnyElement {
                 if p.is_default {
                     badges = badges.child(badge("Active"));
                 }
+                let active = p.is_default;
                 let draft = stored(draft);
                 rows = rows.child(
                     row()
@@ -85,6 +86,7 @@ pub(super) fn prompt_list(app: App) -> AnyElement {
                         .child(
                             row()
                                 .gap_1()
+                                .child(when(move || !active, move || small("Set active", move || app.save(prompts::prompt_set_default(app.db(),id)))))
                                 .child(icon_button(format!("Edit {name}"), Icon::Edit, None, move || {
                                     editing.set(Some(draft.with(|d| d.clone())));
                                     open.set(true);

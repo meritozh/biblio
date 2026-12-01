@@ -228,6 +228,16 @@ pub fn empty(heading: &str, help: &str) -> View {
         .child(note(help.to_owned()).text_center().max_w(px(420.)))
 }
 
+/// A centered spinner beside `caption`, "Loading…" when `None`.
+pub fn loading(caption: Option<&str>) -> View {
+    row()
+        .w_full()
+        .justify_center()
+        .p_8()
+        .child(icon(Icon::Loading, secondary).app_class(Some("motion-safe:animate-spin".into())))
+        .child(super::caption(caption.unwrap_or("Loading…")))
+}
+
 /// A row that discloses content below it: chevron, caption, a count at
 /// the trailing edge. Screen readers hear a button, expanded or not.
 pub fn disclosure(

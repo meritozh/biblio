@@ -329,13 +329,14 @@ fn browse(app: App, category: Option<&Category>) -> AnyElement {
                 .into_element(),
         ),
     );
+    let filter_open = signal(false);
     let schema_filter = category.map(|c| c.schema_slug.clone());
     let mut tools = wrap().gap(px(6.)).min_w_0().flex_1();
     if cat_id.is_some() {
         tools = tools.child(view_menu(mode));
     }
     tools = tools
-        .child(sort_menu(app, sort, schema_filter))
+        .child(sort_menu(app, sort, schema_filter.clone()))
         .child(icon_toggle(
             move || {
                 if desc.get() {
@@ -360,7 +361,7 @@ fn browse(app: App, category: Option<&Category>) -> AnyElement {
             move || chips.with(|c| c.iter().any(is_favorite_filter)),
             move || toggle_favorites(chips),
         ))
-        .child(filters::editor(app, chips));
+        .child(filters::editor(app, chips, schema_filter, filter_open));
     let toolbar = row()
         .items_start()
         .gap_3()
@@ -508,7 +509,7 @@ fn browse(app: App, category: Option<&Category>) -> AnyElement {
                 notices
             }))
             .child(toolbar)
-            .child(view().px(inset).child(search::chips(chips)))
+            .child(view().px(inset).child(search::chips(chips, filter_open)))
             .child(view().px(inset).child(selection.bar(app, shown)))
             .child(breadcrumb)
             .child(view().flex_1().min_h_0().child(results))

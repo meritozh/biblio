@@ -394,7 +394,7 @@ pub fn bar(app: App, committed: Signal<String>, chips: Signal<Vec<Chip>>) -> Any
 }
 
 /// The active conditions, each a chip that removes it.
-pub fn chips(chips: Signal<Vec<Chip>>) -> AnyElement {
+pub fn chips(chips: Signal<Vec<Chip>>, filter_open: Signal<bool>) -> AnyElement {
     dynamic(move || {
         let list = chips.get();
         if list.is_empty() {
@@ -402,11 +402,25 @@ pub fn chips(chips: Signal<Vec<Chip>>) -> AnyElement {
         }
         let mut r = wrap().gap(px(6.));
         for (i, c) in list.iter().enumerate() {
-            r = r.child(chip(c.0.clone(), move || {
-                chips.update(|cs| {
-                    cs.remove(i);
-                })
-            }));
+            r = r.child(
+                row()
+                    .gap_0()
+                    .rounded(px(RADIUS))
+                    .bg(tint)
+                    .child(ghost(c.0.clone(), move || filter_open.set(true)))
+                    .child(icon_button(
+                        format!("{} ×", c.0),
+                        Icon::Close,
+                        None,
+                        move || {
+                            chips.update(|cs| {
+                                if i < cs.len() {
+                                    cs.remove(i);
+                                }
+                            })
+                        },
+                    )),
+            );
         }
         if list.len() > 1 {
             r = r.child(ghost("Clear filters", move || chips.set(vec![])));
