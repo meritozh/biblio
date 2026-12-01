@@ -65,8 +65,6 @@ pub struct App {
     pub named_records: Stored<Vec<(i64, String)>>,
     /// Bumped to ask the library's search field for the keyboard focus.
     pub find: Signal<u64>,
-    /// The last request a search field took, so one made before the field
-    /// existed (from another page) is taken when it appears.
     pub found: Stored<u64>,
     pub reader: reader::navigation::Navigation,
     pub writes: Stored<reader::writes::ReaderWrites>,
@@ -226,6 +224,9 @@ pub fn start(dir: PathBuf, writes: reader::writes::ReaderWrites) -> AnyElement {
                 match serde_json::from_value::<FilePreparedImport>(data) {
                     Ok(file) if analyzing.get_untracked().contains(&file.path) => {
                         analyzing.update(|paths| paths.retain(|p| p != &file.path));
+                        import.phase.update(|p| {
+                            p.remove(&file.path);
+                        });
                         import.selected.update(|s| {
                             s.insert(file.path.clone());
                         });
@@ -235,28 +236,13 @@ pub fn start(dir: PathBuf, writes: reader::writes::ReaderWrites) -> AnyElement {
                     _ => {}
                 }
             } else if name == "processing-progress" {
-                if let (Some(path), Some(status)) =
-                    (data["current_file"].as_str(), data["status"].as_str())
-                    && analyzing.with_untracked(|paths| paths.iter().any(|p| p == path))
-                {
-                    match status {
-                        "partial" => import.partial.update(|s| {
-                            s.insert(path.into());
-                        }),
-                        "error" => {
-                            analyzing.update(|paths| paths.retain(|p| p != path));
-                            import.failed.update(|rows| {
-                                rows.entry(path.into())
-                                    .or_insert_with(|| "Analysis failed".into());
-                            });
-                        }
-                        _ => {}
-                    }
-                }
+                import.record_progress(&data, analyzing);
             } else if name == "import-analysis-failed" {
                 let status = data["status"].as_str().unwrap_or_default();
                 if let Some(path) = data["current_file"].as_str() {
-                    if analyzing.get_untracked().iter().any(|p| p == path) {
+                    if analyzing.with_untracked(|v| v.iter().any(|p| p == path))
+                        || import.failed.with_untracked(|v| v.contains_key(path))
+                    {
                         analyzing.update(|paths| paths.retain(|p| p != path));
                         import.failed.update(|rows| {
                             rows.insert(path.into(), status.into());
@@ -684,8 +670,6 @@ fn navigation(app: App, menu: Signal<bool>, narrow: Memo<bool>, width: Signal<Po
         .child(when(
             move || !narrow.get(),
             move || {
-                // The wordmark sits at the foot of the title bar's band,
-                // past the window controls.
                 row()
                     .flex_shrink_0()
                     .items_end()

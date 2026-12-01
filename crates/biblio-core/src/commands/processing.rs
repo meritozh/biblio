@@ -466,6 +466,7 @@ fn derive_parent_authors(
 fn drain_into_prepared(
     ctx: &mut FileContext,
     cache: &PreparedCoverCache,
+    requested_category: Option<i64>,
 ) -> FilePreparedImport {
     let path = ctx.file_path.to_string_lossy().to_string();
     let cover_mime_type = match ctx.cover.take() {
@@ -485,7 +486,7 @@ fn drain_into_prepared(
         path,
         file_name: ctx.file_name.clone(),
         display_name,
-        category_id: ctx.category_id,
+        category_id: requested_category.or(ctx.category_id),
         tag_ids: ctx.tag_ids.clone(),
         author_ids: ctx.author_ids.clone(),
         metadata: ctx.extracted_metadata.clone(),
@@ -512,7 +513,7 @@ impl Phase2Node for EmitPreparedNode {
 
     async fn run(&self, ctx: &mut FileContext, env: &PipelineEnv) -> Result<(), NodeError> {
         let cache = &env.app.covers;
-        let prepared = drain_into_prepared(ctx, cache);
+        let prepared = drain_into_prepared(ctx, cache, env.requested_category_id);
         let _ = env.app.emit("file-prepared", &prepared);
         Ok(())
     }

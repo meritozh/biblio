@@ -89,7 +89,7 @@ Edit file opens a dialog over the shelf with the selected category’s fields. C
 
 ### Import
 
-Choosing files or folders from Add, or dropping them on a category shelf, opens a modeless Import files dialog and starts analysis. From All files the dialog lets the user choose the destination category. Review, Ready and Failed group the sources. Each prepared file has a checkbox and an editable form with its cover. Import selected submits the checked files together. Minimize leaves a restore button with progress at the bottom right. The category, selection and draft edits stay with the batch while the user browses. Upload, download, deletion and remote encryption jobs have their own progress panels in the same corner.
+Choosing files or folders from Add, or dropping them on a category shelf, opens a modeless Import files dialog and starts analysis. From All files the dialog lets the user choose the destination category. Review, Ready and Failed show their counts. Each file row expands into an editable form with its cover, suggested tags and authors. A duplicate needs a decision before bulk import: keep the incoming file, replace its library match, or move the incoming source to Trash. Import selected confirms the counts before applying those choices. Minimize leaves a restore button at the bottom right showing how many files are being analyzed or waiting for review. The category, selection and draft edits stay with the batch while the user browses. Upload, download, deletion and remote encryption jobs have their own progress panels in the same corner.
 
 ### Forms and settings
 

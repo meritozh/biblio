@@ -5,8 +5,7 @@ use std::rc::Rc;
 #[derive(Clone, PartialEq)]
 pub struct Summary {
     pub label: String,
-    pub done: usize,
-    pub total: usize,
+    pub status: String,
     pub failed: usize,
     pub running: bool,
 }
@@ -115,10 +114,6 @@ pub fn floating_dialog(
 }
 
 impl Summary {
-    fn count(&self) -> String {
-        format!("{}/{} done", self.done, self.total)
-    }
-
     fn failed(&self) -> String {
         format!("{} failed", self.failed)
     }
@@ -144,7 +139,7 @@ pub fn restore_tab(
         .bind_motion(&appear)
         .accessibility_label(move || {
             summary.with(|s| {
-                let mut name = format!("Restore {}. {}", s.label, s.count());
+                let mut name = format!("Restore {}. {}", s.label, s.status);
                 if s.failed > 0 {
                     name.push_str(&format!(". {}", s.failed()));
                 }
@@ -183,7 +178,7 @@ pub fn restore_tab(
 fn counts(summary: Memo<Summary>) -> View {
     row()
         .child(
-            text(move || summary.with(Summary::count))
+            text(move || summary.with(|s| s.status.clone()))
                 .text_size(px(12.))
                 .text_color(secondary),
         )
@@ -234,21 +229,22 @@ pub fn progress_panel(
     when(shown, move || {
         let summary = computed(move || {
             rows.with(|rows| {
+                let mut done = 0;
                 let mut summary = Summary {
                     label: title.to_owned(),
-                    done: 0,
-                    total: rows.len(),
+                    status: String::new(),
                     failed: 0,
                     running: false,
                 };
                 for row in rows {
                     match row.status {
-                        RowStatus::Done => summary.done += 1,
+                        RowStatus::Done => done += 1,
                         RowStatus::Failed(_) => summary.failed += 1,
                         RowStatus::Skipped => {}
                         RowStatus::Queued | RowStatus::Running { .. } => summary.running = true,
                     }
                 }
+                summary.status = format!("{done}/{} done", rows.len());
                 summary
             })
         });
@@ -466,8 +462,7 @@ mod tests {
                             restore_tab(
                                 || Summary {
                                     label: "Import files".into(),
-                                    done: 2,
-                                    total: 3,
+                                    status: "2 ready for review".into(),
                                     failed: 0,
                                     running: true,
                                 },
@@ -529,8 +524,7 @@ mod tests {
             corner_stack(vec![restore_tab(
                 move || Summary {
                     label: "Import".into(),
-                    done: if running.get() { 2 } else { 6 },
-                    total: 7,
+                    status: format!("{}/7 done", if running.get() { 2 } else { 6 }),
                     failed: if running.get() { 0 } else { 1 },
                     running: running.get(),
                 },

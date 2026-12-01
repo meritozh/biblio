@@ -17,7 +17,7 @@ use biblio_core::{
 use nsh_core::prelude::*;
 use std::collections::BTreeMap;
 mod queue;
-pub(super) use queue::queue;
+pub(super) use queue::{Disposition, queue};
 
 async fn named_ids(
     db: &Library,
@@ -49,6 +49,8 @@ pub(super) struct Draft {
     values: FormValues,
     tags: String,
     authors: String,
+    suggested_authors: Vec<String>,
+    suggested_tags: Vec<String>,
 }
 
 impl Draft {
@@ -75,8 +77,16 @@ impl Draft {
                         .collect(),
                 },
                 tags: String::new(),
-                authors: item.unresolved_author_names.join("\n"),
+                authors: String::new(),
+                suggested_authors: item.unresolved_author_names.clone(),
+                suggested_tags: item.suggested_tags.clone(),
             })
+    }
+    fn identity(&self) -> (Option<i64>, String) {
+        (
+            self.values.category_id,
+            self.values.display_name.trim().to_lowercase(),
+        )
     }
     async fn commit(
         self,
@@ -84,7 +94,7 @@ impl Draft {
         mut item: FilePreparedImport,
         replace: Option<i64>,
         root: Option<String>,
-    ) -> Result<Option<String>, String> {
+    ) -> Result<(i64, Option<String>), String> {
         let values = self.values;
         let cat_id = values.category_id.ok_or("Choose a category")?;
         let category = api::category::category_get(db.clone(), cat_id).await?;
@@ -127,11 +137,13 @@ impl Draft {
     }
 }
 
-fn screen(app: App, item: FilePreparedImport) -> AnyElement {
+fn screen(app: App, item: FilePreparedImport, duplicate: bool) -> AnyElement {
     let draft = Draft::read(app, &item);
     let values = signal_with(draft.values, SignalEquals::Never);
     let authors = signal(draft.authors);
     let tags = signal(draft.tags);
+    let suggested_authors = signal(draft.suggested_authors);
+    let suggested_tags = signal(draft.suggested_tags);
     let path = item.path.clone();
     let path_key = path.clone();
     effect(move || {
@@ -139,7 +151,19 @@ fn screen(app: App, item: FilePreparedImport) -> AnyElement {
             values: values.get(),
             tags: tags.get(),
             authors: authors.get(),
+            suggested_authors: suggested_authors.get(),
+            suggested_tags: suggested_tags.get(),
         };
+        let identity = draft.identity();
+        if app
+            .import
+            .titles
+            .with_untracked(|t| t.get(&path_key) != Some(&identity))
+        {
+            app.import.titles.update(|t| {
+                t.insert(path_key.clone(), identity);
+            });
+        }
         app.import.drafts.with(|drafts| {
             drafts.insert(path_key.clone(), draft);
         });
@@ -147,7 +171,7 @@ fn screen(app: App, item: FilePreparedImport) -> AnyElement {
     let db = app.db();
     let ids = (item.tag_ids.clone(), item.author_ids.clone());
     let title = path.clone();
-    let waiting = app.pending.with_untracked(Vec::len);
+
     let mut body = stack().child(caption(title).selectable(true).number_of_lines(2));
     if item.source_is_directory {
         body = body.child(note("The image folder will be imported as a ZIP file."));
@@ -225,34 +249,52 @@ fn screen(app: App, item: FilePreparedImport) -> AnyElement {
             .into_element()
         },
     ));
-    body = body.child(when(
-        move || !authors.with(String::is_empty),
-        move || text_area("Additional authors", authors),
-    ));
-    if !item.suggested_tags.is_empty() {
-        let mut suggestions = wrap();
-        for suggestion in &item.suggested_tags {
-            let name = suggestion.clone();
-            suggestions = suggestions.child(small(format!("Add tag · {suggestion}"), move || {
-                tags.update(|s| {
-                    if !s.lines().any(|existing| existing == name) {
-                        s.push_str(&name);
-                        s.push('\n');
-                    }
-                })
-            }));
-        }
-        body = body
-            .child(field_label("Suggested tags"))
-            .child(suggestions)
-            .child(text_area("Additional tags", tags));
-    }
-    let dupe = item.duplicate_of.as_ref().map(|d| d.existing_file_id);
+    body = body
+        .child(suggestions("Suggested authors", suggested_authors, authors))
+        .child(when(
+            move || !authors.with(String::is_empty),
+            move || text_area("Additional authors", authors),
+        ))
+        .child(suggestions("Suggested tags", suggested_tags, tags))
+        .child(when(
+            move || !tags.with(String::is_empty),
+            move || text_area("Additional tags", tags),
+        ));
     if let Some(d) = &item.duplicate_of {
-        body = body.child(label(format!(
-            "Possible duplicate · {}",
-            d.existing_display_name
-        )));
+        let info = |title: &str, size: Option<i64>, authors: &[String], progress: Option<&str>| {
+            let mut info = vec![title.to_owned()];
+            if let Some(size) = size {
+                info.push(format!("{size} bytes"));
+            }
+            if !authors.is_empty() {
+                info.push(authors.join(", "));
+            }
+            if let Some(p) = progress.filter(|p| !p.is_empty()) {
+                info.push(p.into());
+            }
+            info.join(" · ")
+        };
+        body = body
+            .child(setting(
+                "In the library",
+                None,
+                note(info(
+                    &d.existing_display_name,
+                    d.existing_size,
+                    &d.existing_author_names,
+                    d.existing_progress.as_deref(),
+                )),
+            ))
+            .child(setting(
+                "Incoming file",
+                None,
+                note(info(
+                    &item.file_name,
+                    d.new_size,
+                    &item.unresolved_author_names,
+                    item.progress.as_deref(),
+                )),
+            ));
     }
     let item = stored(item);
     let commit = move |replace: Option<i64>| {
@@ -260,9 +302,13 @@ fn screen(app: App, item: FilePreparedImport) -> AnyElement {
         let path = data.path.clone();
         let root = app.roots.with(|r| r.get(&path).cloned());
         let draft = Draft::read(app, &data);
+        let identity = draft.identity();
         app.job(
             draft.commit(app.db(), data, replace, root),
-            move |warning| {
+            move |(id, warning)| {
+                app.import.imported.update(|v| {
+                    v.insert(identity, id);
+                });
                 remove(app, &path);
                 app.refresh();
                 app.message
@@ -270,59 +316,66 @@ fn screen(app: App, item: FilePreparedImport) -> AnyElement {
             },
         );
     };
-    let mut actions = wrap()
-        .gap_2()
-        .child(primary("Import this file", move || commit(None)));
-    if let Some(id) = dupe {
-        actions = actions.child(confirm(
-            "Replace existing file",
-            "Replace the existing file?",
-            "The library record keeps its place; its file is replaced by this one.",
-            true,
-            move || commit(Some(id)),
-        ));
-        let source = path.clone();
-        actions = actions.child(confirm(
-            "Move incoming source to Trash",
-            "Move the incoming file to the Trash?",
-            "It is not imported; the copy already in the library stays.",
-            true,
-            move || {
-                let db = app.db();
-                let p = source.clone();
-                app.job(
-                    file::delete_move::file_delete_source(p.clone()),
-                    move |_| {
-                        processing::discard_prepared_cover(&db, &p);
-                        remove(app, &p);
-                    },
-                );
-            },
-        ));
+    let mut actions = wrap().gap_2();
+    if !duplicate {
+        actions = actions.child(primary("Import this file", move || commit(None)));
     }
-
     let body = body.child(actions.child(button("Skip", move || {
         let db = app.db();
         processing::discard_prepared_cover(&db, &path);
         remove(app, &path);
     })));
-    section_with(
-        "Review import",
-        if waiting == 1 {
-            "1 file is ready for review.".to_owned()
-        } else {
-            format!("{waiting} files are ready for review.")
-        },
-    )
-    .child(body)
+    body.into_element()
+}
+
+fn suggestions(
+    heading: &'static str,
+    pending: Signal<Vec<String>>,
+    accepted: Signal<String>,
+) -> AnyElement {
+    dynamic(move || {
+        let names = pending.get();
+        if names.is_empty() {
+            return view().hidden().into_element();
+        }
+        let mut list = stack().child(field_label(heading));
+        for name in names {
+            let remove = {
+                let name = name.clone();
+                move || pending.update(|names| names.retain(|n| n != &name))
+            };
+            let dismiss = remove.clone();
+            list = list.child(
+                row()
+                    .child(label(name.clone()).flex_1())
+                    .child(small(format!("Add {name}"), move || {
+                        accepted.update(|text| {
+                            if !text.lines().any(|n| n.eq_ignore_ascii_case(&name)) {
+                                if !text.is_empty() {
+                                    text.push('\n');
+                                }
+                                text.push_str(&name);
+                            }
+                        });
+                        remove();
+                    }))
+                    .child(ghost("Ignore", dismiss)),
+            );
+        }
+        list.into_element()
+    })
     .into_element()
 }
 
 fn vndb_search(app: App, values: Signal<FormValues>, authors: Signal<String>) -> AnyElement {
+    let query = signal(values.with_untracked(|v| v.display_name.clone()));
     let suggestions = signal(String::new());
     stack()
+        .child(
+            input("VNDB title", query).on_submit(move |q: &str| suggestions.set(q.trim().into())),
+        )
         .child(button("Search VNDB", move || {
-            suggestions.set(values.with_untracked(|f| f.display_name.clone()))
+            suggestions.set(query.get_untracked().trim().into())
         }))
         .child(dynamic(move || {
             let q = suggestions.get();
@@ -331,6 +384,11 @@ fn vndb_search(app: App, values: Signal<FormValues>, authors: Signal<String>) ->
             }
             app.load(api::vndb::vndb_search(q), move |rows| {
                 let mut list = stack();
+                if rows.is_empty() {
+                    list = list.child(note(
+                        "No matches. Try a different title or enter the metadata in the form.",
+                    ));
+                }
                 for row in rows {
                     let candidate = row.clone();
                     list = list.child(button(&row.title, move || {
@@ -371,7 +429,7 @@ async fn commit_review(
     authors: String,
     cover: CoverIntent,
     root: Option<String>,
-) -> Result<Option<String>, String> {
+) -> Result<(i64, Option<String>), String> {
     data.tag_ids = named_ids(&db, true, tags, data.tag_ids).await?;
     data.author_ids = named_ids(&db, false, authors, data.author_ids).await?;
     let mut meta: Vec<_> = data
@@ -500,7 +558,7 @@ async fn commit_review(
     } else {
         None
     };
-    Ok(result.warning.or(cleanup))
+    Ok((result.id, result.warning.or(cleanup)))
 }
 fn remove(app: App, path: &str) {
     app.import.selected.update(|s| {
@@ -510,6 +568,18 @@ fn remove(app: App, path: &str) {
         s.remove(path);
     });
     app.import.drafts.with(|d| d.remove(path));
+    app.import.titles.update(|d| {
+        d.remove(path);
+    });
+    app.import.decisions.update(|d| {
+        d.remove(path);
+    });
+    app.import.phase.update(|d| {
+        d.remove(path);
+    });
     app.roots.with(|r| r.remove(path));
     app.pending.update(|v| v.retain(|p| p.path != path));
+    if app.pending.with_untracked(Vec::is_empty) && app.analyzing.with_untracked(Vec::is_empty) {
+        app.import.imported.set(Default::default());
+    }
 }

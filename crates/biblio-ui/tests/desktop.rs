@@ -131,10 +131,14 @@ fn import_search_favorite_edit_and_reopen() -> Result<(), String> {
         "label:Analyze selected files",
         vec![url::Url::from_file_path(&source).unwrap().to_string()],
     )?;
-    app.wait_for("label:Import this file")?;
+    app.wait_for("Ready to import")?;
     app.press("label:Minimize")?;
-    app.wait_for("label:Restore Import files. 1/1 done")?;
-    app.press("label:Restore Import files. 1/1 done")?;
+    app.wait_for("label:Restore Import files. 1 ready for review")?;
+    app.press("label:Restore Import files. 1 ready for review")?;
+    app.press(&format!(
+        "label:Review {}",
+        source.file_name().unwrap().to_string_lossy()
+    ))?;
     app.wait_for("label:Import this file")?;
     app.wait_for("label:Display Name")?;
     app.clear("label:Display Name")?;
@@ -276,6 +280,8 @@ fn file_menu_asks_before_deleting() -> Result<(), String> {
         "label:Analyze selected files",
         vec![url::Url::from_file_path(&source).unwrap().to_string()],
     )?;
+    app.wait_for("label:Review Winter ledger.txt")?;
+    app.press("label:Review Winter ledger.txt")?;
     app.wait_for("label:Import this file")?;
     app.press("label:Import this file")?;
     app.wait_for("Imported")?;
@@ -656,4 +662,54 @@ fn cleanup_scans_names_and_keeps_a_duplicate_group_without_deleting_it() -> Resu
     app.wait_for("1 unused · 1 group")?;
     app.press("label:All files")?;
     app.wait_for("2 files")
+}
+
+#[test]
+fn duplicate_import_waits_for_a_decision_and_keeps_the_other_copy_in_review() -> Result<(), String>
+{
+    use nsh_testing::DialogAnswer;
+    let dir = tempfile::tempdir().unwrap();
+    let config = shelf(dir.path(), vec![]);
+    let mut urls = Vec::new();
+    for subdir in ["one", "two"] {
+        let folder = dir.path().join(subdir);
+        std::fs::create_dir(&folder).unwrap();
+        let source = folder.join("Rain at Noon.txt");
+        std::fs::write(&source, subdir).unwrap();
+        urls.push(url::Url::from_file_path(source).unwrap().to_string());
+    }
+    let mut app = window(&config);
+    app.wait_for("id:navigation >> label:Shelf")?;
+    app.press("id:navigation >> label:Shelf")?;
+    app.wait_for("This category is empty")?;
+    app.press("label:Add files")?;
+    app.press("label:Import review")?;
+    app.drop_files("label:Analyze selected files", urls)?;
+    app.wait_for("2 need a duplicate action")?;
+    app.press("label:Select Rain at Noon.txt >> nth=1")?;
+    app.wait_for("1 need a duplicate action")?;
+    app.press("label:Review Rain at Noon.txt >> nth=0")?;
+    app.press("label:Duplicate action")?;
+    app.press("Import anyway")?;
+    app.wait_for("1 to import · 0 to trash")?;
+    app.on_dialog(|d| {
+        assert!(
+            d.message
+                .as_deref()
+                .unwrap_or_default()
+                .contains("1 to import")
+        );
+        DialogAnswer::Press("Confirm".into())
+    });
+    app.press("label:Import selected")?;
+    app.wait_for("1 completed")?;
+    app.press("label:Select Rain at Noon.txt")?;
+    app.wait_for("1 need a duplicate action")?;
+    app.press("label:Review Rain at Noon.txt")?;
+    app.press("label:Duplicate action")?;
+    app.wait_for("Replace existing file")?;
+    drop(app);
+    let mut reopened = window(&config);
+    reopened.wait_for("label:Rain at Noon.txt")?;
+    reopened.wait_for("1 file")
 }

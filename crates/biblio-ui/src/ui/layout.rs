@@ -169,22 +169,6 @@ pub fn section(s: impl Into<String>) -> View {
         .border_color(rule)
         .child(subheading(s))
 }
-/// A section whose heading carries one line of explanation.
-pub fn section_with(s: impl Into<String>, about: impl Into<String>) -> View {
-    view()
-        .gap_3()
-        .min_w_0()
-        .mt_2()
-        .pt_5()
-        .border_t_1()
-        .border_color(rule)
-        .child(
-            view()
-                .gap_1()
-                .child(subheading(s))
-                .child(note(about.into())),
-        )
-}
 /// A settings row: label (and help) on the leading side, control on the
 /// trailing side; it stacks when the window is narrow.
 pub fn setting(name: impl Into<String>, help: Option<&str>, control: impl IntoElement) -> View {

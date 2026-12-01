@@ -12,11 +12,38 @@ pub struct Panel {
     category: Signal<Option<i64>>,
     pub partial: Signal<BTreeSet<String>>,
     pub selected: Signal<BTreeSet<String>>,
+    titles: Signal<BTreeMap<String, (Option<i64>, String)>>,
+    decisions: Signal<BTreeMap<String, review::Disposition>>,
+    imported: Signal<BTreeMap<(Option<i64>, String), i64>>,
+    pub phase: Signal<BTreeMap<String, String>>,
     drafts: Stored<BTreeMap<String, review::Draft>>,
     pub failed: Signal<BTreeMap<String, String>>,
 }
 
 impl Panel {
+    pub fn record_progress(self, data: &serde_json::Value, analyzing: Signal<Vec<String>>) {
+        if let (Some(path), Some(status)) = (data["current_file"].as_str(), data["status"].as_str())
+            && analyzing.with_untracked(|paths| paths.iter().any(|p| p == path))
+        {
+            self.phase.update(|p| {
+                p.insert(path.into(), status.into());
+            });
+            match status {
+                "partial" => self.partial.update(|s| {
+                    s.insert(path.into());
+                }),
+                "error" => {
+                    analyzing.update(|paths| paths.retain(|p| p != path));
+                    self.failed.update(|rows| {
+                        rows.entry(path.into())
+                            .or_insert_with(|| "Analysis failed".into());
+                    });
+                }
+                _ => {}
+            }
+        }
+    }
+
     pub fn new() -> Self {
         Self {
             open: signal(false),
@@ -24,6 +51,10 @@ impl Panel {
             category: signal(None),
             partial: signal(BTreeSet::new()),
             selected: signal(BTreeSet::new()),
+            titles: signal(Default::default()),
+            decisions: signal(BTreeMap::new()),
+            imported: signal(BTreeMap::new()),
+            phase: signal(BTreeMap::new()),
             drafts: stored(BTreeMap::new()),
             failed: signal(BTreeMap::new()),
         }
@@ -58,13 +89,19 @@ pub fn restore(app: App) -> AnyElement {
         move || {
             floating::restore_tab(
                 move || {
-                    let done = app.pending.with(Vec::len);
+                    let ready = app.pending.with(Vec::len);
+                    let waiting = app.sources.with(Vec::len);
                     let running = app.analyzing.with(Vec::len);
                     let failed = app.import.failed.with(BTreeMap::len);
                     floating::Summary {
                         label: "Import files".into(),
-                        done,
-                        total: done + running + failed + app.sources.with(Vec::len),
+                        status: if running > 0 {
+                            format!("{running} analyzing · {ready} ready for review")
+                        } else if waiting > 0 {
+                            format!("{waiting} waiting for analysis · {ready} ready for review")
+                        } else {
+                            format!("{ready} ready for review")
+                        },
                         failed,
                         running: running > 0,
                     }
@@ -133,7 +170,45 @@ fn add_sources(app: App, paths: Vec<String>) {
         }
     });
 }
+fn discard(app: App) -> AnyElement {
+    confirm(
+            "Discard import batch",
+            "Discard this import batch?",
+            "The chosen sources, files being analyzed and analyses waiting for review are dropped. Nothing has been imported yet.",
+            true,
+            move || {
+                let db = app.db();
+                app.job(
+                    async move {
+                        processing::cancel_processing(db.clone()).await;
+                        processing::prepared_cover_clear(db).await;
+                        Ok(())
+                    },
+                    move |_| {
+                        app.sources.set(vec![]);
+                        app.pending.set(vec![]);
+                        app.import.failed.set(BTreeMap::new());
+                        app.import.selected.set(BTreeSet::new());
+                        app.import.partial.set(BTreeSet::new());
+                        app.import.drafts.with(BTreeMap::clear);
+                        app.import.titles.set(Default::default());
+                        app.import.decisions.set(BTreeMap::new());
+                    app.import.imported.set(Default::default());
+                        app.import.phase.set(BTreeMap::new());
+                        app.analyzing.set(vec![]);
+                        app.roots.with(|r| r.clear());
+                    },
+                );
+            },
+        ).into_element()
+}
 pub fn screen(app: App) -> AnyElement {
+    let reviewing = computed(move || {
+        !app.pending.with(Vec::is_empty)
+            || !app.analyzing.with(Vec::is_empty)
+            || !app.import.failed.with(BTreeMap::is_empty)
+    });
+
     let dragging = signal(false);
     let mut pickers = row().gap_2();
     for (name, folder) in [("Choose files", false), ("Choose folders", true)] {
@@ -197,36 +272,10 @@ pub fn screen(app: App) -> AnyElement {
     let controls = wrap()
         .gap_2()
         .child(primary("Analyze selected files", move || analyze(app)))
-        .child(confirm(
-            "Discard import batch",
-            "Discard this import batch?",
-            "The chosen sources, files being analyzed and analyses waiting for review are dropped. Nothing has been imported yet.",
-            true,
-            move || {
-                let db = app.db();
-                app.job(
-                    async move {
-                        processing::cancel_processing(db.clone()).await;
-                        processing::prepared_cover_clear(db).await;
-                        Ok(())
-                    },
-                    move |_| {
-                        app.sources.set(vec![]);
-                        app.pending.set(vec![]);
-                        app.import.failed.set(BTreeMap::new());
-                        app.import.selected.set(BTreeSet::new());
-                        app.import.partial.set(BTreeSet::new());
-                        app.import.drafts.with(BTreeMap::clear);
-                        app.analyzing.set(vec![]);
-                        app.roots.with(|r| r.clear());
-                    },
-                );
-            },
-        ))
         .child(
             text(move || {
                 format!(
-                    "{} selected · {} analyzing · {} ready for review",
+                    "{} waiting for analysis · {} analyzing · {} ready for review",
                     app.sources.with(Vec::len),
                     app.analyzing.with(Vec::len),
                     app.pending.with(Vec::len)
@@ -253,10 +302,46 @@ pub fn screen(app: App) -> AnyElement {
                     Some("Files are analyzed with this category's schema."),
                     detail::category_picker(app, app.import.category),
                 ))
-                .child(drop_area)
+                .child(drop_area.style_with(move |s| if reviewing.get() { s.hidden() } else { s }))
+                .child(when(
+                    move || reviewing.get(),
+                    move || {
+                        wrap()
+                            .child(button("Add files…", move || pick(app, false)))
+                            .child(button("Add folders…", move || pick(app, true)))
+                            .child(when(
+                                move || !app.analyzing.with(Vec::is_empty),
+                                move || {
+                                    button("Cancel analysis", move || {
+                                        let db = app.db();
+                                        app.job(
+                                            async move {
+                                                processing::cancel_processing(db).await;
+                                                Ok(())
+                                            },
+                                            move |_| {
+                                                app.analyzing.set(vec![]);
+                                                app.import.phase.set(Default::default());
+                                            },
+                                        );
+                                    })
+                                },
+                            ))
+                    },
+                ))
                 .child(sources)
-                .child(controls)
-                .child(review::queue(app)),
+                .child(controls.style_with(move |s| {
+                    if reviewing.get() && app.sources.with(Vec::is_empty) {
+                        s.hidden()
+                    } else {
+                        s
+                    }
+                }))
+                .child(when(
+                    move || reviewing.get() || !app.sources.with(Vec::is_empty),
+                    move || discard(app),
+                ))
+                .child(when(move || reviewing.get(), move || review::queue(app))),
         )
         .into_element()
 }
