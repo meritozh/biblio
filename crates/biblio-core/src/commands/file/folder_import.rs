@@ -1,4 +1,6 @@
 use super::*;
+use std::{cmp::Reverse, collections::HashSet, path::Path};
+
 /// True iff every non-hidden direct child of `dir` is an image file
 /// AND `dir` contains no subdirectories. Hidden entries are ignored.
 fn folder_is_image_leaf(dir: &std::path::Path) -> std::io::Result<bool> {
@@ -185,122 +187,201 @@ pub async fn expand_drop_paths(
     })
 }
 
-/// Post-commit cleanup for folder imports. Called by the frontend after
-/// every per-file `file_create` in the batch succeeds.
-///
-/// Behavior:
-/// - No-op when `had_folder_imports` is false (pure-archive folder picks
-///   keep their picked root untouched, matching pre-feature behavior).
-/// - No-op when `import_mode` is `'copy'` (copy semantics keep originals).
-/// - Refuses to touch anything inside `storage_path` (defense in depth).
-/// - Walks `folder_root` bottom-up and removes empty subdirectories.
-///   If after the walk the root itself is empty, removes it. If
-///   non-empty (the user had stray non-image files), leaves it alone
-///   and logs to stderr — the import already succeeded; cleanup is
-///   best-effort and never fails the call.
+/// Removes the directories that this import left empty: for each path in
+/// `disposed`, its ancestors up to and including `folder_root`, deepest
+/// first. Does nothing in Copy mode.
 pub async fn import_finalize(
     app: Library,
     folder_root: String,
-    had_folder_imports: bool,
+    disposed: Vec<String>,
 ) -> Result<(), String> {
-    if !had_folder_imports {
+    if disposed.is_empty()
+        || settings::settings_get(app.clone(), "import_mode".into())
+            .await?
+            .as_deref()
+            == Some("copy")
+    {
         return Ok(());
     }
 
-    let pool = app.pool.clone();
-
-    let import_mode: Option<(String,)> =
-        sqlx::query_as("SELECT value FROM app_settings WHERE key = 'import_mode'")
-            .fetch_optional(&pool)
-            .await
-            .map_err(|e| e.to_string())?;
-    if import_mode.map(|(v,)| v == "copy").unwrap_or(false) {
-        return Ok(());
-    }
-
-    let root = PathBuf::from(&folder_root);
-    if !root.exists() {
-        // file_create already removed every leaf; nothing to do.
-        return Ok(());
-    }
-    if !root.is_dir() {
+    let root = Path::new(&folder_root);
+    let canonical_root = match root.canonicalize() {
+        Ok(path) => path,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(format!("Failed to resolve folder root: {e}")),
+    };
+    if !canonical_root.is_dir() {
         return Err("FOLDER_ROOT_NOT_A_DIRECTORY".to_string());
     }
 
-    // Defense in depth: never recurse into anything under storage_path.
-    let storage_path: Option<(String,)> =
-        sqlx::query_as("SELECT value FROM app_settings WHERE key = 'storage_path'")
-            .fetch_optional(&pool)
-            .await
-            .map_err(|e| e.to_string())?;
-    if let Some((sp,)) = storage_path {
-        if !sp.is_empty() {
-            let storage_canonical = std::path::Path::new(&sp)
-                .canonicalize()
-                .map_err(|e| format!("Failed to resolve storage path: {e}"))?;
-            let root_canonical = root
-                .canonicalize()
-                .map_err(|e| format!("Failed to resolve folder root: {e}"))?;
-            if root_canonical.starts_with(&storage_canonical) {
-                return Err("FOLDER_ROOT_INSIDE_STORAGE".to_string());
-            }
-        }
-    }
+    let storage = settings::storage_get_path(app)
+        .await?
+        .filter(|path| !path.is_empty())
+        .map(|path| {
+            fs::canonicalize(path).map_err(|e| format!("Failed to resolve storage path: {e}"))
+        })
+        .transpose()?;
 
-    /// True iff `dir` recursively contains no real content — only
-    /// OS-metadata junk. Dotfiles (`.DS_Store`, `.localized`, …) plus
-    /// Windows Explorer junk (`Thumbs.db`, `desktop.ini`) are transparent:
-    /// the OS seeds them everywhere it's been opened, and they would
-    /// otherwise block cleanup of folders that are otherwise empty after
-    /// `file_create` removed the leaf source dirs. Mirrors the
-    /// `is_ignorable_metadata` convention used by `folder_is_image_leaf`
-    /// and `folder_walk`.
-    fn has_only_ignorable_content(dir: &std::path::Path) -> std::io::Result<bool> {
-        use crate::pipeline::archive::is_ignorable_metadata;
-        for entry in std::fs::read_dir(dir)? {
-            let entry = entry?;
-            let name = entry.file_name();
-            let name_str = name.to_string_lossy();
-            if is_ignorable_metadata(&name_str) {
+    let mut directories = HashSet::new();
+    for source in &disposed {
+        directories.extend(
+            Path::new(source)
+                .ancestors()
+                .skip(1)
+                .take_while(|dir| dir.starts_with(root)),
+        );
+    }
+    let mut directories: Vec<_> = directories.into_iter().collect();
+    directories.sort_unstable_by_key(|dir| Reverse(dir.components().count()));
+
+    for dir in directories {
+        let canonical = match dir.canonicalize() {
+            Ok(path) => path,
+            Err(e) => {
+                eprintln!("import_finalize: failed to resolve {}: {e}", dir.display());
                 continue;
             }
-            let p = entry.path();
-            if p.is_dir() {
-                if !has_only_ignorable_content(&p)? {
-                    return Ok(false);
-                }
-            } else {
-                return Ok(false);
-            }
+        };
+        if !canonical.starts_with(&canonical_root)
+            || storage.as_ref().is_some_and(|storage| {
+                storage.starts_with(&canonical) || canonical.starts_with(storage)
+            })
+        {
+            continue;
         }
-        Ok(true)
+        if let Err(e) = fs::remove_dir(dir) {
+            eprintln!("import_finalize: failed to remove {}: {e}", dir.display());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{commands::test_helpers::Profile, schema::COMIC};
+
+    #[tokio::test]
+    async fn finalize_removes_only_directories_emptied_by_this_import() {
+        let profile = Profile::new().await;
+        let root = profile.sources.join("selected");
+        let emptied = root.join("series/volume");
+        let already_empty = root.join("already-empty");
+        let metadata_only = root.join("metadata-only");
+        for dir in [&emptied, &already_empty, &metadata_only] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        let metadata = metadata_only.join(".DS_Store");
+        fs::write(&metadata, b"Finder metadata").unwrap();
+
+        import_finalize(
+            profile.app.clone(),
+            root.display().to_string(),
+            vec![
+                emptied.join("book.txt").display().to_string(),
+                metadata_only.join("comic").display().to_string(),
+            ],
+        )
+        .await
+        .unwrap();
+
+        assert!(!root.join("series").exists());
+        assert!(already_empty.is_dir());
+        assert_eq!(fs::read(metadata).unwrap(), b"Finder metadata");
+
+        let fully_emptied = profile.sources.join("fully-emptied");
+        fs::create_dir_all(fully_emptied.join("series/volume")).unwrap();
+        import_finalize(
+            profile.app.clone(),
+            fully_emptied.display().to_string(),
+            vec![
+                fully_emptied
+                    .join("series/volume/book.txt")
+                    .display()
+                    .to_string(),
+            ],
+        )
+        .await
+        .unwrap();
+
+        assert!(!fully_emptied.exists());
+        assert!(profile.sources.is_dir());
     }
 
-    match has_only_ignorable_content(&root) {
-        Ok(true) => {
-            // `remove_dir_all` nukes the dir tree including the hidden
-            // metadata we treated as transparent above.
-            if let Err(e) = std::fs::remove_dir_all(&root) {
-                eprintln!(
-                    "import_finalize: remove_dir_all failed for {}: {e}",
-                    root.display()
-                );
-            }
-            Ok(())
-        }
-        Ok(false) => {
-            eprintln!(
-                "import_finalize: {} not removed (real files remain after leaf cleanup)",
-                root.display()
-            );
-            Ok(())
-        }
-        Err(e) => {
-            eprintln!(
-                "import_finalize: cleanup failed for {}: {e}",
-                root.display()
-            );
-            Ok(())
-        }
+    #[tokio::test]
+    async fn finalize_after_a_trash_failure_leaves_the_source_tree_intact() {
+        let profile = Profile::with_failing_trash().await;
+        let category = profile.category(COMIC).await;
+        let root = profile.sources.join("selected");
+        let source = root.join("series/comic");
+        let empty_dir = source.join(".empty-assets");
+        fs::create_dir_all(&empty_dir).unwrap();
+        fs::write(source.join("page.png"), b"page").unwrap();
+        fs::write(source.join(".notes"), b"notes").unwrap();
+        let path = source.display().to_string();
+        let result = file_create(
+            profile.app.clone(),
+            path.clone(),
+            "Comic".into(),
+            Some(category),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(!result.source_disposed);
+        assert!(result.warning.is_some());
+
+        import_finalize(
+            profile.app.clone(),
+            root.display().to_string(),
+            result.source_disposed.then_some(path).into_iter().collect(),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(fs::read(source.join("page.png")).unwrap(), b"page");
+        assert_eq!(fs::read(source.join(".notes")).unwrap(), b"notes");
+        assert!(empty_dir.is_dir());
+    }
+
+    #[tokio::test]
+    async fn finalize_never_removes_the_storage_folder_or_its_ancestors() {
+        let profile = Profile::new().await;
+        let root = &profile.sources;
+        let storage = root.join("keep/storage");
+        let emptied = root.join("emptied");
+        fs::create_dir_all(&storage).unwrap();
+        fs::create_dir(&emptied).unwrap();
+        // The configured path can change after the source is disposed.
+        settings::settings_set(
+            profile.app.clone(),
+            "storage_path".into(),
+            storage.display().to_string(),
+        )
+        .await
+        .unwrap();
+
+        import_finalize(
+            profile.app.clone(),
+            root.display().to_string(),
+            vec![
+                storage.join("old-book.txt").display().to_string(),
+                emptied.join("book.txt").display().to_string(),
+            ],
+        )
+        .await
+        .unwrap();
+
+        assert!(!emptied.exists());
+        assert!(storage.is_dir());
+        assert!(root.join("keep").is_dir());
+        assert!(root.is_dir());
     }
 }

@@ -567,8 +567,8 @@ async fn commit_review(
         }
     };
     processing::discard_prepared_cover(&db, &path);
-    let cleanup = if let Some(root) = root {
-        folder_import::import_finalize(db, root, data.source_is_directory)
+    let cleanup = if let Some(root) = root.filter(|_| result.source_disposed) {
+        folder_import::import_finalize(db, root, vec![path])
             .await
             .err()
     } else {
