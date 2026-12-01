@@ -3,6 +3,7 @@
 //! never style `nsh_base` controls or write colours themselves.
 mod button;
 mod choice;
+pub mod confirm;
 mod field;
 pub mod floating;
 mod icon;
