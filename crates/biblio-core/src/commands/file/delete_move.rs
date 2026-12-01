@@ -1,28 +1,8 @@
 use super::*;
-/// Move a file at an arbitrary path on disk to the system Trash — used
-/// for the "Delete" choice on the import duplicate dialog, where the
-/// file is NOT yet in the DB (so `file_delete`, which keys off id,
-/// doesn't apply).
-///
-/// Uses the `trash` crate (which delegates to macOS NSWorkspace's
-/// recycle / Linux XDG trash / Windows IFileOperation) instead of
-/// `std::fs::remove_file`.
-pub async fn file_delete_source(path: String) -> Result<(), String> {
-    let p = std::path::Path::new(&path);
-    if !p.exists() {
-        // Nothing to remove — treat as success so the UI flow doesn't error.
-        return Ok(());
-    }
-    trash::delete(p).map_err(|e| {
-        let err_str = e.to_string().to_lowercase();
-        if err_str.contains("permission") {
-            "PERMISSION_DENIED".to_string()
-        } else if err_str.contains("being used") || err_str.contains("locked") {
-            "FILE_LOCKED".to_string()
-        } else {
-            format!("Failed to move source file to Trash: {e}")
-        }
-    })
+
+/// Moves an incoming duplicate to the Trash during import review.
+pub async fn file_delete_source(app: Library, path: String) -> Result<(), String> {
+    app.trash.put(std::path::Path::new(&path))
 }
 
 pub async fn file_delete(app: Library, id: i64) -> Result<FileDeleteResponse, String> {
@@ -213,4 +193,48 @@ pub async fn file_move_category(
 pub struct FileMoveCategoryResponse {
     pub success: bool,
     pub new_path: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::file_delete_source;
+    use crate::commands::{category::category_get, test_helpers::Profile};
+    use std::fs;
+
+    #[tokio::test]
+    async fn duplicate_trash_goes_through_the_trash_port() {
+        let failed = Profile::with_failing_trash().await;
+        let source = failed.sources.join("duplicate.txt");
+        fs::write(&source, b"incoming").unwrap();
+        assert!(
+            file_delete_source(failed.app.clone(), source.to_str().unwrap().into())
+                .await
+                .is_err()
+        );
+        assert_eq!(fs::read(source).unwrap(), b"incoming");
+
+        let profile = Profile::new().await;
+        let category = category_get(profile.app.clone(), profile.category("novel").await)
+            .await
+            .unwrap();
+        let stored = profile
+            .storage
+            .join(category.folder_name.unwrap())
+            .join("duplicate.txt");
+        fs::write(&stored, b"stored").unwrap();
+        let source = profile.sources.join("duplicate.txt");
+        fs::write(&source, b"incoming").unwrap();
+        let path = source.to_str().unwrap();
+
+        file_delete_source(profile.app.clone(), path.into())
+            .await
+            .unwrap();
+        file_delete_source(profile.app.clone(), path.into())
+            .await
+            .unwrap();
+
+        assert!(!source.exists());
+        assert_eq!(profile.trash.put_paths(), vec![source]);
+        assert_eq!(fs::read(stored).unwrap(), b"stored");
+    }
 }

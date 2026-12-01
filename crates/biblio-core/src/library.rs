@@ -1,4 +1,12 @@
-use crate::{ProcessingCancel, commands::processing::PreparedCoverCache, database, services::*};
+use crate::{
+    ProcessingCancel,
+    commands::processing::PreparedCoverCache,
+    database,
+    services::{
+        trash::{SystemTrash, Trash},
+        *,
+    },
+};
 use serde::Serialize;
 use std::{ops::Deref, path::PathBuf, sync::Arc};
 use tokio::sync::mpsc::UnboundedSender;
@@ -13,6 +21,7 @@ pub struct ServiceState {
     pub(crate) cache_access: tokio::sync::RwLock<()>,
     pub(crate) covers: PreparedCoverCache,
     pub(crate) cancel: Arc<ProcessingCancel>,
+    pub(crate) trash: Arc<dyn Trash>,
     events: Box<EventSink>,
 }
 
@@ -57,6 +66,14 @@ impl Library {
         config_dir: PathBuf,
         events: impl Fn(&'static str, serde_json::Value) + Send + Sync + 'static,
     ) -> Result<Self, String> {
+        Self::open_with(config_dir, events, Arc::new(SystemTrash)).await
+    }
+
+    pub(crate) async fn open_with(
+        config_dir: PathBuf,
+        events: impl Fn(&'static str, serde_json::Value) + Send + Sync + 'static,
+        trash: Arc<dyn Trash>,
+    ) -> Result<Self, String> {
         let transfer_dir = config_dir.join("transfer-work");
         std::fs::create_dir_all(&transfer_dir).map_err(|e| e.to_string())?;
         let profile_lock = std::fs::OpenOptions::new()
@@ -83,6 +100,7 @@ impl Library {
             events: Box::new(events),
             covers: PreparedCoverCache::new(),
             cancel: Arc::new(ProcessingCancel::new()),
+            trash,
         });
         let queues = Arc::new(Queues {
             import: import_worker::spawn(services.clone()),

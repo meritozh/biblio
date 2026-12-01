@@ -314,7 +314,7 @@ pub(super) fn screen(app: App, item: FilePreparedImport) -> AnyElement {
                 let db = app.db();
                 let p = source.clone();
                 app.job(
-                    file::delete_move::file_delete_source(p.clone()),
+                    file::delete_move::file_delete_source(db.clone(), p.clone()),
                     move |_| {
                         processing::discard_prepared_cover(&db, &p);
                         remove(app, &p);
