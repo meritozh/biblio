@@ -125,18 +125,22 @@ fn import_search_favorite_edit_and_reopen() -> Result<(), String> {
     app.press("id:navigation >> label:Books")?;
     app.wait_for("This category is empty")?;
     app.press("label:Add files")?;
+    app.press("label:Import review")?;
     app.wait_for("label:Analyze selected files")?;
     app.drop_files(
         "label:Analyze selected files",
         vec![url::Url::from_file_path(&source).unwrap().to_string()],
     )?;
-    app.wait_for("1 selected · 0 analyzing · 0 ready for review")?;
-    app.press("label:Analyze selected files")?;
+    app.wait_for("label:Import this file")?;
+    app.press("label:Minimize")?;
+    app.wait_for("label:Restore Import files. 1/1 done")?;
+    app.press("label:Restore Import files. 1/1 done")?;
     app.wait_for("label:Import this file")?;
     app.clear("label:Title")?;
     app.type_text("label:Title", "Autumn catalogue")?;
     app.press("label:Import this file")?;
     app.wait_for("Imported")?;
+    app.press("label:Close")?;
     assert!(source.is_file(), "copy mode retains the source");
     app.press("label:All files")?;
     app.wait_for("label:Autumn catalogue")?;
@@ -266,14 +270,15 @@ fn file_menu_asks_before_deleting() -> Result<(), String> {
     app.press("id:navigation >> label:Ledgers")?;
     app.wait_for("This category is empty")?;
     app.press("label:Add files")?;
+    app.press("label:Import review")?;
     app.drop_files(
         "label:Analyze selected files",
         vec![url::Url::from_file_path(&source).unwrap().to_string()],
     )?;
-    app.press("label:Analyze selected files")?;
     app.wait_for("label:Import this file")?;
     app.press("label:Import this file")?;
     app.wait_for("Imported")?;
+    app.press("label:Close")?;
     app.press("id:navigation >> label:Ledgers")?;
     grid_details(&mut app, "label:Winter ledger.txt")?;
     app.wait_for("label:Save file")?;

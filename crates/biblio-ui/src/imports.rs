@@ -1,13 +1,113 @@
 mod review;
 
-use crate::{
-    app::{App, Page},
-    detail,
-    ui::*,
-};
+use crate::{app::App, detail, ui::*};
 use biblio_core::commands::{self as api, file::folder_import, processing};
 use nsh_core::prelude::*;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+
+#[derive(Clone, Copy)]
+pub struct Panel {
+    pub open: Signal<bool>,
+    minimized: Signal<bool>,
+    category: Signal<Option<i64>>,
+    pub partial: Signal<BTreeSet<String>>,
+    pub selected: Signal<BTreeSet<String>>,
+    drafts: Stored<BTreeMap<String, review::Draft>>,
+    pub failed: Signal<BTreeMap<String, String>>,
+}
+
+impl Panel {
+    pub fn new() -> Self {
+        Self {
+            open: signal(false),
+            minimized: signal(false),
+            category: signal(None),
+            partial: signal(BTreeSet::new()),
+            selected: signal(BTreeSet::new()),
+            drafts: stored(BTreeMap::new()),
+            failed: signal(BTreeMap::new()),
+        }
+    }
+}
+
+pub fn open(app: App) {
+    if app.sources.with_untracked(Vec::is_empty)
+        && app.pending.with_untracked(Vec::is_empty)
+        && app.analyzing.with_untracked(Vec::is_empty)
+        && app.import.failed.with_untracked(BTreeMap::is_empty)
+    {
+        app.import.category.set(app.category.get_untracked());
+    }
+    app.import.minimized.set(false);
+    app.import.open.set(true);
+}
+
+pub fn dialog(app: App) -> AnyElement {
+    floating::floating_dialog(
+        app.import.open,
+        app.import.minimized,
+        || "Import files".into(),
+        840.,
+        move || screen(app),
+    )
+}
+
+pub fn restore(app: App) -> AnyElement {
+    when(
+        move || app.import.open.get() && app.import.minimized.get(),
+        move || {
+            floating::restore_tab(
+                move || {
+                    let done = app.pending.with(Vec::len);
+                    let running = app.analyzing.with(Vec::len);
+                    let failed = app.import.failed.with(BTreeMap::len);
+                    floating::Summary {
+                        label: "Import files".into(),
+                        done,
+                        total: done + running + failed + app.sources.with(Vec::len),
+                        failed,
+                        running: running > 0,
+                    }
+                },
+                move || app.import.minimized.set(false),
+            )
+        },
+    )
+    .into_element()
+}
+
+pub fn pick(app: App, folders: bool) {
+    let dialog = rfd::FileDialog::new();
+    let paths = if folders {
+        dialog.pick_folders()
+    } else {
+        dialog.pick_files()
+    };
+    if let Some(paths) = paths {
+        receive(
+            app,
+            paths
+                .into_iter()
+                .map(|p| p.to_string_lossy().into_owned())
+                .collect(),
+        );
+    }
+}
+
+fn receive(app: App, paths: Vec<String>) {
+    if paths.is_empty() {
+        return;
+    }
+    if !app.import.open.get_untracked() {
+        open(app);
+    } else {
+        app.import.minimized.set(false);
+    }
+    add_sources(app, paths);
+    if app.import.category.get_untracked().is_some() && !app.busy.get_untracked() {
+        analyze(app);
+    }
+}
 
 pub fn drop_urls(app: App, urls: &[String]) {
     let paths = urls
@@ -22,8 +122,7 @@ pub fn drop_urls(app: App, urls: &[String]) {
                 .ok()
         })
         .collect();
-    add_sources(app, paths);
-    app.page.set(Page::Import);
+    receive(app, paths);
 }
 fn add_sources(app: App, paths: Vec<String>) {
     app.sources.update(|old| {
@@ -35,26 +134,11 @@ fn add_sources(app: App, paths: Vec<String>) {
     });
 }
 pub fn screen(app: App) -> AnyElement {
-    let first = computed(move || app.pending.with(|v| v.first().map(|p| p.path.clone())));
     let dragging = signal(false);
     let mut pickers = row().gap_2();
     for (name, folder) in [("Choose files", false), ("Choose folders", true)] {
         pickers = pickers.child(button(name, move || {
-            let dialog = rfd::FileDialog::new();
-            let paths = if folder {
-                dialog.pick_folders()
-            } else {
-                dialog.pick_files()
-            };
-            if let Some(paths) = paths {
-                add_sources(
-                    app,
-                    paths
-                        .into_iter()
-                        .map(|p| p.to_string_lossy().into_owned())
-                        .collect(),
-                );
-            }
+            pick(app, folder);
         }));
     }
     let drop_area = view()
@@ -129,6 +213,10 @@ pub fn screen(app: App) -> AnyElement {
                     move |_| {
                         app.sources.set(vec![]);
                         app.pending.set(vec![]);
+                        app.import.failed.set(BTreeMap::new());
+                        app.import.selected.set(BTreeSet::new());
+                        app.import.partial.set(BTreeSet::new());
+                        app.import.drafts.with(BTreeMap::clear);
                         app.analyzing.set(vec![]);
                         app.roots.with(|r| r.clear());
                     },
@@ -157,32 +245,23 @@ pub fn screen(app: App) -> AnyElement {
             dragging.set(false);
             drop_urls(app, &e.uris);
         })
-        .child(heading(Icon::Import, "Add files"))
-        .child(page_scroll(
-            760.,
+        .child(
             view()
                 .gap_4()
                 .child(setting(
                     "Category",
                     Some("Files are analyzed with this category's schema."),
-                    detail::category_picker(app, app.category),
+                    detail::category_picker(app, app.import.category),
                 ))
                 .child(drop_area)
                 .child(sources)
                 .child(controls)
-                .child(dynamic(move || {
-                    if first.get().is_some() {
-                        let item = app.pending.get_untracked().remove(0);
-                        untracked(|| review::screen(app, item))
-                    } else {
-                        view().into_element()
-                    }
-                })),
-        ))
+                .child(review::queue(app)),
+        )
         .into_element()
 }
 fn analyze(app: App) {
-    let Some(cat) = app.category.get_untracked() else {
+    let Some(cat) = app.import.category.get_untracked() else {
         app.message.set("Choose an import category".into());
         return;
     };
@@ -191,6 +270,7 @@ fn analyze(app: App) {
         app.message.set("Choose files or folders first".into());
         return;
     }
+    let submitted = sources.clone();
     let db = app.db();
     app.job(
         async move {
@@ -210,18 +290,29 @@ fn analyze(app: App) {
                 Some(schema.schema.pipeline_template.clone()),
             )
             .await?;
+            let mut skipped = Vec::new();
             picked.files.retain(|p| {
                 let path = std::path::Path::new(p);
-                path.is_dir()
+                let accepted = path.is_dir()
                     || allowed.is_empty()
                     || path
                         .extension()
                         .and_then(|s| s.to_str())
-                        .is_some_and(|s| allowed.iter().any(|ext| ext.eq_ignore_ascii_case(s)))
+                        .is_some_and(|s| allowed.iter().any(|ext| ext.eq_ignore_ascii_case(s)));
+                if !accepted {
+                    skipped.push(p.clone());
+                }
+                accepted
             });
-            Ok(picked)
+            Ok((picked, skipped))
         },
-        move |picked| {
+        move |(picked, skipped)| {
+            app.import.failed.update(|errors| {
+                for path in skipped {
+                    errors.insert(path, "File type is not accepted by this category".into());
+                }
+            });
+            app.sources.update(|v| v.retain(|p| !submitted.contains(p)));
             let mut seen: HashSet<_> = app.analyzing.get_untracked().into_iter().collect();
             seen.extend(
                 app.pending
@@ -239,7 +330,10 @@ fn analyze(app: App) {
             app.roots
                 .with(|r| r.extend(picked.path_folder_roots.clone()));
             app.analyzing.update(|v| v.extend(paths.clone()));
-            app.sources.set(vec![]);
+            app.sources.update(|v| v.retain(|p| !submitted.contains(p)));
+            app.import
+                .failed
+                .update(|v| v.retain(|p, _| !paths.contains(p)));
             let db = app.db();
             let queued = paths.clone();
             app.job(

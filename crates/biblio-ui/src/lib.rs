@@ -9,6 +9,7 @@ mod reader;
 mod search;
 mod selection;
 mod settings;
+mod transfers;
 mod ui;
 
 use nsh_core::{element::Root, prelude::*};

@@ -298,14 +298,33 @@ fn browse(app: App, category: Option<&Category>) -> AnyElement {
                     move || lucky.set(true),
                 ))
                 .child(
-                    control(
-                        "Add",
-                        Variant::Primary,
-                        ButtonSize::Md,
-                        Some(Icon::Plus),
-                        move || app.page.set(Page::Import),
+                    menu(
+                        view()
+                            .label("Add files")
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .min_h(px(32.))
+                            .px_3()
+                            .bg(accent)
+                            .rounded(px(RADIUS))
+                            .child(icon(Icon::Plus, on_accent))
+                            .child(label("Add").text_color(on_accent)),
                     )
-                    .accessibility_label("Add files"),
+                    .child(menu_item("Choose files…", Some(Icon::Book), move || {
+                        imports::pick(app, false)
+                    }))
+                    .child(menu_item(
+                        "Choose folders…",
+                        Some(Icon::Categories),
+                        move || imports::pick(app, true),
+                    ))
+                    .child(menu_separator())
+                    .child(menu_item(
+                        "Import review",
+                        Some(Icon::Import),
+                        move || imports::open(app),
+                    )),
                 )
                 .into_element(),
         ),
@@ -444,11 +463,50 @@ fn browse(app: App, category: Option<&Category>) -> AnyElement {
         720.,
         move || lucky_picks(app, cat_id, query, chips, lucky, selection),
     );
+    let setup = app.resource(move || {
+        app.revision.get();
+        app.settings.get();
+        let db = app.db();
+        async move {
+            Ok((
+                biblio_core::commands::settings::storage_check_access(db.clone()).await?,
+                category::category_list(db).await?.is_empty(),
+            ))
+        }
+    });
+    let dragging = signal(false);
     ui::page(
         header,
         view()
             .flex_1()
             .min_h_0()
+            .child(dynamic(move || {
+                let mut notices = view().px(inset).gap_1();
+                if let Some(Ok((storage, empty))) = setup.get().as_deref() {
+                    if !storage {
+                        notices = notices.child(
+                            wrap()
+                                .pt_2()
+                                .child(note("Choose an accessible storage folder to import files."))
+                                .child(small("Configure storage", move || {
+                                    app.settings_section.set(crate::settings::Section::Storage);
+                                    app.settings.set(true);
+                                })),
+                        );
+                    }
+                    if *empty {
+                        notices = notices.child(
+                            wrap()
+                                .pt_2()
+                                .child(note("Create a category to choose how files are imported."))
+                                .child(small("Manage categories", move || {
+                                    app.page.set(Page::Categories)
+                                })),
+                        );
+                    }
+                }
+                notices
+            }))
             .child(toolbar)
             .child(view().px(inset).child(search::chips(chips)))
             .child(view().px(inset).child(selection.bar(app, shown)))
@@ -456,7 +514,25 @@ fn browse(app: App, category: Option<&Category>) -> AnyElement {
             .child(view().flex_1().min_h_0().child(results))
             .child(picks),
     )
-    .on_file_drop(move |e: &FileDropEvent| imports::drop_urls(app, &e.uris))
+    .child(when(dragging, move || {
+        view()
+            .absolute()
+            .inset_0()
+            .z_index(12)
+            .pointer_events(PointerEvents::None)
+            .items_center()
+            .justify_center()
+            .bg(tint)
+            .border_1()
+            .border_color(accent)
+            .child(subheading("Drop files or folders to import"))
+    }))
+    .on_file_drag_enter(move |_: &()| dragging.set(true))
+    .on_file_drag_leave(move |_: &()| dragging.set(false))
+    .on_file_drop(move |e: &FileDropEvent| {
+        dragging.set(false);
+        imports::drop_urls(app, &e.uris)
+    })
     .into_element()
 }
 

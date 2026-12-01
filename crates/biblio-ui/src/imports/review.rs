@@ -10,6 +10,8 @@ use biblio_core::{
 };
 use nsh_core::prelude::*;
 use std::collections::BTreeMap;
+mod queue;
+pub(super) use queue::queue;
 
 async fn named_ids(
     db: &Library,
@@ -36,13 +38,84 @@ async fn named_ids(
     }
     Ok(ids)
 }
-pub(super) fn screen(app: App, item: FilePreparedImport) -> AnyElement {
-    let name = signal(item.display_name.clone());
-    let progress = signal(item.progress.clone().unwrap_or_default());
-    let tags = signal(String::new());
-    let authors = signal(item.unresolved_author_names.join("\n"));
-    let category = signal(item.category_id.or(app.category.get_untracked()));
-    let cover = signal(CoverChoice::Staged);
+#[derive(Clone)]
+pub(super) struct Draft {
+    name: String,
+    progress: String,
+    tags: String,
+    authors: String,
+    category: Option<i64>,
+    cover: CoverChoice,
+    metadata: BTreeMap<String, (String, String)>,
+}
+
+impl Draft {
+    fn read(app: App, item: &FilePreparedImport) -> Self {
+        app.import
+            .drafts
+            .with(|d| d.get(&item.path).cloned())
+            .unwrap_or_else(|| Self {
+                name: item.display_name.clone(),
+                progress: item.progress.clone().unwrap_or_default(),
+                tags: String::new(),
+                authors: item.unresolved_author_names.join("\n"),
+                category: item.category_id.or(app.import.category.get_untracked()),
+                cover: CoverChoice::Staged,
+                metadata: item
+                    .metadata
+                    .iter()
+                    .map(|m| (m.key.clone(), (m.value.clone(), m.data_type.clone())))
+                    .collect(),
+            })
+    }
+    async fn commit(
+        self,
+        db: Library,
+        mut item: FilePreparedImport,
+        replace: Option<i64>,
+        root: Option<String>,
+    ) -> Result<Option<String>, String> {
+        item.display_name = self.name;
+        item.progress = Some(self.progress);
+        item.category_id = self.category;
+        item.metadata = self
+            .metadata
+            .into_iter()
+            .filter(|(_, (v, _))| !v.trim().is_empty())
+            .map(|(key, (value, data_type))| processing::ExtractedField {
+                key,
+                value,
+                data_type,
+            })
+            .collect();
+        commit_review(db, item, replace, self.tags, self.authors, self.cover, root).await
+    }
+}
+
+fn screen(app: App, item: FilePreparedImport) -> AnyElement {
+    let draft = Draft::read(app, &item);
+    let name = signal(draft.name);
+    let progress = signal(draft.progress);
+    let tags = signal(draft.tags);
+    let authors = signal(draft.authors);
+    let category = signal(draft.category);
+    let cover = signal(draft.cover);
+    let metadata = signal(draft.metadata);
+    let path_key = item.path.clone();
+    effect(move || {
+        let draft = Draft {
+            name: name.get(),
+            progress: progress.get(),
+            tags: tags.get(),
+            authors: authors.get(),
+            category: category.get(),
+            cover: cover.get(),
+            metadata: metadata.get(),
+        };
+        app.import.drafts.with(|d| {
+            d.insert(path_key.clone(), draft);
+        });
+    });
     let suggestions = signal(String::new());
     let path = item.path.clone();
     let waiting = app.pending.with_untracked(Vec::len);
@@ -149,12 +222,6 @@ pub(super) fn screen(app: App, item: FilePreparedImport) -> AnyElement {
             })
             .w_full(),
         );
-    let metadata = stored(
-        item.metadata
-            .iter()
-            .map(|m| (m.key.clone(), (m.value.clone(), m.data_type.clone())))
-            .collect::<BTreeMap<_, _>>(),
-    );
     body = body.child(dynamic(move || {
         let Some(id) = category.get() else {
             return view().into_element();
@@ -179,7 +246,7 @@ pub(super) fn screen(app: App, item: FilePreparedImport) -> AnyElement {
                         }
                     }
                 }
-                metadata.with(|values| {
+                metadata.with_untracked(|values| {
                     for (k, (_, ty)) in values {
                         fields
                             .entry(k.clone())
@@ -187,12 +254,12 @@ pub(super) fn screen(app: App, item: FilePreparedImport) -> AnyElement {
                     }
                 });
                 for (key, (label, ty)) in fields {
-                    let value = signal(
-                        metadata.with(|m| m.get(&key).map(|(v, _)| v.clone()).unwrap_or_default()),
-                    );
+                    let value = signal(metadata.with_untracked(|m| {
+                        m.get(&key).map(|(v, _)| v.clone()).unwrap_or_default()
+                    }));
                     effect(move || {
                         let v = value.get();
-                        metadata.with(|m| {
+                        metadata.update(|m| {
                             m.insert(key.clone(), (v, ty.clone()));
                         });
                     });
@@ -263,28 +330,12 @@ pub(super) fn screen(app: App, item: FilePreparedImport) -> AnyElement {
     }
     let item = stored(item);
     let commit = move |replace: Option<i64>| {
-        let mut data = item.with(|v| v.clone());
-        data.display_name = name.get_untracked();
-        data.progress = Some(progress.get_untracked());
-        data.category_id = category.get_untracked();
+        let data = item.get();
         let path = data.path.clone();
         let root = app.roots.with(|r| r.get(&path).cloned());
-        let db = app.db();
-        data.metadata = metadata.with(|v| {
-            v.iter()
-                .filter(|(_, (val, _))| !val.trim().is_empty())
-                .map(|(key, (value, ty))| processing::ExtractedField {
-                    key: key.clone(),
-                    value: value.clone(),
-                    data_type: ty.clone(),
-                })
-                .collect()
-        });
-        let tags = tags.get_untracked();
-        let authors = authors.get_untracked();
-        let cover = cover.get_untracked();
+        let draft = Draft::read(app, &data);
         app.job(
-            commit_review(db, data, replace, tags, authors, cover, root),
+            draft.commit(app.db(), data, replace, root),
             move |warning| {
                 remove(app, &path);
                 app.refresh();
@@ -323,7 +374,7 @@ pub(super) fn screen(app: App, item: FilePreparedImport) -> AnyElement {
             },
         ));
     }
-    let keep = path.clone();
+
     let body = body.child(actions.child(button("Skip", move || {
         let db = app.db();
         processing::discard_prepared_cover(&db, &path);
@@ -345,79 +396,6 @@ pub(super) fn screen(app: App, item: FilePreparedImport) -> AnyElement {
             .child(art)
             .child(body),
     )
-    .child(when(
-        move || app.pending.with(Vec::len) > 1,
-        move || {
-            let keep = keep.clone();
-            confirm(
-                "Import other non-duplicate files as analyzed",
-                "Import the other analyzed files as they are?",
-                "Files that may be duplicates stay for review.",
-                false,
-                move || {
-                    let mut other = app.pending.get_untracked();
-                    let mut counts = std::collections::HashMap::new();
-                    for p in &other {
-                        *counts
-                            .entry((p.category_id, p.display_name.trim().to_lowercase()))
-                            .or_insert(0) += 1;
-                    }
-                    other.retain(|p| {
-                        p.path != keep
-                            && p.duplicate_of.is_none()
-                            && counts[&(p.category_id, p.display_name.trim().to_lowercase())] == 1
-                    });
-                    let other = app.roots.with(|r| {
-                        other
-                            .into_iter()
-                            .map(|p| {
-                                let root = r.get(&p.path).cloned();
-                                (p, root)
-                            })
-                            .collect::<Vec<_>>()
-                    });
-                    let db = app.db();
-                    app.job(
-                        async move {
-                            let mut complete = Vec::new();
-                            let mut issues = Vec::new();
-                            for (p, root) in other {
-                                let path = p.path.clone();
-                                let authors = p.unresolved_author_names.join("\n");
-                                match commit_review(
-                                    db.clone(),
-                                    p,
-                                    None,
-                                    String::new(),
-                                    authors,
-                                    CoverChoice::Staged,
-                                    root,
-                                )
-                                .await
-                                {
-                                    Ok(note) => {
-                                        complete.push(path);
-                                        issues.extend(note);
-                                    }
-                                    Err(e) => issues.push(format!("{path} · {e}")),
-                                }
-                            }
-                            Ok((complete, issues))
-                        },
-                        move |(complete, issues)| {
-                            let count = complete.len();
-                            for p in complete {
-                                remove(app, &p);
-                            }
-                            app.refresh();
-                            app.message
-                                .set(format!("{count} imported {}", issues.join("\n")));
-                        },
-                    );
-                },
-            )
-        },
-    ))
     .into_element()
 }
 #[derive(Clone, PartialEq)]
@@ -577,6 +555,13 @@ async fn commit_review(
     Ok(result.warning.or(cleanup))
 }
 fn remove(app: App, path: &str) {
+    app.import.selected.update(|s| {
+        s.remove(path);
+    });
+    app.import.partial.update(|s| {
+        s.remove(path);
+    });
+    app.import.drafts.with(|d| d.remove(path));
     app.roots.with(|r| r.remove(path));
     app.pending.update(|v| v.retain(|p| p.path != path));
 }

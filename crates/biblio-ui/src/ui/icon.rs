@@ -26,6 +26,7 @@ pub enum Icon {
     Filter,
     Check,
     Close,
+    Minimize,
     Select,
     Shuffle,
     Copy,
@@ -44,6 +45,7 @@ pub enum Icon {
     Drive,
     Cloud,
     Info,
+    Loading,
 }
 
 impl Icon {
@@ -80,6 +82,7 @@ impl Icon {
             Self::Filter => "M3.5 5h17l-6.5 8v6l-4 2v-8z",
             Self::Check => "M5 12.5l4.5 4.5L19 7.5",
             Self::Close => "M6.5 6.5l11 11 M17.5 6.5l-11 11",
+            Self::Minimize => "M5 12h14",
             Self::Select => "M4 4h16v16H4z M8 12.5l3 3 5-6.5",
             Self::Shuffle => {
                 "M3 7h3.5l11 10H21 M3 17h3.5l3.5-3.2 M14 10.2 17.5 7H21 M18.5 4.5 21 7l-2.5 2.5 M18.5 14.5 21 17l-2.5 2.5"
@@ -106,6 +109,7 @@ impl Icon {
             Self::Drive => "M3.5 13.5 6 5.5h12l2.5 8v5h-17z M3.5 13.5h17 M16.5 16.25h.5",
             Self::Cloud => "M7 18.5a4.5 4.5 0 0 1-.7-8.9 6 6 0 0 1 11.6 1.6 3.7 3.7 0 0 1-.4 7.3z",
             Self::Info => "M20.5 12a8.5 8.5 0 1 1-17 0 8.5 8.5 0 1 1 17 0 M12 11v5.5 M12 7.5v.5",
+            Self::Loading => "M12 4a8 8 0 1 1-8 8",
         }
     }
 }

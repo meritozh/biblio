@@ -4,6 +4,9 @@
 mod button;
 mod choice;
 mod field;
+pub mod floating;
+#[cfg(test)]
+pub(crate) mod testing;
 mod icon;
 mod layout;
 mod overlay;

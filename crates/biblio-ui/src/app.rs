@@ -34,7 +34,6 @@ pub enum Page {
     Library,
     File(i64),
     Reader(i64),
-    Import,
     Categories,
     Tags,
     Authors,
@@ -53,6 +52,8 @@ pub struct App {
     pub revision: Signal<u64>,
     pub message: Signal<String>,
     pub busy: Signal<bool>,
+    pub import: imports::Panel,
+    pub transfers: crate::transfers::Transfers,
     pub pending: Signal<Vec<FilePreparedImport>>,
     pub analyzing: Signal<Vec<String>>,
     pub sources: Signal<Vec<String>>,
@@ -208,6 +209,8 @@ pub fn start(dir: PathBuf, writes: reader::writes::ReaderWrites) -> AnyElement {
     spawn(async move {
         ready.set(Some(open.await.map_err(|e| e.to_string()).and_then(|r| r)));
     });
+    let import = imports::Panel::new();
+    let transfers = crate::transfers::Transfers::new();
     let pending = signal_with(Vec::<FilePreparedImport>::new(), SignalEquals::Never);
     let analyzing = signal(Vec::<String>::new());
     let sources = signal(Vec::<String>::new());
@@ -219,20 +222,46 @@ pub fn start(dir: PathBuf, writes: reader::writes::ReaderWrites) -> AnyElement {
                 match serde_json::from_value::<FilePreparedImport>(data) {
                     Ok(file) if analyzing.get_untracked().contains(&file.path) => {
                         analyzing.update(|paths| paths.retain(|p| p != &file.path));
+                        import.selected.update(|s| {
+                            s.insert(file.path.clone());
+                        });
                         pending.update(|items| items.push(file));
                     }
                     Err(e) => message.set(e.to_string()),
                     _ => {}
+                }
+            } else if name == "processing-progress" {
+                if let (Some(path), Some(status)) =
+                    (data["current_file"].as_str(), data["status"].as_str())
+                    && analyzing.with_untracked(|paths| paths.iter().any(|p| p == path))
+                {
+                    match status {
+                        "partial" => import.partial.update(|s| {
+                            s.insert(path.into());
+                        }),
+                        "error" => {
+                            analyzing.update(|paths| paths.retain(|p| p != path));
+                            import.failed.update(|rows| {
+                                rows.entry(path.into())
+                                    .or_insert_with(|| "Analysis failed".into());
+                            });
+                        }
+                        _ => {}
+                    }
                 }
             } else if name == "import-analysis-failed" {
                 let status = data["status"].as_str().unwrap_or_default();
                 if let Some(path) = data["current_file"].as_str() {
                     if analyzing.get_untracked().iter().any(|p| p == path) {
                         analyzing.update(|paths| paths.retain(|p| p != path));
+                        import.failed.update(|rows| {
+                            rows.insert(path.into(), status.into());
+                        });
                         message.set(format!("{path} · {status}"));
                     }
                 }
             } else if name.starts_with("remote-") {
+                transfers.receive(&name, &data);
                 let status = data["status"].as_str().unwrap_or_default();
                 message.set(format!(
                     "{} · {}",
@@ -270,6 +299,8 @@ pub fn start(dir: PathBuf, writes: reader::writes::ReaderWrites) -> AnyElement {
                     revision,
                     message,
                     busy: signal(false),
+                    import,
+                    transfers,
                     pending,
                     analyzing,
                     sources,
@@ -320,7 +351,10 @@ fn chrome(app: App, menu: Signal<bool>) {
             [
                 MenuItem::new("Import Files…")
                     .shortcut("mod+i")
-                    .on_select(move || go(Page::Import)),
+                    .on_select(move || {
+                        menu.set(false);
+                        imports::open(app);
+                    }),
                 MenuItem::separator(),
                 MenuItem::role(MenuRole::Close),
             ],
@@ -402,7 +436,10 @@ fn shortcuts(app: App, menu: Signal<bool>) {
     };
     on_key("mod+k", move |_| find(app, menu));
     on_key("mod+f", move |_| find_on_current_page(app, menu));
-    on_key("mod+i", move |_| go(Page::Import));
+    on_key("mod+i", move |_| {
+        menu.set(false);
+        imports::open(app);
+    });
     on_key("mod+,", move |_| {
         menu.set(false);
         app.settings.set(true);
@@ -482,7 +519,6 @@ fn workspace_content(app: App, menu: Signal<bool>, workspace_page: Memo<Page>) -
             Page::Library => catalog::screen(app),
             Page::Reader(_) => unreachable!("the reader has its own navigation page"),
             Page::File(id) => detail::screen(app, id),
-            Page::Import => imports::screen(app),
             page => admin::screen(app, page),
         })
     }));
@@ -542,6 +578,8 @@ fn workspace_content(app: App, menu: Signal<bool>, workspace_page: Memo<Page>) -
                 ))
                 .child(main),
         )
+        .child(imports::dialog(app))
+        .child(app.transfers.panels(imports::restore(app)))
         .into_element()
 }
 

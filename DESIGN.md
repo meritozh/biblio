@@ -59,13 +59,13 @@ Feature modules compose `crate::ui`; they do not style `nsh_base` controls thems
 
 **Window chrome.** On macOS the system title bar folds into the app (NSH `TitleBarStyle::Hidden`, 52 points): the rail runs to the window's top edge with the window controls in its top band, and the top band of the workspace drags the window. Light and dark therefore reach the whole window, title bar included. The menu bar carries the commands and their shortcuts: Biblio (Settings…), File (Import Files…), Edit (standard items, Find in Library), Go (All Files, Back to Library, Categories, Tags, Authors, Cleanup) and Window.
 
-**Sidebar workspace.** The rail opens at 240 points and can be dragged between 180 and 320 points. It holds the wordmark and a scrolling Library group with All files and each category. Categories, Schemas, Tags, Authors, Cleanup and Prompts stay above Settings at the foot of the rail. Import is the library header's Add button. Rows are 32 high with a 16-point icon slot; the current row has the `tint` fill with an accent label and icon. Long category lists scroll inside the rail. The current location stays highlighted while a file is open.
+**Sidebar workspace.** The rail opens at 240 points and can be dragged between 180 and 320 points. It holds the wordmark and a scrolling Library group with All files and each category. Categories, Schemas, Tags, Authors, Cleanup and Prompts stay above Settings at the foot of the rail. The library header’s Add menu offers files, folders and the current import review. Rows are 32 high with a 16-point icon slot; the current row has the `tint` fill with an accent label and icon. Long category lists scroll inside the rail. The current location stays highlighted while a file is open.
 
 **Pages.** Every page starts with the same header across the workspace: the page's icon, its serif title, a muted count beside it, and its commands at the trailing edge (search, then the primary action). A hairline divides it from the body. On macOS the header is also the window's drag band. The text reader keeps the book title and reading tools in one drag band. Its scrolling text sits in a centered column, with contents on the left and reading settings on the right when opened. Compact windows present these panels as sheets.
 
 Below 760 points the rail becomes a top bar on the `rail` tone (it is also the window's drag band, inset past the window controls) with the wordmark and a labelled Navigation toggle; opening it shows the full-width rail, and choosing a destination closes it.
 
-**Status bar.** A 28-point bar at the foot of the workspace shows job progress ("Working…") and the latest result or error. It is the only place transient feedback appears, so the page never jumps.
+**Status bar.** A 28-point bar at the foot of the workspace shows job progress ("Working…") and the latest result or error. Transfer jobs also show per-file progress in dismissible panels at the bottom right.
 
 **Keyboard.** `mod+F` and `mod+K` focus search (from any page they open All files first), `mod+I` opens Import, `mod+,` opens Settings, `mod+1` opens All files, `mod+[` returns from a file to the library. The menu bar shows them.
 
@@ -73,7 +73,7 @@ Below 760 points the rail becomes a top bar on the `rail` tone (it is also the w
 
 ### Library
 
-- Header: the collection title and its file count, then the search field, Lucky (three random picks in a dialog, with Shuffle again) and Add (primary, opens Import).
+- Header: the collection title and its file count, then the search field, Lucky (three random picks in a dialog, with Shuffle again) and Add (primary menu for files, folders and import review).
 - Toolbar under the header: View (in a category: All, By author, By title), Sort (name, date added, date modified and the schema's sortable fields; the trigger shows the current key), ascending/descending, Favorites only (a toggle for the favourite condition), and Filters (popover, shows the number of active conditions); Grid/List and Select at the trailing edge.
 - Search suggestions open as a list surface directly under the field; arrows move a highlighted row, Return or Tab accepts it, Escape closes it. Active filters show as removable chips under the toolbar.
 - Selection mode adds a tinted bar under the toolbar: count, Select all shown (the files loaded on the shelf; none while the groups themselves show), Clear, Assign tag, Assign author (popovers with search), Download, and a More menu with Upload to Baidu Netdisk, Clear cached copies and Delete (each confirmed by an alert naming the scope).
@@ -89,7 +89,7 @@ A two-pane page on wide windows: a 200-point leading pane with the slip or cover
 
 ### Import
 
-Titled Add files. Category as a select; an open drop area with a dashed keyline that turns solid accent on a `tint` fill while files are over it; the chosen sources listed beneath with remove buttons; then Analyze selected files (primary), Discard import batch, and the batch status on the same line. The review appears below as a two-pane section: staged cover on the leading side, form on the other, actions at its foot (Import this file is the default submit).
+Choosing files or folders from Add, or dropping them on a category shelf, opens a modeless Import files dialog and starts analysis. From All files the dialog lets the user choose the destination category. Review, Ready and Failed group the sources. Each prepared file has a checkbox and an editable form with its cover. Import selected submits the checked files together. Minimize leaves a restore button with progress at the bottom right. The category, selection and draft edits stay with the batch while the user browses. Upload, download, deletion and remote encryption jobs have their own progress panels in the same corner.
 
 ### Forms and settings
 
