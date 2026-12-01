@@ -233,12 +233,16 @@ pub fn start(dir: PathBuf, writes: reader::writes::ReaderWrites) -> AnyElement {
                 }
             } else if name.starts_with("remote-") {
                 let status = data["status"].as_str().unwrap_or_default();
+                let detail = ["error", "warning", "status"]
+                    .into_iter()
+                    .filter_map(|field| data[field].as_str())
+                    .find(|value| !value.is_empty())
+                    .unwrap_or_default();
                 message.set(format!(
-                    "{} · {}",
-                    data["file_name"].as_str().unwrap_or_default(),
-                    data["error"].as_str().unwrap_or(status)
+                    "{} · {detail}",
+                    data["file_name"].as_str().unwrap_or_default()
                 ));
-                if status == "success" {
+                if matches!(status, "success" | "warning") {
                     revision.update(|n| *n += 1);
                 }
             }

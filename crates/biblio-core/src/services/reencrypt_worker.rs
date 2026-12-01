@@ -3,8 +3,8 @@
 //! before the container feature existed).
 //!
 //! Per file: download the raw object → wrap it in the encrypted container →
-//! upload the opaque copy → delete the old raw object → flip the row to
-//! 'bbx1'. Baidu can't transform bytes server-side, so this is a full
+//! upload the opaque copy → point the catalog at the encrypted copy →
+//! delete the old raw object. Baidu can't transform bytes server-side, so this is a full
 //! round-trip.
 //!
 //! Pipeline: a bounded `mpsc(PIPELINE_DEPTH)` decouples the download leg
@@ -14,11 +14,9 @@
 //! downloader's `.send().await` blocks once the buffer is full
 //! (backpressure).
 //!
-//! Ordering invariant — **upload-new → delete-old → update-DB**. The raw
-//! object is never deleted until its encrypted replacement is confirmed up,
-//! so no failure can destroy the only copy. A failed delete leaves the row
-//! legacy and re-runnable (the raw object is retried), with at most an
-//! *encrypted* orphan on Baidu — never a raw one.
+//! The raw object stays available until the encrypted copy is uploaded and
+//! recorded. If removing the raw object then fails, the worker reports a
+//! warning and the catalog continues to point at the encrypted copy.
 
 use crate::Services;
 use std::path::PathBuf;
@@ -45,6 +43,8 @@ pub struct RemoteReencryptProgressEvent {
     pub file_name: String,
     pub status: String,
     pub error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
 }
 
 /// Item handed from the download leg to the encrypt+upload leg. Owning the
@@ -86,8 +86,8 @@ async fn download_leg(
             // terminal `skipped` event so the frontend progress counter —
             // which tallies terminal events against the queued total — can
             // still reach completion instead of spinning forever.
-            Ok(None) => emit(&app, job.file_id, "", "skipped", None),
-            Err((name, err)) => emit(&app, job.file_id, &name, "error", Some(err)),
+            Ok(None) => emit(&app, job.file_id, "", "skipped", None, None),
+            Err((name, err)) => emit(&app, job.file_id, &name, "error", Some(err), None),
         }
     }
 }
@@ -135,7 +135,7 @@ async fn download_one(
         .to_string_lossy()
         .to_string();
 
-    emit(app, file_id, &display_name, "downloading", None);
+    emit(app, file_id, &display_name, "downloading", None, None);
 
     let access_token = ensure_access_token(&pool)
         .await
@@ -165,8 +165,8 @@ async fn upload_leg(app: Services, mut mid_rx: tokio::sync::mpsc::Receiver<Downl
     }
 }
 
-/// Encrypt+upload leg: wrap the raw temp, upload it, delete the old raw
-/// object, then flip the row. Owns and always cleans up `raw_temp`.
+/// Encrypt+upload leg: wrap the raw temp, upload it, update the catalog, then
+/// delete the old raw object. Owns and always cleans up `raw_temp`.
 async fn reencrypt_one(app: &Services, item: Downloaded) {
     let Downloaded {
         file_id,
@@ -178,7 +178,7 @@ async fn reencrypt_one(app: &Services, item: Downloaded) {
 
     let pool = app.pool.clone();
 
-    emit(app, file_id, &display_name, "uploading", None);
+    emit(app, file_id, &display_name, "uploading", None, None);
 
     // 1. Upload the encrypted replacement FIRST. If this fails the raw copy
     //    on Baidu is untouched and the row stays legacy (re-runnable).
@@ -189,7 +189,7 @@ async fn reencrypt_one(app: &Services, item: Downloaded) {
             Ok(v) => v,
             Err(e) => {
                 let _ = std::fs::remove_file(&raw_temp);
-                emit(app, file_id, &display_name, "error", Some(e));
+                emit(app, file_id, &display_name, "error", Some(e), None);
                 return;
             }
         };
@@ -248,25 +248,42 @@ async fn reencrypt_one(app: &Services, item: Downloaded) {
             &display_name,
             "error",
             Some(format!("DB update failed (raw original kept; will retry): {e}")),
+            None,
         );
         return;
     }
 
-    // 3. Delete the old raw object, best-effort. The row already points at the
-    //    encrypted copy, so a failed delete only leaves a harmless raw orphan
-    //    on Baidu (the row is no longer eligible for re-encryption) — never
-    //    data loss. Log it so the orphan can be reclaimed.
+    // 3. Delete the old raw object. The row already points at the encrypted
+    //    copy, so report a cleanup failure without changing the row.
     if let Err(e) = delete_on_remote(&pool, &old_remote_path).await {
         eprintln!(
             "Re-encrypt: row {file_id} flipped to encrypted, but deleting the raw \
              original at {old_remote_path} failed (orphan left on remote): {e}"
         );
+        emit(
+            app,
+            file_id,
+            &display_name,
+            "warning",
+            None,
+            Some(format!(
+                "Encrypted copy uploaded; the old unencrypted copy is still on Baidu Netdisk: {e}"
+            )),
+        );
+        return;
     }
 
-    emit(app, file_id, &display_name, "success", None);
+    emit(app, file_id, &display_name, "success", None, None);
 }
 
-fn emit(app: &Services, file_id: i64, file_name: &str, status: &str, error: Option<String>) {
+fn emit(
+    app: &Services,
+    file_id: i64,
+    file_name: &str,
+    status: &str,
+    error: Option<String>,
+    warning: Option<String>,
+) {
     let _ = app.emit(
         "remote-reencrypt-progress",
         &RemoteReencryptProgressEvent {
@@ -274,6 +291,7 @@ fn emit(app: &Services, file_id: i64, file_name: &str, status: &str, error: Opti
             file_name: file_name.to_string(),
             status: status.to_string(),
             error,
+            warning,
         },
     );
 }

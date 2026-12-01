@@ -111,14 +111,15 @@ pub struct UploadJob {
     pub file_id: i64,
 }
 
-/// Per-event payload mirrored from the previous batch-mode command. Frontend
-/// listeners (`onRemoteUploadProgress`) depend on this exact shape.
+/// Per-file upload progress and terminal result.
 #[derive(Debug, Clone, Serialize)]
 pub struct RemoteUploadProgressEvent {
     pub file_id: i64,
     pub file_name: String,
     pub status: String,
     pub error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
     /// Bytes done so far / total, populated on progress ticks. `None` on
     /// status-only events (pending, error). The frontend derives percent +
     /// speed from successive ticks.
@@ -158,6 +159,7 @@ async fn process_one(app: &Services, job: UploadJob) {
             "",
             "error",
             Some("REMOTE_STORAGE_NOT_CONFIGURED".to_string()),
+            None,
         );
         return;
     }
@@ -171,13 +173,13 @@ async fn process_one(app: &Services, job: UploadJob) {
     {
         Ok(r) => r,
         Err(e) => {
-            emit(app, file_id, "", "error", Some(e.to_string()));
+            emit(app, file_id, "", "error", Some(e.to_string()), None);
             return;
         }
     };
 
     let Some((local_path, display_name, _progress, storage_kind)) = row else {
-        emit(app, file_id, "", "error", Some("File not found".into()));
+        emit(app, file_id, "", "error", Some("File not found".into()), None);
         return;
     };
 
@@ -188,6 +190,7 @@ async fn process_one(app: &Services, job: UploadJob) {
             &display_name,
             "error",
             Some("File is not local storage".into()),
+            None,
         );
         return;
     }
@@ -199,7 +202,7 @@ async fn process_one(app: &Services, job: UploadJob) {
     let roots = match crate::commands::settings::load_path_roots(&pool).await {
         Ok(r) => r,
         Err(e) => {
-            emit(app, file_id, &display_name, "error", Some(e));
+            emit(app, file_id, &display_name, "error", Some(e), None);
             return;
         }
     };
@@ -216,11 +219,12 @@ async fn process_one(app: &Services, job: UploadJob) {
             &display_name,
             "error",
             Some("Local file not found".into()),
+            None,
         );
         return;
     }
 
-    emit(app, file_id, &display_name, "uploading", None);
+    emit(app, file_id, &display_name, "uploading", None, None);
 
     // Wrap the file in the opaque encrypted container and upload it under an
     // extension-less random name, then record the 'bbx1' marker so the
@@ -231,7 +235,7 @@ async fn process_one(app: &Services, job: UploadJob) {
     // file is ~2,600 slices/blocks per phase, and emitting each would flood the
     // webview event bus. Always emit on a phase change so the bar's reset to 0%
     // for the next phase (Encrypting → Hashing → Uploading) isn't throttled
-    // away. The terminal `success`/`error` status `emit` follows separately.
+    // away. The terminal event follows separately.
     let progress_app = app.clone();
     let progress_name = display_name.clone();
     let mut last_emit = std::time::Instant::now() - std::time::Duration::from_secs(1);
@@ -251,7 +255,7 @@ async fn process_one(app: &Services, job: UploadJob) {
         {
             Ok(v) => v,
             Err(e) => {
-                emit(app, file_id, &display_name, "error", Some(e));
+                emit(app, file_id, &display_name, "error", Some(e), None);
                 return;
             }
         };
@@ -269,6 +273,7 @@ async fn process_one(app: &Services, job: UploadJob) {
             &display_name,
             "error",
             Some(format!("DB update failed: {e}")),
+            None,
         );
         return;
     }
@@ -278,9 +283,21 @@ async fn process_one(app: &Services, job: UploadJob) {
             "Remote upload succeeded but local delete failed ({}): {e}",
             source_path.display()
         );
+        emit(
+            app,
+            file_id,
+            &display_name,
+            "warning",
+            None,
+            Some(format!(
+                "Uploaded; the local file stayed at {}: {e}",
+                source_path.display()
+            )),
+        );
+        return;
     }
 
-    emit(app, file_id, &display_name, "success", None);
+    emit(app, file_id, &display_name, "success", None, None);
 }
 
 /// Flip a file row onto its freshly-uploaded remote object(s). Single → one
@@ -633,7 +650,14 @@ pub(crate) async fn persist_remote_parts(
     Ok(())
 }
 
-fn emit(app: &Services, file_id: i64, file_name: &str, status: &str, error: Option<String>) {
+fn emit(
+    app: &Services,
+    file_id: i64,
+    file_name: &str,
+    status: &str,
+    error: Option<String>,
+    warning: Option<String>,
+) {
     let _ = app.emit(
         "remote-upload-progress",
         &RemoteUploadProgressEvent {
@@ -641,6 +665,7 @@ fn emit(app: &Services, file_id: i64, file_name: &str, status: &str, error: Opti
             file_name: file_name.to_string(),
             status: status.to_string(),
             error,
+            warning,
             uploaded_bytes: None,
             total_bytes: None,
             phase: None,
@@ -671,6 +696,7 @@ fn emit_progress(
             file_name: file_name.to_string(),
             status: "uploading".to_string(),
             error: None,
+            warning: None,
             uploaded_bytes: Some(done),
             total_bytes: Some(total),
             phase: Some(phase_str.to_string()),
