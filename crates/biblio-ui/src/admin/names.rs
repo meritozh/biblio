@@ -219,6 +219,7 @@ pub(super) fn names(app: App, tags: bool) -> AnyElement {
         // Only the state's kind: the table itself follows the rows.
         let state = (list.total.get().is_none(), list.total.get() == Some(0));
         match state {
+            (true, _) if list.error.with(Option::is_some) => list.error_view(),
             (true, _) => caption("Loading…").into_element(),
             (_, true) => empty(
                 if q.with(String::is_empty) {
@@ -327,7 +328,14 @@ pub(super) fn names(app: App, tags: bool) -> AnyElement {
             form.child(dialog_actions(open, submit)).into_element()
         },
     );
-    ui::page(header, page_body().child(shown).child(dialog)).into_element()
+    ui::page(
+        header,
+        page_body()
+            .child(list.page_error())
+            .child(shown)
+            .child(dialog),
+    )
+    .into_element()
 }
 
 /// `#rgb` or `#rrggbb` as a colour.

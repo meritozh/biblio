@@ -141,7 +141,7 @@ fn browse(
     category: Option<&Category>,
     named: Option<(bool, String, FilterCondition)>,
 ) -> AnyElement {
-    actions::watch_remote(app);
+    let cloud = actions::watch_remote(app);
     let config = category
         .and_then(|c| c.view_config.as_deref())
         .and_then(|s| serde_json::from_str::<Value>(s).ok())
@@ -495,6 +495,7 @@ fn browse(
                 Some(Ok(_)) => 4,
             },
             _ => match files.total.get() {
+                None if files.error.with(Option::is_some) => 5,
                 None => 0,
                 Some(0) => 1,
                 Some(_) => 2,
@@ -509,9 +510,23 @@ fn browse(
         }
         untracked(|| match kind {
             0 => view().px(inset).child(caption("Loading…")).into_element(),
+            1 if !filtered() && matches!(shelf.get(), Shelf::Groups(_)) => empty(
+                "No groups yet",
+                if mode.get() == "author" {
+                    "Groups appear when an author has two files in this category."
+                } else {
+                    "Groups appear when two titles share a series name."
+                },
+            )
+            .into_element(),
             1 => shelf_empty(scoped.is_some() || filtered(), cat_id.is_some()),
+            5 => files.error_view(),
             3 => match groups.get().as_deref() {
-                Some(Err(e)) => view().px(inset).child(label(e.clone())).into_element(),
+                Some(Err(e)) => wrap()
+                    .px(inset)
+                    .child(note(e.clone()))
+                    .child(small("Retry", move || app.refresh()))
+                    .into_element(),
                 _ => view().into_element(),
             },
             4 => group_shelf(app, groups, opened, is_grid, group_anchor),
@@ -519,10 +534,13 @@ fn browse(
             _ => file_table(app, files, selection, anchor),
         })
     });
-    let shown = move || {
-        files
-            .rows
-            .with(|r| r.iter().map(|s| s.file.id).collect::<Vec<_>>())
+    let shown = move |scope: crate::selection::Eligible| {
+        files.rows.with(|r| {
+            r.iter()
+                .filter(|s| scope.accepts(app, &s.file))
+                .map(|s| s.file.id)
+                .collect::<Vec<_>>()
+        })
     };
     let picks = modal(
         lucky,
@@ -537,6 +555,9 @@ fn browse(
         async move {
             Ok((
                 biblio_core::commands::settings::storage_check_access(db.clone()).await?,
+                biblio_core::commands::settings::storage_get_path(db.clone())
+                    .await?
+                    .is_some_and(|s| !s.is_empty()),
                 category::category_list(db).await?.is_empty(),
             ))
         }
@@ -550,17 +571,28 @@ fn browse(
             .child(dynamic(move || {
                 let mut notices = view().px(inset).gap_1();
                 if scoped.is_none()
-                    && let Some(Ok((storage, empty))) = setup.get().as_deref()
+                    && let Some(Ok((storage, configured, empty))) = setup.get().as_deref()
                 {
                     if !storage {
                         notices = notices.child(
                             wrap()
                                 .pt_2()
-                                .child(note("Choose an accessible storage folder to import files."))
-                                .child(small("Configure storage", move || {
-                                    app.settings_section.set(crate::settings::Section::Storage);
-                                    app.settings.set(true);
-                                })),
+                                .child(note(if *configured {
+                                    "The configured storage folder is unavailable."
+                                } else {
+                                    "Choose a storage folder to import files."
+                                }))
+                                .child(small(
+                                    if *configured {
+                                        "Reconfigure storage"
+                                    } else {
+                                        "Configure storage"
+                                    },
+                                    move || {
+                                        app.settings_section.set(crate::settings::Section::Storage);
+                                        app.settings.set(true);
+                                    },
+                                )),
                         );
                     }
                     if *empty {
@@ -578,8 +610,9 @@ fn browse(
             }))
             .child(toolbar)
             .child(view().px(inset).child(search::chips(chips, filter_open)))
-            .child(view().px(inset).child(selection.bar(app, shown)))
+            .child(view().px(inset).child(selection.bar(app, shown, cloud)))
             .child(breadcrumb)
+            .child(files.page_error())
             .child(view().flex_1().min_h_0().child(results))
             .child(picks),
     )

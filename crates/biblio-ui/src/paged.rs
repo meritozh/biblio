@@ -25,6 +25,8 @@ pub struct Paged<T: 'static> {
     pub total: Signal<Option<i64>>,
     /// A chunk is on its way.
     pub loading: Signal<bool>,
+    pub error: Signal<Option<String>>,
+    failed_page: Stored<Option<(i64, i64, bool)>>,
     chunk: i64,
     /// Bumped by each new query: the chunks of an older one are dropped.
     generation: Stored<u64>,
@@ -55,6 +57,8 @@ impl<T: Send + 'static> Paged<T> {
             rows: signal_with(Rc::new(Vec::new()), SignalEquals::Never),
             total: signal(None),
             loading: signal(false),
+            error: signal(None),
+            failed_page: stored(None),
             chunk,
             generation: stored(0),
             fetch: stored(None),
@@ -92,6 +96,8 @@ impl<T: Send + 'static> Paged<T> {
         };
         let generation = self.generation.with(|g| *g);
         self.loading.set(true);
+        self.error.set(None);
+        self.failed_page.with(|p| *p = None);
         let task = run_service(chunk);
         self.owner.run(|| {
             spawn(async move {
@@ -118,16 +124,40 @@ impl<T: Send + 'static> Paged<T> {
                                 });
                             }
                         }
-                        Err(e) => self.app.message.set(e),
+                        Err(e) => {
+                            self.failed_page
+                                .with(|p| *p = Some((offset, limit, replace)));
+                            self.error.set(Some(e.clone()));
+                            self.app.message.set(e);
+                        }
                     }
                 });
             })
         });
     }
 
+    pub fn error_view(self) -> AnyElement {
+        crate::ui::wrap()
+            .child(crate::ui::note(self.error.get().unwrap_or_default()))
+            .child(crate::ui::small("Retry", move || {
+                if let Some((offset, limit, replace)) = self.failed_page.get() {
+                    self.load(offset, limit, replace);
+                }
+            }))
+            .into_element()
+    }
+
+    pub fn page_error(self) -> AnyElement {
+        when(
+            move || self.total.get().is_some() && self.error.with(Option::is_some),
+            move || self.error_view(),
+        )
+        .into_element()
+    }
+
     /// Loads the next chunk, unless one is on its way or all are here.
     pub fn more(self) {
-        if self.loading.get_untracked() {
+        if self.loading.get_untracked() || self.error.with_untracked(Option::is_some) {
             return;
         }
         let shown = self.rows.with_untracked(|r| r.len() as i64);

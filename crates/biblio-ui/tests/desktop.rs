@@ -490,6 +490,12 @@ fn selecting_and_favoriting_never_open_a_book() -> Result<(), String> {
     app.press("label:Select files")?;
     app.press("label:Alpha")?;
     app.wait_for("1 selected")?;
+    assert!(!app.screen().enabled("label:Download")?);
+    app.press("label:More selection commands")?;
+    assert!(!app.screen().enabled("label:Upload to Baidu Netdisk")?);
+    assert!(!app.screen().enabled("label:Clear cached copies")?);
+    assert!(app.screen().enabled("label:Delete selected files")?);
+    app.press_key("escape")?;
     app.press("label:Select Alpha")?;
     app.wait_for("0 selected")?;
     app.press("label:Favorite >> nth=0")?;

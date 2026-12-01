@@ -7,14 +7,14 @@ use nsh_core::element::desktop::MenuItem;
 #[derive(Clone, Copy)]
 struct RemoteEnabled(Memo<bool>);
 
-pub(super) fn watch_remote(app: App) {
+pub(super) fn watch_remote(app: App) -> Memo<bool> {
     let config = app.resource(move || {
         app.revision.get();
         remote::remote_config_get(app.db())
     });
-    provide_context(RemoteEnabled(computed(
-        move || matches!(config.get().as_deref(),Some(Ok(c)) if c.enabled),
-    )));
+    let enabled = computed(move || matches!(config.get().as_deref(),Some(Ok(c)) if c.enabled));
+    provide_context(RemoteEnabled(enabled));
+    enabled
 }
 
 struct Action {
@@ -106,7 +106,7 @@ fn commands(
                     |_| {},
                 )
             }));
-        } else if !remote_file {
+        } else if crate::selection::Eligible::Upload.accepts(app, file) {
             items.push(Action::new(
                 "Move to Baidu Netdisk",
                 Icon::Upload,
@@ -140,6 +140,10 @@ fn commands(
     items
 }
 
+pub(super) fn remote_enabled() -> bool {
+    use_context::<RemoteEnabled>().is_some_and(|r| r.0.get())
+}
+
 pub(super) fn native(app: App, file: &FileListItem, selection: Selection) -> Vec<MenuItem> {
     let remote = use_context::<RemoteEnabled>().is_some_and(|r| r.0.get_untracked());
     commands(app, file, selection, remote)
@@ -149,7 +153,7 @@ pub(super) fn native(app: App, file: &FileListItem, selection: Selection) -> Vec
 }
 
 pub(super) fn button(app: App, file: &FileListItem, selection: Selection) -> AnyElement {
-    let enabled = use_context::<RemoteEnabled>().is_some_and(|r| r.0.get());
+    let enabled = remote_enabled();
     menu(
         trigger(
             &format!("Actions for {}", file.display_name),
@@ -175,7 +179,7 @@ pub(super) fn context(
     selection: Selection,
     body: View,
 ) -> AnyElement {
-    let enabled = use_context::<RemoteEnabled>().is_some_and(|r| r.0.get());
+    let enabled = remote_enabled();
     context_menu(body)
         .children(
             commands(app, file, selection, enabled)

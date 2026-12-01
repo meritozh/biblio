@@ -5,6 +5,28 @@ use nsh_core::prelude::*;
 use std::collections::BTreeSet;
 
 #[derive(Clone, Copy)]
+pub enum Eligible {
+    Idle,
+    Upload,
+    Download,
+    Cached,
+}
+impl Eligible {
+    pub fn accepts(self, app: App, file: &biblio_core::commands::FileListItem) -> bool {
+        if app.transfers.active(file.id) {
+            return false;
+        }
+        let remote = file.storage_kind.as_deref() == Some("remote");
+        match self {
+            Self::Idle => true,
+            Self::Upload => !remote && file.in_storage && file.file_status == "available",
+            Self::Download => remote && file.local_cache_path.is_none(),
+            Self::Cached => remote && file.local_cache_path.is_some(),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
 pub struct Selection {
     pub active: Signal<bool>,
     pub ids: Signal<BTreeSet<i64>>,
@@ -43,47 +65,59 @@ impl Selection {
     }
     /// The bulk commands, shown while selecting. `shown` gives the files
     /// loaded on the shelf.
-    pub fn bar(self, app: App, shown: impl Fn() -> Vec<i64> + Copy + 'static) -> AnyElement {
+    pub fn bar(
+        self,
+        app: App,
+        shown: impl Fn(Eligible) -> Vec<i64> + Copy + 'static,
+        cloud: Memo<bool>,
+    ) -> AnyElement {
         when(
             move || self.active.get(),
             move || {
-                let ids = move || {
-                    self.ids
-                        .with_untracked(|s| s.iter().copied().collect::<Vec<_>>())
+                let selected = move |scope| {
+                    let ids = self.ids.get();
+                    shown(scope).into_iter().filter(|id| ids.contains(id)).collect::<Vec<_>>()
                 };
-                let count = move || self.ids.with_untracked(BTreeSet::len);
+                let upload = computed(move || selected(Eligible::Upload));
+                let download = computed(move || selected(Eligible::Download));
+                let cached = computed(move || selected(Eligible::Cached));
+                let remove = computed(move || selected(Eligible::Idle));
+
+                let move_to_remote = menu_item("Upload to Baidu Netdisk", Some(Icon::Upload), move || {
+                    let ids = upload.get_untracked();
+                    let count = counted(ids.len() as i64, "file", "files");
+                    ask(format!("Upload {count} to Baidu Netdisk?"),
+                        "Each file is encrypted on this computer, uploaded, and removed from local storage.",
+                        "Upload", false,
+                        move || app.job(remote::file_upload_to_remote(app.db(), ids), |_| {}));
+                }).disabled(move || !cloud.get() || upload.with(Vec::is_empty));
+                let clear_cached = menu_item("Clear cached copies", Some(Icon::Trash), move || {
+                    let ids = cached.get_untracked();
+                    let count = counted(ids.len() as i64, "cached copy", "cached copies");
+                    ask(format!("Clear {count}?"), "The remote copies stay available.",
+                        "Clear caches", false, move || clear_caches(app, ids));
+                }).disabled(move || cached.with(Vec::is_empty));
+                let delete = menu_danger("Delete selected files", Icon::Trash, move || {
+                    let ids = remove.get_untracked();
+                    let count = counted(ids.len() as i64, "file", "files");
+                    ask(format!("Delete {count} and their library records?"),
+                        "The files are removed from storage, including remote copies. This cannot be undone.",
+                        "Delete", true, move || app.job(remote::file_delete_via_worker(app.db(), ids), |_| {}));
+                }).disabled(move || remove.with(Vec::is_empty));
                 let more = menu(trigger("More selection commands", Some(Icon::More), false, false))
-                    .child(menu_item("Upload to Baidu Netdisk", Some(Icon::Upload), move || {
-                        let n = count();
-                        ask(
-                            format!("Upload {n} files to Baidu Netdisk?"),
-                            "Each file is encrypted on this computer, uploaded, and then removed from local storage.",
-                            "Upload",
-                            false,
-                            move || app.job(remote::file_upload_to_remote(app.db(), ids()), |_| {}),
-                        )
+                    .child(move_to_remote).child(clear_cached).child(menu_separator()).child(delete);
+                let select_first = menu(trigger("Select first", None, true, true))
+                    .children([10, 25, 50, 100].map(|n| {
+                        menu_item(format!("First {n}"), None, move || {
+                            self.ids.set(untracked(|| shown(Eligible::Idle)).into_iter().take(n).collect());
+                        })
                     }))
-                    .child(menu_item("Clear cached copies", Some(Icon::Trash), move || {
-                        let n = count();
-                        ask(
-                            format!("Clear cached copies of {n} files?"),
-                            "Remote files keep their remote copy; only the local cache is removed.",
-                            "Clear caches",
-                            false,
-                            move || clear_caches(app, ids()),
-                        )
-                    }))
-                    .child(menu_separator())
-                    .child(menu_danger("Delete selected files", Icon::Trash, move || {
-                        let n = count();
-                        ask(
-                            format!("Delete {n} files and their library records?"),
-                            "The files are removed from storage, including remote copies. This cannot be undone.",
-                            "Delete",
-                            true,
-                            move || app.job(remote::file_delete_via_worker(app.db(), ids()), |_| {}),
-                        )
+                    .child(menu_item("All eligible", None, move || {
+                        self.ids.set(untracked(|| shown(Eligible::Idle)).into_iter().collect());
                     }));
+                let download_files = control("Download", Variant::Ghost, ButtonSize::Sm, Some(Icon::Download), move || {
+                    app.job(remote::file_download_from_remote(app.db(), download.get_untracked()), |_| {});
+                }).disabled(move || !cloud.get() || download.with(Vec::is_empty));
                 wrap()
                     .gap_2()
                     .px_3()
@@ -97,28 +131,16 @@ impl Selection {
                             .text_color(ink)
                             .min_w(px(88.)),
                     )
-                    .child(menu(trigger("Select first",None,true,true)).children([10,25,50,100].map(|n|{
-                        menu_item(format!("First {n}"),None,move ||{
-                            self.ids.set(untracked(shown).into_iter().filter(|id|!app.transfers.active(*id)).take(n).collect());
-                        })
-                    })).child(menu_item("All eligible",None,move ||{
-                        self.ids.set(untracked(shown).into_iter().filter(|id|!app.transfers.active(*id)).collect());
-                    })))
+                    .child(select_first)
                     .child(ghost("Select all shown", move || {
-                        let shown = untracked(shown);
+                        let shown = untracked(|| shown(Eligible::Idle));
                         self.ids.update(|s| s.extend(shown));
                     }))
                     .child(ghost("Clear selection", move || self.clear()))
                     .child(view().w(px(1.)).h(px(20.)).bg(keyline))
                     .child(self.assign(app, true))
                     .child(self.assign(app, false))
-                    .child(control(
-                        "Download",
-                        Variant::Ghost,
-                        ButtonSize::Sm,
-                        Some(Icon::Download),
-                        move || app.job(remote::file_download_from_remote(app.db(), ids()), |_| {}),
-                    ))
+                    .child(download_files)
                     .child(more)
             },
         )

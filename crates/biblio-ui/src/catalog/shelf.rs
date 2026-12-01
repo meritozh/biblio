@@ -29,11 +29,21 @@ pub(super) fn file_grid(
     let list = virtual_list(
         move || files.len(),
         move |at: Position| {
-            // A cell shows another file as it is recycled; it is made again
-            // only when the file it shows changes.
-            let item = computed(move || files.at(at.index()).map(Same));
-            dynamic(move || match item.get() {
-                Some(Same(item)) => untracked(|| slip(app, &item, selection)),
+            // Recycled cards and their menus follow the current file and its available commands.
+            let card = computed(move || {
+                files.at(at.index()).map(|item| {
+                    let id = item.file.id;
+                    let selected = selection.ids.with(|ids| ids.contains(&id));
+                    (
+                        Same(item),
+                        selected,
+                        app.transfers.active(id),
+                        actions::remote_enabled(),
+                    )
+                })
+            });
+            dynamic(move || match card.get() {
+                Some((Same(item), ..)) => untracked(|| slip(app, &item, selection)),
                 None => view().into_element(),
             })
         },
@@ -530,7 +540,7 @@ fn date_of(stamp: &str) -> String {
 }
 
 /// The favourite toggle on a slip: always shown on a favourite, otherwise
-/// only while the pointer is over its corner or it has the focus.
+/// while the pointer is over the slip or the toggle has focus.
 fn favorite(app: App, id: i64, on: bool) -> impl IntoElement {
     let name = if on { "Unfavorite" } else { "Favorite" };
     nsh_base::button()
