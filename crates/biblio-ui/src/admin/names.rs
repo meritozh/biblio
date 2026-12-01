@@ -19,6 +19,8 @@ pub(super) fn names(app: App, tags: bool) -> AnyElement {
         ("author", "authors")
     };
     let q = signal(String::new());
+    let selecting = signal(false);
+    let picked = signal(std::collections::BTreeMap::<i64, String>::new());
     let list = Paged::<Name>::new(app, NAME_CHUNK, 0, move || {
         app.revision.get();
         let q = q.get();
@@ -118,6 +120,39 @@ pub(super) fn names(app: App, tags: bool) -> AnyElement {
                     )
                     .w(move || px(if compact() { 180. } else { 260. })),
                 )
+                .child(when(
+                    move || tags,
+                    move || {
+                        row()
+                            .gap_1()
+                            .child(
+                                control(
+                                    "Select tags",
+                                    Variant::Ghost,
+                                    ButtonSize::Md,
+                                    Some(Icon::Select),
+                                    move || {
+                                        selecting.update(|on| *on = !*on);
+                                        picked.set(Default::default());
+                                    },
+                                )
+                                .selected(move || selecting.get()),
+                            )
+                            .child(when(
+                                move || selecting.get(),
+                                move || {
+                                    small("Filter library", move || {
+                                        crate::catalog::show_named(
+                                            app,
+                                            true,
+                                            picked.get_untracked().into_iter().collect(),
+                                        )
+                                    })
+                                    .disabled(move || picked.with(|ids| ids.is_empty()))
+                                },
+                            ))
+                    },
+                ))
                 .child(create(
                     if tags { "New tag" } else { "New author" },
                     move || edit(None),
@@ -148,7 +183,25 @@ pub(super) fn names(app: App, tags: bool) -> AnyElement {
     };
     let name_cell = move |c: &nsh_base::DataTableCell| {
         let swatch = list.at(c.row as usize).and_then(|r| r.color.clone());
-        let mut line = row().gap_2().min_w_0();
+        let id = list.at(c.row as usize).map(|r| r.id);
+        let mut line = row().gap_2().min_w_0().child(when(
+            move || selecting.get(),
+            move || {
+                let on = move || id.is_some_and(|id| picked.with(|s| s.contains_key(&id)));
+                view()
+                    .w(px(16.))
+                    .h(px(16.))
+                    .border_1()
+                    .border_color(keyline)
+                    .rounded(px(RADIUS_SM))
+                    .items_center()
+                    .justify_center()
+                    .child(icon(
+                        Icon::Check,
+                        move || if on() { accent() } else { clear() },
+                    ))
+            },
+        ));
         if let Some(swatch) = swatch.and_then(|s| parse_colour(&s)) {
             line = line.child(
                 view()
@@ -194,7 +247,6 @@ pub(super) fn names(app: App, tags: bool) -> AnyElement {
                     name_cell,
                     move |t| {
                         let keys = std::rc::Rc::new(keys);
-                        let double = keys.clone();
                         t.has_more(move || list.has_more())
                             .loading(move || list.loading.get())
                             .on_load_more(move || list.more())
@@ -205,13 +257,16 @@ pub(super) fn names(app: App, tags: bool) -> AnyElement {
                                 match pressed_key(&keys, p) {
                                     Some("edit") => edit(Some(&row)),
                                     Some("delete") => remove(&row),
-                                    _ => {}
-                                }
-                            })
-                            .on_double_press(move |t: &nsh_base::DataTableTarget| {
-                                let _ = &double;
-                                if let Some(row) = t.row.and_then(|r| list.at(r as usize)) {
-                                    edit(Some(&row));
+                                    _ if selecting.get_untracked() => picked.update(|ids| {
+                                        if ids.remove(&row.id).is_none() {
+                                            ids.insert(row.id, row.name.clone());
+                                        }
+                                    }),
+                                    _ => crate::catalog::show_named(
+                                        app,
+                                        tags,
+                                        vec![(row.id, row.name.clone())],
+                                    ),
                                 }
                             })
                     },

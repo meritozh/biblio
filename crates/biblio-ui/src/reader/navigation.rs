@@ -40,6 +40,7 @@ pub struct Navigation {
     // Settings tab that submitted it has already unmounted.
     opener_write: Stored<Option<watch::Receiver<()>>>,
     serial: Stored<u64>,
+    detail_source: Stored<Page>,
     route: Stored<Route>,
     pub(crate) page_epoch: Stored<u64>,
 }
@@ -64,6 +65,7 @@ impl Navigation {
             find: signal(0),
             opener_write: stored(None),
             serial: stored(0),
+            detail_source: stored(Page::Library),
             route: stored(Route {
                 serial: 0,
                 title: String::new(),
@@ -74,9 +76,24 @@ impl Navigation {
         }
     }
 
+    pub fn location(self, page: Page) -> Page {
+        match page {
+            Page::File(_) => self.detail_source.get(),
+            Page::Reader(_) => self.location(self.return_page()),
+            page => page,
+        }
+    }
+
     pub fn return_page(self) -> Page {
         self.route.with(|route| route.return_to)
     }
+}
+
+pub fn details(app: App, id: i64) {
+    app.reader
+        .detail_source
+        .replace(app.reader.location(app.page.get_untracked()));
+    app.page.set(Page::File(id));
 }
 
 pub fn activate(app: App, id: i64, title: &str, entry: Entry) {
@@ -104,7 +121,7 @@ pub fn activate(app: App, id: i64, title: &str, entry: Entry) {
                 && nav.page_epoch.with(|n| *n == epoch)
             {
                 match result {
-                    Ok(OpenTarget::Details(id)) => app.page.set(Page::File(id)),
+                    Ok(OpenTarget::Details(id)) => details(app, id),
                     Ok(OpenTarget::CategoryFile(id)) => {
                         app.job(cache::cache_open(app.db(), id), |_| {})
                     }
@@ -119,7 +136,7 @@ pub fn activate(app: App, id: i64, title: &str, entry: Entry) {
                         let return_to = if program.is_some() {
                             source
                         } else {
-                            Page::Library
+                            nav.location(source)
                         };
                         nav.route.replace(Route {
                             serial,
@@ -139,7 +156,7 @@ pub fn activate(app: App, id: i64, title: &str, entry: Entry) {
 pub fn back(app: App) {
     if matches!(app.page.get_untracked(), Page::File(_) | Page::Reader(_)) {
         app.reader.serial.with(|n| *n += 1);
-        app.page.set(Page::Library);
+        app.page.set(app.reader.location(app.page.get_untracked()));
     }
 }
 

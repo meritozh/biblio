@@ -286,7 +286,7 @@ pub(super) fn file_table(
                         let closed = popup_menu_at(
                             vec![
                                 MenuItem::new("View details")
-                                    .on_select(move || app.page.set(Page::File(id))),
+                                    .on_select(move || crate::reader::navigation::details(app, id)),
                             ],
                             point(hit.x, hit.y),
                         );
@@ -321,7 +321,7 @@ pub(super) fn group_shelf(
                 (
                     Opened {
                         title: g.title.clone(),
-                        ids: Rc::new(g.file_ids.clone()),
+                        ids: Arc::from(g.file_ids.as_slice()),
                     },
                     g.cover_file_id.or_else(|| g.file_ids.first().copied()),
                 )
@@ -572,7 +572,7 @@ fn file_menu(app: App, file: &FileListItem, selection: Selection, about: View) -
     let path = file.path.clone();
     context_menu(about)
         .child(menu_item("View details", Some(Icon::Open), move || {
-            app.page.set(Page::File(id))
+            crate::reader::navigation::details(app, id)
         }))
         .child(menu_item(
             if on { "Unfavorite" } else { "Favorite" },

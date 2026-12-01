@@ -572,7 +572,7 @@ fn duplicate_groups(app: App) -> AnyElement {
                                         Variant::Ghost,
                                         ButtonSize::Sm,
                                         Some(Icon::Open),
-                                        move || app.page.set(Page::File(id)),
+                                        move || crate::reader::navigation::details(app, id),
                                     )
                                     .justify_start(),
                                 );

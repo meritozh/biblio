@@ -438,7 +438,7 @@ fn opens_from_grid_table_group_and_detail_and_restores_shelf() -> Result<(), Str
     app.type_text("label:Search library", "Lantern")?;
     app.submit("label:Search library")?;
     app.wait_for("id:table:Files >> Saga 03 Lantern")?;
-    app.wait_for_gone("label:All groups", WAIT)?;
+    app.wait_for("label:All groups")?;
     app.press("label:Lucky")?;
     let pick = "label:Lucky picks >> label:Saga 03 Lantern";
     app.wait_for(pick)?;
@@ -536,7 +536,16 @@ fn tags_load_more_and_edit_in_a_dialog() -> Result<(), String> {
     app.type_text("label:Name", "Tag 000")?;
     app.press("label:Create")?;
     app.wait_for("130 tags")?;
-    app.wait_for("Tag 000")
+    app.wait_for("Tag 000")?;
+    app.press("id:table:Tags >> Tag 000")?;
+    app.wait_for("label:Back to tags")?;
+    app.press("label:Back to tags")?;
+    app.wait_for("id:table:Tags")?;
+    app.press("label:Select tags")?;
+    app.press("id:table:Tags >> Tag 000")?;
+    app.press("id:table:Tags >> Tag 001")?;
+    app.press("label:Filter library")?;
+    app.wait_for("Tag 000, Tag 001")
 }
 
 #[test]
@@ -562,6 +571,15 @@ fn grouped_view_opens_a_group_and_selects_what_is_shown() -> Result<(), String> 
     app.wait_for("label:View")?;
     app.press("label:View")?;
     app.press("label:By title")?;
+    app.wait_for("label:Saga")?;
+    app.type_text("label:Search library", "Pair")?;
+    app.submit("label:Search library")?;
+    app.wait_for_gone("label:Saga", WAIT)?;
+    app.press("label:Pair")?;
+    app.wait_for("label:Pair 2")?;
+    app.wait_for("label:All groups")?;
+    app.press("label:All groups")?;
+    app.press("label:Clear")?;
     app.wait_for("label:Saga")?;
     app.press("label:Select files")?;
     // The groups themselves are not files.

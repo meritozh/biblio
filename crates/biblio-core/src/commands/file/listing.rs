@@ -17,6 +17,34 @@ pub async fn file_list(
     limit: Option<i32>,
     offset: Option<i32>,
 ) -> Result<FileListResponse, String> {
+    list_in_scope(
+        app,
+        category_id,
+        status,
+        sort_by,
+        sort_desc,
+        conditions,
+        query,
+        limit,
+        offset,
+        None,
+    )
+    .await
+}
+
+/// Filter and paginate members with the same ordering and count as the flat shelf.
+pub async fn list_in_scope(
+    app: Library,
+    category_id: Option<i64>,
+    status: Option<String>,
+    sort_by: Option<String>,
+    sort_desc: Option<bool>,
+    conditions: Option<Vec<FilterCondition>>,
+    query: Option<String>,
+    limit: Option<i32>,
+    offset: Option<i32>,
+    members: Option<&[i64]>,
+) -> Result<FileListResponse, String> {
     let pool = app.pool.clone();
     let limit = limit.unwrap_or(50);
     let offset = offset.unwrap_or(0);
@@ -39,7 +67,8 @@ pub async fn file_list(
             order_by_clause(sort_by.as_deref(), sort_desc, "f"),
         ),
     };
-    let (filter_sql, filter_binds) = build_filter_sql(conditions.as_deref().unwrap_or(&[]), "f");
+    let (filter_sql, mut filter_binds) =
+        build_filter_sql(conditions.as_deref().unwrap_or(&[]), "f");
 
     // Text filter resolution:
     //   - None / whitespace → no text predicate (plain list)
@@ -73,6 +102,10 @@ pub async fn file_list(
         where_tail.push_str(&format!(" AND f.file_status = '{}'", s));
     }
     where_tail.push_str(&filter_sql);
+    if let Some(ids) = members {
+        where_tail.push_str(" AND f.id IN (SELECT value FROM json_each(?))");
+        filter_binds.push(serde_json::json!(ids).to_string());
+    }
 
     const SELECT_COLS: &str = "f.id, f.path, f.display_name, f.category_id, f.file_status, \
         f.in_storage, f.original_path, f.progress, f.storage_kind, f.remote_provider, \
@@ -318,11 +351,21 @@ pub async fn card_metadata(
 
 /// Resolve only the dictionary entries used by the current filters.
 pub async fn filter_names(
-    db: Library, tags: Vec<i64>, authors: Vec<i64>,
-) -> Result<(Vec<(i64,String)>,Vec<(i64,String)>),String> {
-    let tags = sqlx::query_as("SELECT id,name FROM tags WHERE id IN (SELECT value FROM json_each(?))")
-        .bind(serde_json::json!(tags).to_string()).fetch_all(&db.pool).await.map_err(|e|e.to_string())?;
-    let authors = sqlx::query_as("SELECT id,name FROM authors WHERE id IN (SELECT value FROM json_each(?))")
-        .bind(serde_json::json!(authors).to_string()).fetch_all(&db.pool).await.map_err(|e|e.to_string())?;
-    Ok((tags,authors))
+    db: Library,
+    tags: Vec<i64>,
+    authors: Vec<i64>,
+) -> Result<(Vec<(i64, String)>, Vec<(i64, String)>), String> {
+    let tags =
+        sqlx::query_as("SELECT id,name FROM tags WHERE id IN (SELECT value FROM json_each(?))")
+            .bind(serde_json::json!(tags).to_string())
+            .fetch_all(&db.pool)
+            .await
+            .map_err(|e| e.to_string())?;
+    let authors =
+        sqlx::query_as("SELECT id,name FROM authors WHERE id IN (SELECT value FROM json_each(?))")
+            .bind(serde_json::json!(authors).to_string())
+            .fetch_all(&db.pool)
+            .await
+            .map_err(|e| e.to_string())?;
+    Ok((tags, authors))
 }

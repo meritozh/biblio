@@ -36,6 +36,7 @@ pub enum Page {
     Reader(i64),
     Categories,
     Tags,
+    NamedFiles(bool),
     Authors,
     Schemas,
     Prompts,
@@ -59,6 +60,8 @@ pub struct App {
     pub sources: Signal<Vec<String>>,
     pub roots: Stored<std::collections::HashMap<String, String>>,
     pub browse: catalog::BrowseState,
+    pub named_browse: catalog::BrowseState,
+    pub named_records: Stored<Vec<(i64, String)>>,
     /// Bumped to ask the library's search field for the keyboard focus.
     pub find: Signal<u64>,
     /// The last request a search field took, so one made before the field
@@ -290,6 +293,8 @@ pub fn start(dir: PathBuf, writes: reader::writes::ReaderWrites) -> AnyElement {
                 workspace(App {
                     service: stored(db),
                     browse: catalog::BrowseState::new(),
+                    named_browse: catalog::BrowseState::new(),
+                    named_records: stored(Vec::new()),
                     find: signal(0),
                     found: stored(0),
                     page: signal(Page::Library),
@@ -519,6 +524,7 @@ fn workspace_content(app: App, menu: Signal<bool>, workspace_page: Memo<Page>) -
             Page::Library => catalog::screen(app),
             Page::Reader(_) => unreachable!("the reader has its own navigation page"),
             Page::File(id) => detail::screen(app, id),
+            Page::NamedFiles(tags) => catalog::named_files(app, tags),
             page => admin::screen(app, page),
         })
     }));
@@ -776,8 +782,9 @@ fn nav_item(
     target: Page,
     category: Option<i64>,
 ) -> impl IntoElement {
-    let selected = move || match (target, app.page.get()) {
-        (Page::Library, Page::Library | Page::File(_)) => app.category.get() == category,
+    let selected = move || match (target, app.reader.location(app.page.get())) {
+        (Page::Tags, Page::NamedFiles(true)) | (Page::Authors, Page::NamedFiles(false)) => true,
+        (Page::Library, Page::Library) => app.category.get() == category,
         (_, page) => target == page,
     };
     nav_button(name, glyph, selected, move || {

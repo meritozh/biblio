@@ -91,6 +91,52 @@ pub async fn collection_list(
     }
 }
 
+/// A title or a matching member keeps the collection visible. Opening it
+/// still has access to all its members, including those beyond the first shelf page.
+pub async fn matching_collections(
+    db: Library,
+    mode: String,
+    schema: String,
+    category: Option<i64>,
+    query: String,
+    conditions: Vec<FilterCondition>,
+) -> Result<Vec<Collection>, String> {
+    let mut groups = collection_list(db.clone(), mode, schema, category).await?;
+    let query = query.trim().to_lowercase();
+    if groups.is_empty() || (query.is_empty() && conditions.is_empty()) {
+        return Ok(groups);
+    }
+    let (filter, binds) = build_filter_sql(&conditions, "f");
+    let sql = format!(
+        "SELECT f.id,f.display_name,f.path,f.original_path FROM files f WHERE (? IS NULL OR f.category_id=?) {filter}"
+    );
+    let mut rows = sqlx::query_as::<_, (i64, String, String, Option<String>)>(&sql)
+        .bind(category)
+        .bind(category);
+    for value in binds {
+        rows = rows.bind(value);
+    }
+    let mut eligible = std::collections::HashSet::new();
+    let mut matches = std::collections::HashSet::new();
+    for (id, name, path, source) in rows.fetch_all(&db.pool).await.map_err(|e| e.to_string())? {
+        eligible.insert(id);
+        if query.is_empty()
+            || [Some(name), Some(path), source]
+                .into_iter()
+                .flatten()
+                .any(|s| s.to_lowercase().contains(&query))
+        {
+            matches.insert(id);
+        }
+    }
+    groups.retain(|g| {
+        g.file_ids.iter().any(|id| matches.contains(id))
+            || (g.title.to_lowercase().contains(&query)
+                && g.file_ids.iter().any(|id| eligible.contains(id)))
+    });
+    Ok(groups)
+}
+
 async fn build_author_collections(
     pool: &sqlx::SqlitePool,
     files: &[(i64, String)],
