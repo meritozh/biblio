@@ -1,5 +1,5 @@
 //! Tokens: semantic colours, radii and motion. See the tables in the root
-//! `DESIGN.md`; colour literals live only here.
+//! `docs/design/DESIGN.md`; colour literals live only here.
 use nsh_core::prelude::*;
 
 #[derive(Clone, Copy)]

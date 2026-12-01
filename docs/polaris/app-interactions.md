@@ -4,7 +4,7 @@
 
 Status: active
 
-v0.10.0 之后，桌面端从 Tauri/React 迁到了 NSH 原生界面（`f04ef51`），v1.0.0 又重做了书库和管理页（`acf8968`）。外观写在 `DESIGN.md`。交互方面，只有 Text Reader 有 feature doc（`docs/feature/text-reader.md`）。拿 v0.10.0 拆解报告逐项对照今天的源码，结果如下：约 640 个交互中，约 290 个可用，约 75 个有控件但坏了，约 145 个没有入口，约 130 个被 `DESIGN.md` 改成了别的形态。例如：
+v0.10.0 之后，桌面端从 Tauri/React 迁到了 NSH 原生界面（`f04ef51`），v1.0.0 又重做了书库和管理页（`acf8968`）。外观写在 `docs/design/DESIGN.md`。交互方面，只有 Text Reader 有 feature doc（`docs/feature/text-reader.md`）。拿 v0.10.0 拆解报告逐项对照今天的源码，结果如下：约 640 个交互中，约 290 个可用，约 75 个有控件但坏了，约 145 个没有入口，约 130 个被 `DESIGN.md` 改成了别的形态。例如：
 
 - 在 By author 或 By series 视图里提交搜索后，合集被整类平铺结果替换（`crates/biblio-ui/src/catalog.rs:162`）。
 - 按作者或标签筛选时，要手填数字 ID（`crates/biblio-ui/src/filters.rs:116`）。
@@ -146,6 +146,6 @@ v0.10.0 报告第 7 节列出 9 条关键流程：配置存储并开始使用、
 ## Not this
 
 - Text Reader 的阅读体验。它已按 `docs/feature/text-reader.md` 交付。本目标只保证从书库能打开它，从它也能回到书库。它在 Settings 里的分区搬进 Settings 对话框。
-- 视觉 token、配色和字体。它们按 `DESIGN.md` 的 Tokens 一节保持不变。
+- 视觉 token、配色和字体。它们按 `docs/design/DESIGN.md` 的 Tokens 一节保持不变。
 - v0.10.0 自身的缺陷：卡片单击只打日志、两种「删除」含义不一致、用 `alert()` 和 `window.confirm` 报错、导入跳过提示里写死的扩展名列表。重建时不照搬这些缺陷。
 - 界面多语言。

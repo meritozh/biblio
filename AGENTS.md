@@ -52,6 +52,7 @@ Biblio is a native Rust application built with NSH. It uses resource schemas to 
 | --- | --- | --- |
 | `polaris` | One long-range goal: what will be true when it is reached, the signal that shows it, the route and its parts, and the features cut from them | The user sets, reviews, or reroutes the goal, a feature on its list is decided, or the goal is reached. A dropped goal is deleted |
 | `feature` | One feature: what a user can do, its limits, what it is not, and the decisions that shaped it with the option each rejected | The user confirms a new feature or a change to one, and when the code ships, changes, or removes it |
+| `design` | The project's design spec, `DESIGN.md`: tokens, components, and the rules every screen follows. One note per UI task, `<task>.md`: the chosen visual direction and why it fits | The user confirms a visual direction, or a change to tokens or components |
 | `spec` | How the code will deliver one feature, under the same slug as its feature doc: the owner of each behavior, the interfaces of the modules it adds or changes, seams, stored data and its migration, and the steps to land it. Open only while that work is unfinished | Its feature changes, or the work finishes and the spec moves to `docs/spec/archived/` |
 
 - `docs/GLOSSARY.md` is the project's one glossary: one term per concept, with the words to avoid. One word never names two things.

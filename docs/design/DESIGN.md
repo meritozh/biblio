@@ -51,9 +51,19 @@ Feature modules compose `crate::ui`; they do not style `nsh_base` controls thems
 - `button` — `Button` with variants `Primary` (the default submit of the area), `Default` (keyline), `Ghost` (toolbars, rows), `Danger`; sizes `Sm` 28 and `Md` 32; optional leading icon; `icon_button` is square, needs an accessible name and shows a tooltip.
 - `field` — text input, labelled field, multiline, search field, checkbox (nsh-base checkbox with a drawn indicator).
 - `choice` — segmented control (nsh-base `ToggleGroup`), choice chips, `Select` (nsh-base select with the app's trigger and popup).
-- `overlay` — popup surface shared by menus, popovers, select lists and tooltips; `menu`, `menu_item`, `menu_radio`, `menu_separator`, `popover`, `tooltip`; `tool_trigger` (a quiet toolbar menu face: muted name, current value, chevron); `modal`, the dialog that creates and edits records; `confirm` shows the native alert dialog for irreversible actions.
+- `overlay` — popup surface shared by menus, popovers, select lists and tooltips; `menu`, `menu_item`, `menu_radio`, `menu_separator`, `popover`, `tooltip`; `tool_trigger` (a quiet toolbar menu face: muted name, current value, chevron); `modal`, the dialog that creates and edits records; `confirm` shows the in-app confirm dialog for irreversible actions.
 - `table` — nsh-base `DataTable` in the tokens: one flexible column, fixed-width columns, narrow icon-command columns (the page handles their presses by column key), a height that fits its rows, and `badge`.
 - `layout` — page, page header, page body, section, notice, empty state, disclosure row.
+
+Shared controls compose these families. Their direction is in `shared-controls.md`. Each one sits on the same popup surface (`sheet`, `keyline` edge, popup shadow) and groups its parts with space and `rule`:
+
+- **Paginated picker** — a 280-point popover: a search field on top, 32-point rows with a 16-point check slot (an `accent` check on a selected row), an optional 10-point tag swatch at `radius_sm`, then the name. A row's hover is `wash`. "Loading more…" closes the list as a caption. A pinned "Create “query”" row in `accent` sits under a `rule`.
+- **Filter editor** — rows of field select, operator select, value control and a remove icon button, 8 apart. "Add condition" and "Clear all" are small ghost buttons under the rows. In buffered mode a `rule` and a footer with Cancel (Default) and Apply (Primary) close the popover. Applied conditions show as chips on `tint`.
+- **Metadata form** — label and control rows in the Schema's field order: text and progress inputs, a category select, number and rating inputs, a date picker, an enum select, a switch for a boolean, author and tag chips with an "Add…" ghost button that opens the picker, and the cover as a slip with Replace and Remove.
+- **Floating dialog** — a dialog with no backdrop: its title in 17 Georgia, a count caption, and Minimize and Close icon buttons in the header. The workspace behind it stays usable. Minimized, it leaves a 32-point **restore tab** at the workspace's bottom-right that names the work and its done and total counts, with a spinner while work runs and a `danger` failure count.
+- **Progress panel stack** — 300-point panels at the workspace's bottom-right, 16 points in from its edges, stacked upward 8 apart above any restore tab. A header with the operation title (14 semibold) and Minimize and Dismiss icon buttons; 36-point file rows with the name and a status: `secondary` text while queued or running, a check glyph in `ink` when done, `danger` text when it failed; an active upload row adds a 3-point `accent` progress bar; a footer with done and failed counts and a small ghost "Clear completed". Minimized, a panel becomes a restore tab with its done and total counts.
+- **Confirm dialog** — a 400-point dialog over the `scrim`: the question in 17 Georgia naming the object, the consequence in body text, then Cancel (Default) and the Danger action. Cancel has focus when it opens.
+- **Empty and loading state** — the empty state is the line mark, one serif sentence, one line of help, and an optional Default button for the next action. The loading state is a 16-point spinner beside a `secondary` caption, centered.
 
 ## Window
 
@@ -65,7 +75,7 @@ Feature modules compose `crate::ui`; they do not style `nsh_base` controls thems
 
 Below 760 points the rail becomes a top bar on the `rail` tone (it is also the window's drag band, inset past the window controls) with the wordmark and a labelled Navigation toggle; opening it shows the full-width rail, and choosing a destination closes it.
 
-**Status bar.** A 28-point bar at the foot of the workspace shows job progress ("Working…") and the latest result or error. It is the only place transient feedback appears, so the page never jumps.
+**Status bar.** A 28-point bar at the foot of the workspace shows job progress ("Working…") and the latest result or error. It shows the latest job result, so the page never jumps. Transfer progress appears in the progress panel stack, not in the bar.
 
 **Keyboard.** `mod+F` and `mod+K` focus search (from any page they open All files first), `mod+I` opens Import, `mod+,` opens Settings, `mod+1` opens All files, `mod+[` returns from a file to the library. The menu bar shows them.
 
@@ -97,7 +107,7 @@ Settings uses a tab list (General, Language model, Baidu Netdisk, Database) whos
 
 ## Controls and states
 
-Every control designs rest, hover (`wash`, 120 ms), press (opacity and a 0.97 scale), focus-visible (2-point accent outline outside the control), selected (persistent fill or `tint` with accent keyline, never only colour), disabled (no hover or press) and busy (the status bar). Primary is reserved for the default submit of an area and a page's one creating command: Analyze selected files, Import this file, Save file, a dialog's Create or Save, Add, New category (tag, author, schema, prompt), Save settings. Import, Browse, Test connection and similar commands use the default button. Destructive, irreversible actions (delete a file or record, delete selected files, remove a cover, disconnect remote storage, discard an import batch, delete a schema, tag, author, prompt or preset) open a native alert naming the object and the consequence, with Cancel as the safe default. Icon-only buttons always have an accessible name and a tooltip.
+Every control designs rest, hover (`wash`, 120 ms), press (opacity and a 0.97 scale), focus-visible (2-point accent outline outside the control), selected (persistent fill or `tint` with accent keyline, never only colour), disabled (no hover or press) and busy (the status bar). Primary is reserved for the default submit of an area and a page's one creating command: Analyze selected files, Import this file, Save file, a dialog's Create or Save, Add, New category (tag, author, schema, prompt), Save settings. Import, Browse, Test connection and similar commands use the default button. Destructive, irreversible actions (delete a file or record, delete selected files, remove a cover, disconnect remote storage, discard an import batch, delete a schema, tag, author, prompt or preset) open the confirm dialog naming the object and the consequence. Cancel has focus when it opens, so Return and Space cancel, and Escape closes. Icon-only buttons always have an accessible name and a tooltip.
 
 ## Motion checklist
 
@@ -120,6 +130,9 @@ Tokens: `instant` 120 ms (hover, colour), `fast` 180 ms (press, control state), 
 | Drop area drag over | keyline and fill fade, `instant` | instant |
 | Page change, filtering, loading more | none: navigation and filtering are immediate so results read as the same place; loaded rows join the end of the list | — |
 | Status bar message | text replaces in place; no toast | — |
-| Alert dialogs | native platform presentation | platform |
+| Confirm dialog | as dialogs: backdrop and sheet fade in | appear and disappear |
+| Floating dialog minimized | dialog fades out, `fast`; its restore tab fades in at the bottom-right, `base` | appear and disappear |
+| Progress panel added | the panel rises 8 points into the stack and fades in, `base`, ease-out | appear |
+| Transfer row status | icon and colour change in place; an active row's glyph spins | glyph holds still |
 
 Check hover, press, menu entrance, tab selection, disclosure and drag-over feedback in the native app with both motion preferences.
