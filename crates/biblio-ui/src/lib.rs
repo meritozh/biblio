@@ -5,6 +5,7 @@ mod consequences;
 mod detail;
 mod filters;
 mod imports;
+mod metadata_form;
 mod names;
 mod paged;
 mod reader;
