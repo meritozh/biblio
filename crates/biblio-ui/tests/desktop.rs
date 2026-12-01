@@ -616,3 +616,44 @@ fn grouped_view_opens_a_group_and_selects_what_is_shown() -> Result<(), String> 
     app.press("label:Select all shown")?;
     app.wait_for("0 selected")
 }
+
+#[test]
+fn schema_template_fills_fields_and_steps_before_saving() -> Result<(), String> {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = window(dir.path());
+    app.wait_for("Your library is empty")?;
+    app.press("label:Schemas")?;
+    app.press("label:New schema")?;
+    app.wait_for("label:Schema ID")?;
+    app.type_text("label:Schema ID", "new_comic")?;
+    app.type_text("label:Schema name", "New comic")?;
+    app.press("label:Pipeline template")?;
+    app.press("comic")?;
+    app.wait_for("label:Cover detection")?;
+    app.type_text("label:Extensions", "testcomic")?;
+    app.press("label:Save schema")?;
+    app.wait_for("label:Edit New comic")?;
+    app.press("label:Edit New comic")?;
+    app.wait_for("label:Cover detection")
+}
+
+#[test]
+fn cleanup_scans_names_and_keeps_a_duplicate_group_without_deleting_it() -> Result<(), String> {
+    let dir = tempfile::tempdir().unwrap();
+    let config = shelf(dir.path(), vec!["Voyage 1".into(), "Voyage 2".into()]);
+    seed(&config, |db| async move {
+        biblio_core::commands::tag::tag_create(db, "Unused example".into(), None).await?;
+        Ok(())
+    });
+    let mut app = window(&config);
+    app.wait_for("2 files")?;
+    app.press("label:Cleanup")?;
+    app.wait_for("Unused example")?;
+    app.wait_for("1 unused · 1 group")?;
+    app.press("label:Keep all")?;
+    app.wait_for("All groups have been reviewed.")?;
+    app.press("label:Find possible duplicates")?;
+    app.wait_for("1 unused · 1 group")?;
+    app.press("label:All files")?;
+    app.wait_for("2 files")
+}

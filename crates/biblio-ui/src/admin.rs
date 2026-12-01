@@ -5,6 +5,7 @@ use crate::{
 };
 use biblio_core::commands::{self as api, author, category, file, prompts, tag};
 use nsh_core::prelude::*;
+mod cleanup;
 mod names;
 mod prompt_page;
 mod schemas;
@@ -18,11 +19,7 @@ pub fn screen(app: App, page: Page) -> AnyElement {
         Page::Authors => names(app, false),
         Page::Prompts => prompt_list(app),
         Page::Schemas => schemas::screen(app),
-        Page::Cleanup => ui::page(
-            heading(Icon::Cleanup, "Cleanup"),
-            page_scroll(MEASURE, cleanup_tools(app)),
-        )
-        .into_element(),
+        Page::Cleanup => cleanup::screen(app),
         _ => unreachable!(),
     }
 }
@@ -393,196 +390,5 @@ fn category_form(
                 .into_element()
         }))
         .child(dialog_actions(open, submit))
-        .into_element()
-}
-
-fn cleanup_tools(app: App) -> AnyElement {
-    let from = signal(None);
-    let to = signal(None);
-    let cat = signal(None);
-    let assign = signal(None);
-    let db = app.db();
-    view()
-        .gap_2()
-        .child(subheading("Analysis"))
-        .child(app.load(
-            async move {
-                Ok((
-                    file::reanalyze::file_count_novels_missing_tags(db.clone()).await?,
-                    file::reanalyze::file_count_comics_missing_covers(db).await?,
-                ))
-            },
-            move |(n, c)| {
-                view()
-                    .child(setting(
-                        "Missing tags",
-                        Some("Run analysis again on novels that have no tags."),
-                        button(format!("Analyze {n} novels missing tags"), move || {
-                            app.local_job(
-                                file::reanalyze::file_reanalyze_missing_tags(app.db()),
-                                move |r| {
-                                    app.message.set(format!(
-                                        "{} succeeded · {} failed",
-                                        r.succeeded, r.failed
-                                    ))
-                                },
-                            )
-                        }),
-                    ))
-                    .child(setting(
-                        "Missing covers",
-                        Some("Extract covers again for comics without one."),
-                        button(format!("Regenerate {c} missing covers"), move || {
-                            app.local_job(
-                                file::reanalyze::file_regenerate_missing_covers(app.db()),
-                                move |r| {
-                                    app.message.set(format!(
-                                        "{} regenerated · {} skipped · {} failed",
-                                        r.regenerated, r.skipped, r.failed
-                                    ))
-                                },
-                            )
-                        }),
-                    ))
-                    .child(setting(
-                        "File locations",
-                        Some("Mark files that were moved or deleted outside Biblio."),
-                        button("Check file locations", move || {
-                            app.save(file::search_lucky_status::file_check_status(app.db(), None))
-                        }),
-                    ))
-                    .into_element()
-            },
-        ))
-        .child(section("Names"))
-        .child(setting(
-            "Unused names",
-            Some("Tags and authors that no file uses."),
-            wrap()
-                .gap_2()
-                .child(confirm(
-                    "Delete unused tags",
-                    "Delete every unused tag?",
-                    "Tags that no file uses are deleted. This cannot be undone.",
-                    true,
-                    move || {
-                        app.local_job(tag::tag_delete_unused(app.db()), move |r| {
-                            app.message.set(format!("{} tags deleted", r.deleted))
-                        })
-                    },
-                ))
-                .child(confirm(
-                    "Delete unused authors",
-                    "Delete every unused author?",
-                    "Authors that no file uses are deleted. This cannot be undone.",
-                    true,
-                    move || {
-                        app.local_job(author::author_delete_unused(app.db()), move |r| {
-                            app.message.set(format!("{} authors deleted", r.deleted))
-                        })
-                    },
-                )),
-        ))
-        .child(setting(
-            "Merge authors",
-            Some(
-                "Move every file of the source author to the destination, then delete the source.",
-            ),
-            view()
-                .gap_2()
-                .child(
-                    wrap()
-                        .child(crate::names::choose(app, false, "Source author", from))
-                        .child(crate::names::choose(app, false, "Destination author", to)),
-                )
-                .child(confirm(
-                    "Merge authors",
-                    "Merge these authors?",
-                    "The source author's files move to the destination and the source is deleted.",
-                    true,
-                    move || {
-                        if let (Some(a), Some(b)) = (from.get_untracked(), to.get_untracked()) {
-                            app.save(author::author_merge(app.db(), a, b));
-                        } else {
-                            app.message.set("Choose both authors".into());
-                        }
-                    },
-                )),
-        ))
-        .child(setting(
-            "Authorless files",
-            Some("Give every file without an author in a category the same author."),
-            view()
-                .gap_2()
-                .child(crate::detail::category_picker(app, cat))
-                .child(crate::names::choose(app, false, "Choose author", assign))
-                .child(confirm(
-                    "Assign to authorless files",
-                    "Assign this author to every authorless file?",
-                    "Only files in the chosen category without any author change.",
-                    false,
-                    move || {
-                        if let (Some(cat), Some(id)) = (cat.get_untracked(), assign.get_untracked())
-                        {
-                            app.local_job(
-                                file::reanalyze::file_assign_author_to_authorless(
-                                    app.db(),
-                                    Some(cat),
-                                    id,
-                                ),
-                                move |r| app.message.set(format!("{} files updated", r.assigned)),
-                            );
-                        } else {
-                            app.message.set("Choose a category and an author".into());
-                        }
-                    },
-                )),
-        ))
-        .child(section("Duplicates"))
-        .child(duplicate_groups(app))
-        .into_element()
-}
-fn duplicate_groups(app: App) -> AnyElement {
-    let show = signal(false);
-    view()
-        .gap_3()
-        .child(button("Find possible duplicates", move || show.set(true)))
-        .child(when(
-            move || show.get(),
-            move || {
-                app.load(
-                    file::duplicates::file_duplicate_groups(app.db(), None, None, None),
-                    move |groups| {
-                        let mut r = view().gap_3().child(caption(format!(
-                            "{} possible duplicate groups",
-                            groups.len()
-                        )));
-                        for g in groups {
-                            let mut group = view()
-                                .gap(px(2.))
-                                .pt_2()
-                                .border_t_1()
-                                .border_color(rule)
-                                .child(field_label(g.prefix.clone()));
-                            for f in &g.files {
-                                let id = f.id;
-                                group = group.child(
-                                    control(
-                                        &f.display_name,
-                                        Variant::Ghost,
-                                        ButtonSize::Sm,
-                                        Some(Icon::Open),
-                                        move || crate::reader::navigation::details(app, id),
-                                    )
-                                    .justify_start(),
-                                );
-                            }
-                            r = r.child(group);
-                        }
-                        r.into_element()
-                    },
-                )
-            },
-        ))
         .into_element()
 }

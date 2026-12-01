@@ -138,3 +138,14 @@ pub async fn file_duplicate_groups(
 }
 
 // ── Re-analyze novels with no tags ────────────────────────────────────────────
+
+/// Show a short alphabetical preview and the full count without loading the dictionary.
+pub async fn unused_names(db: Library) -> Result<((i64,Vec<String>),(i64,Vec<String>)),String> {
+    async fn preview(pool:&sqlx::SqlitePool,query:&str)->Result<(i64,Vec<String>),String>{
+        let rows=sqlx::query_as::<_,(String,i64)>(query).fetch_all(pool).await.map_err(|e|e.to_string())?;
+        Ok((rows.first().map_or(0,|row|row.1),rows.into_iter().map(|row|row.0).collect()))
+    }
+    let tags=preview(&db.pool,"SELECT name,COUNT(*) OVER() FROM tags t WHERE NOT EXISTS(SELECT 1 FROM file_tags ft WHERE ft.tag_id=t.id) ORDER BY name LIMIT 12").await?;
+    let authors=preview(&db.pool,"SELECT name,COUNT(*) OVER() FROM authors a WHERE NOT EXISTS(SELECT 1 FROM file_authors fa WHERE fa.author_id=a.id) ORDER BY name LIMIT 12").await?;
+    Ok((tags,authors))
+}

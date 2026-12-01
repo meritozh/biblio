@@ -289,15 +289,7 @@ pub(super) fn names(app: App, tags: bool) -> AnyElement {
         440.,
         move || {
             let id = editing.get_untracked();
-            let mut form = view().gap_4().child(field("Name", draft));
-            if tags {
-                form = form.child(field_help(
-                    "Colour",
-                    "A hex colour such as #6b7fd7, or empty.",
-                    color,
-                ));
-            }
-            let submit = primary(if id.is_some() { "Save" } else { "Create" }, move || {
+            let save = move || {
                 let name = draft.get_untracked();
                 let hue = Some(color.get_untracked()).filter(|s| !s.trim().is_empty());
                 let db = app.db();
@@ -316,7 +308,22 @@ pub(super) fn names(app: App, tags: bool) -> AnyElement {
                     },
                     move || open.set(false),
                 );
-            });
+            };
+            let mut form = view().gap_4().child(
+                view()
+                    .gap_1()
+                    .child(field_label("Name"))
+                    .child(input("Name", draft).on_submit(move |_: &str| save())),
+            );
+            if tags {
+                form = form.child(field_help(
+                    "Colour",
+                    "A hex colour such as #6b7fd7, or empty.",
+                    color,
+                ));
+            }
+            let submit = primary(if id.is_some() { "Save" } else { "Create" }, save)
+                .disabled(move || draft.with(|s| s.trim().is_empty()));
             form.child(dialog_actions(open, submit)).into_element()
         },
     );

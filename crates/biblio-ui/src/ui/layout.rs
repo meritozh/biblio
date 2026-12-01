@@ -122,10 +122,6 @@ pub fn header_bar(
     }
     bar
 }
-/// The header of a page whose title says it all.
-pub fn heading(glyph: Icon, s: impl Into<String>) -> View {
-    page_header(glyph, s, None, None)
-}
 /// The muted count beside a page title ("3 categories").
 pub fn count_caption(s: impl Fn() -> String + 'static) -> Text {
     text(s)

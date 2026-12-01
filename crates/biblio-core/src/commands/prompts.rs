@@ -41,7 +41,7 @@ const PROMPT_SELECT: &str =
 /// Steps that consume an LLM prompt. Non-LLM steps (e.g. `vndb`, a
 /// deterministic API lookup toggleable in the schema editor) must not
 /// accept prompts — a stored one would silently never run.
-const PROMPTABLE_STEPS: &[&str] = &["filename", "content", "cover_pick", "filename_folder"];
+pub const PROMPTABLE_STEPS: &[&str] = &["filename", "content", "cover_pick", "filename_folder"];
 
 /// Validate that a (schema_slug, step) pair exists as an enabled
 /// pipeline step in the DB (seeded pairs: `(novel, filename)`,

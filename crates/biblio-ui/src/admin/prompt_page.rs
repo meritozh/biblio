@@ -81,28 +81,45 @@ pub(super) fn prompt_list(app: App) -> AnyElement {
                                 .min_w_0()
                                 .gap(px(6.))
                                 .child(badges)
-                                .child(note(preview).text_size(px(13.)).number_of_lines(1)),
+                                .child(note(preview).text_size(px(13.)).number_of_lines(3)),
                         )
                         .child(
                             row()
                                 .gap_1()
-                                .child(when(move || !active, move || small("Set active", move || app.save(prompts::prompt_set_default(app.db(),id)))))
-                                .child(icon_button(format!("Edit {name}"), Icon::Edit, None, move || {
-                                    editing.set(Some(draft.with(|d| d.clone())));
-                                    open.set(true);
-                                }))
-                                .child(icon_button(format!("Delete {name}"), Icon::Trash, None, {
-                                    let name = name.clone();
+                                .child(when(
+                                    move || !active,
                                     move || {
-                                        ask(
-                                            format!("Delete the prompt “{name}”?"),
-                                            "Analysis falls back to the default prompt for its step.",
-                                            "Delete",
-                                            true,
-                                            move || app.save(prompts::prompt_delete(app.db(), id)),
-                                        )
-                                    }
-                                })),
+                                        small("Set active", move || {
+                                            app.save(prompts::prompt_set_default(app.db(), id))
+                                        })
+                                    },
+                                ))
+                                .child(icon_button(
+                                    format!("Edit {name}"),
+                                    Icon::Edit,
+                                    None,
+                                    move || {
+                                        editing.set(Some(draft.with(|d| d.clone())));
+                                        open.set(true);
+                                    },
+                                ))
+                                .child(
+                                    icon_button(format!("Delete {name}"), Icon::Trash, None, {
+                                        let name = name.clone();
+                                        move || {
+                                            ask(
+                                                format!("Delete the prompt “{name}”?"),
+                                                "The saved prompt is deleted from this step.",
+                                                "Delete",
+                                                true,
+                                                move || {
+                                                    app.save(prompts::prompt_delete(app.db(), id))
+                                                },
+                                            )
+                                        }
+                                    })
+                                    .disabled(active),
+                                ),
                         ),
                 );
             }
@@ -179,7 +196,14 @@ fn prompt_form(app: App, p: Option<PromptDraft>, open: Signal<bool>) -> AnyEleme
             }
         },
     );
-    let mut foot = dialog_actions(open, submit);
+    let mut foot = dialog_actions(
+        open,
+        submit.disabled(move || {
+            name.with(|s| s.trim().is_empty())
+                || content.with(|s| s.trim().is_empty())
+                || step.with(String::is_empty)
+        }),
+    );
     if id != 0 {
         foot = row()
             .justify_between()
@@ -193,10 +217,72 @@ fn prompt_form(app: App, p: Option<PromptDraft>, open: Signal<bool>) -> AnyEleme
         .gap_4()
         .child(field("Prompt name", name))
         .child(
-            wrap()
-                .gap_3()
-                .child(field("Schema ID", slug).flex_1().min_w(px(160.)))
-                .child(field("Pipeline step", step).flex_1().min_w(px(160.))),
+            app.load(api::schemas::schema_list(app.db()), move |schemas| {
+                let options = schemas
+                    .iter()
+                    .map(|s| (s.schema.id.clone(), s.schema.name.clone()))
+                    .collect();
+                let steps = std::rc::Rc::new(
+                    schemas
+                        .iter()
+                        .map(|s| {
+                            (
+                                s.schema.id.clone(),
+                                s.pipeline_steps
+                                    .iter()
+                                    .filter(|p| {
+                                        prompts::PROMPTABLE_STEPS.contains(&p.step_key.as_str())
+                                    })
+                                    .map(|p| (p.step_key.clone(), p.label.clone()))
+                                    .collect::<Vec<_>>(),
+                            )
+                        })
+                        .collect::<std::collections::BTreeMap<_, _>>(),
+                );
+                let choices = steps.clone();
+                let schema = select(
+                    "Schema",
+                    options,
+                    move || Some(slug.get()),
+                    move |v| {
+                        if let Some(first) = choices.get(&v).and_then(|s| s.first()) {
+                            step.set(first.0.clone());
+                        } else {
+                            step.set(String::new());
+                        }
+                        slug.set(v);
+                    },
+                );
+                wrap()
+                    .gap_3()
+                    .child(view().gap_1().child(field_label("Schema")).child(schema))
+                    .child(dynamic(move || {
+                        let options = steps.get(&slug.get()).cloned().unwrap_or_default();
+                        view()
+                            .gap_1()
+                            .child(field_label("Pipeline step"))
+                            .child(select(
+                                "Pipeline step",
+                                options,
+                                move || Some(step.get()),
+                                move |v| step.set(v),
+                            ))
+                    }))
+                    .into_element()
+            }),
+        )
+        .child(
+            text(move || match step.get().as_str() {
+                "content" => "Extract tags from a sample of the file’s text.",
+                "cover_pick" => "Identify the cover image among the candidate pages.",
+                "filename_folder" => {
+                    "Extract metadata from the folder containing the comic’s pages."
+                }
+                "filename" => "Extract the title, author and other metadata from the file name.",
+                _ => "",
+            })
+            .text_color(secondary)
+            .text_size(px(13.)),
         )
         .child(
             view().gap_1().child(field_label("Prompt text")).child(
