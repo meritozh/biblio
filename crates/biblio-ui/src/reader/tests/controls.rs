@@ -67,7 +67,7 @@ fn settings_and_reader_share_type_and_reset_only_typography() -> Result<(), Stri
     click(&mut w, "Increase line height")?;
     click(&mut w, "Increase letter spacing")?;
     click(&mut w, "Refine paragraphs")?;
-    click(&mut w, "All files")?;
+    click(&mut w, "Close settings")?;
     open(&mut w, "Book")?;
     w.wait_for("  Line with indent")?;
     let style = w.screen().span_style("text:/Start$/")?;
@@ -220,7 +220,7 @@ fn settings_edit_and_test_rules_then_delete_an_applied_default() -> Result<(), S
     click(&mut w, "Save rule")?;
     w.wait_for("Default · Scene")?;
     click(&mut w, "Close")?;
-    click(&mut w, "All files")?;
+    click(&mut w, "Close settings")?;
     open(&mut w, "Book")?;
     w.wait_for("2 chapters")?;
     book_rules(&mut w)?;
@@ -464,7 +464,7 @@ fn opening_from_details_observes_an_accepted_settings_edit() -> Result<(), Strin
         let _ = gate.await;
     }));
     click(&mut w, "Save external application")?;
-    click(&mut w, "All files")?;
+    click(&mut w, "Close settings")?;
     open(&mut w, "Book")?;
     assert!(calls.lock().unwrap().is_empty());
     release.send(()).unwrap();

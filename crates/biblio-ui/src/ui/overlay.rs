@@ -338,6 +338,23 @@ pub fn modal(
     width: f32,
     content: impl Fn() -> AnyElement + 'static,
 ) -> AnyElement {
+    modal_layout(open, heading, width, "Close", move || {
+        scroll()
+            .flex_shrink(1.)
+            .min_h_0()
+            .child(view().px_5().pt_4().pb_5().child(content()))
+            .into_element()
+    })
+}
+
+/// A dialog whose body manages its own navigation and scrolling.
+pub fn modal_layout(
+    open: Signal<bool>,
+    heading: impl Fn() -> String + 'static,
+    width: f32,
+    close_label: &'static str,
+    content: impl Fn() -> AnyElement + 'static,
+) -> AnyElement {
     let heading = std::rc::Rc::new(heading);
     let content = std::rc::Rc::new(content);
     when(
@@ -395,15 +412,13 @@ pub fn modal(
                                                 .flex_1(),
                                         )
                                         .child(icon_button(
-                                            "Close",
+                                            close_label,
                                             Icon::Close,
                                             Some("Esc"),
                                             move || open.set(false),
                                         )),
                                 )
-                                .child(scroll().flex_shrink(1.).min_h_0().child(
-                                    view().px_5().pt_4().pb_5().child(untracked(|| content())),
-                                )),
+                                .child(untracked(|| content())),
                         ),
                 )
         },

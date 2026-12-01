@@ -13,127 +13,162 @@ pub fn appearance(value: &str) -> Appearance {
     }
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Tab {
+pub enum Section {
     General,
-    Reader,
+    Storage,
     Model,
-    Remote,
+    Debug,
+    Reader,
     Database,
 }
 
-fn tab_strip(current: Signal<Tab>) -> impl IntoElement {
-    let mut strip = nsh_base::tabs()
-        .flex_row()
-        .gap_1()
-        .border_b_1()
-        .border_color(rule)
-        .indicator_style(|s| {
-            s.bottom(px(-1.))
-                .h(px(2.))
-                .bg(ink)
-                .transition()
-                .duration(tween(BASE))
-                .ease_in_out()
-        });
-    for (tab, name) in [
-        (Tab::General, "General"),
-        (Tab::Reader, "Reader"),
-        (Tab::Model, "Language model"),
-        (Tab::Remote, "Baidu Netdisk"),
-        (Tab::Database, "Database"),
-    ] {
-        let on = move || current.get() == tab;
-        strip = strip.child(
-            nsh_base::tab()
-                .selected(on)
-                .accessibility_label(name)
-                .on_press(move || current.set(tab))
-                .px(px(10.))
-                .py(px(8.))
-                .rounded(px(RADIUS_SM))
-                .hover(|s| s.bg(wash))
-                .focus(|s| s.outline(px(2.)).outline_color(accent))
-                .child(label(name).style_with(move |s| {
-                    if on() {
-                        s.text_color(ink).font_weight(FontWeight::SEMIBOLD)
-                    } else {
-                        s.text_color(secondary).font_weight(FontWeight::MEDIUM)
-                    }
-                })),
-        );
-    }
-    strip
-}
-
-pub fn screen(app: App) -> AnyElement {
-    let tab = signal(Tab::General);
-    let body = dynamic(move || {
-        app.revision.get();
-        let db = app.db();
-        let current = tab.get();
-        if current == Tab::Reader {
-            return crate::reader::controls::settings_tab(app);
+impl Section {
+    fn name(self) -> &'static str {
+        match self {
+            Self::General => "General",
+            Self::Storage => "Storage",
+            Self::Model => "AI",
+            Self::Debug => "Debug",
+            Self::Reader => "Reader",
+            Self::Database => "Database",
         }
-        app.load(
-            async move {
-                Ok((
-                    prefs::storage_get_path(db.clone())
-                        .await?
-                        .unwrap_or_default(),
-                    prefs::settings_get(db.clone(), "import_mode".into())
-                        .await?
-                        .unwrap_or_else(|| "move".into()),
-                    prefs::settings_get(db.clone(), "theme".into())
-                        .await?
-                        .unwrap_or_else(|| "system".into()),
-                    llm::llm_config_get(db.clone()).await?,
-                    remote::remote_config_get(db.clone()).await?,
-                    recovery::db_get_stats(db).await?,
-                ))
-            },
-            move |(path, mode, scheme, config, remote, stats)| match current {
-                Tab::Reader => unreachable!(),
-                Tab::General => general(app, path, mode, scheme),
-                Tab::Model => model(app, config),
-                Tab::Remote => remote_form(app, remote),
-                Tab::Database => database(app, stats),
-            },
-        )
-    });
-    page(
-        heading(Icon::Settings, "Settings"),
-        page_scroll(MEASURE, view().gap_5().child(tab_strip(tab)).child(body)),
-    )
-    .into_element()
+    }
 }
 
-fn general(app: App, path: &str, mode: &str, scheme: &str) -> AnyElement {
-    let root = signal(path.to_owned());
-    let copy = mode == "copy";
-    let scheme = signal(scheme.to_owned());
-    let palette = use_context::<Palette>().expect("workspace palette");
-    view()
-        .gap_2()
-        .child(subheading("Storage"))
-        .child(
-            view().gap_2().child(field("Storage folder", root)).child(
-                row()
-                    .gap_2()
-                    .child(button("Browse", move || {
-                        if let Some(dir) = rfd::FileDialog::new().pick_folder() {
-                            root.set(dir.to_string_lossy().into_owned());
+pub fn dialog(app: App) -> AnyElement {
+    modal_layout(
+        app.settings,
+        || "Settings".into(),
+        840.,
+        "Close settings",
+        move || {
+            let tab = app.settings_section;
+            let compact_dialog = || window().width < px(640.);
+            let mut nav = view()
+                .p_2()
+                .gap_1()
+                .bg(rail)
+                .style_with(move |s| {
+                    if compact_dialog() {
+                        s.flex_row().flex_wrap().border_b_1()
+                    } else {
+                        s.w(px(154.)).border_r_1()
+                    }
+                })
+                .border_color(rule);
+            for (section, icon) in [
+                (Section::General, Icon::Settings),
+                (Section::Storage, Icon::Drive),
+                (Section::Model, Icon::Prompts),
+                (Section::Debug, Icon::Import),
+                (Section::Reader, Icon::Book),
+                (Section::Database, Icon::Layers),
+            ] {
+                nav = nav.child(
+                    control(
+                        section.name(),
+                        Variant::Ghost,
+                        ButtonSize::Sm,
+                        Some(icon),
+                        move || tab.set(section),
+                    )
+                    .selected(move || tab.get() == section)
+                    .justify_start()
+                    .bg(move || {
+                        if tab.get() == section {
+                            tint()
+                        } else {
+                            clear()
                         }
-                    }))
-                    .child(primary("Save storage folder", move || {
-                        app.save(prefs::settings_set(
-                            app.db(),
-                            "storage_path".into(),
-                            root.get_untracked(),
-                        ))
-                    })),
-            ),
-        )
-        .child(setting(
+                    }),
+                );
+            }
+            view()
+                .h(move || (window().height - px(150.)).clamp(px(180.), px(600.)))
+                .style_with(move |s| {
+                    if compact_dialog() {
+                        s.flex_col()
+                    } else {
+                        s.flex_row()
+                    }
+                })
+                .child(nav)
+                .child(
+                    view()
+                        .flex_1()
+                        .min_h_0()
+                        .min_w_0()
+                        .child(dynamic(move || {
+                            let section = tab.get();
+                            untracked(|| {
+                                page_scroll(
+                                    MEASURE,
+                                    stack().child(subheading(section.name())).child(dynamic(
+                                        move || {
+                                            app.revision.get();
+                                            pane(app, section)
+                                        },
+                                    )),
+                                )
+                            })
+                        }))
+                        .child(
+                            text(move || app.message.get())
+                                .number_of_lines(2)
+                                .px_4()
+                                .text_size(px(12.))
+                                .text_color(secondary),
+                        ),
+                )
+                .into_element()
+        },
+    )
+}
+
+fn pane(app: App, tab: Section) -> AnyElement {
+    let db = app.db();
+    match tab {
+        Section::General => app.load(prefs::settings_get(db, "theme".into()), move |v| {
+            general(app, v.as_deref().unwrap_or("system"))
+        }),
+        Section::Storage => app.load(prefs::storage_get_path(db), move |path| {
+            let root = signal(path.clone().unwrap_or_default());
+            view()
+                .gap_3()
+                .child(
+                    view().gap_2().child(field("Storage folder", root)).child(
+                        row()
+                            .gap_2()
+                            .child(button("Browse", move || {
+                                if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+                                    app.save(prefs::settings_set(
+                                        app.db(),
+                                        "storage_path".into(),
+                                        dir.to_string_lossy().into_owned(),
+                                    ));
+                                }
+                            }))
+                            .child(primary("Save storage folder", move || {
+                                app.save(prefs::settings_set(
+                                    app.db(),
+                                    "storage_path".into(),
+                                    root.get_untracked(),
+                                ))
+                            })),
+                    ),
+                )
+                .child(section("Baidu Netdisk"))
+                .child(app.load(remote::remote_config_get(app.db()), move |r| {
+                    remote_form(app, r)
+                }))
+                .into_element()
+        }),
+        Section::Model => app.load(llm::llm_config_get(db), move |c| model(app, c)),
+        Section::Reader => crate::reader::controls::settings_tab(app),
+        Section::Database => app.load(recovery::db_get_stats(db), move |s| database(app, s)),
+        Section::Debug => app.load(prefs::settings_get(db, "import_mode".into()), move |v| {
+            let copy = v.as_deref() == Some("copy");
+            setting(
             "Import mode",
             Some(if copy {
                 "Copies imported files into the storage folder and leaves the originals in place."
@@ -152,8 +187,17 @@ fn general(app: App, path: &str, mode: &str, scheme: &str) -> AnyElement {
                     ))
                 },
             ),
-        ))
-        .child(section("Appearance"))
+        )
+                .into_element()
+        }),
+    }
+}
+
+fn general(app: App, scheme: &str) -> AnyElement {
+    let scheme = signal(scheme.to_owned());
+    let palette = use_context::<Palette>().expect("workspace palette");
+    view()
+        .gap_2()
         .child(setting(
             "Mode",
             Some("System follows the computer's light or dark appearance."),

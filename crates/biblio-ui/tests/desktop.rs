@@ -100,15 +100,19 @@ fn import_search_favorite_edit_and_reopen() -> Result<(), String> {
     let mut app = window(&config);
     app.wait_for("Your library is empty")?;
     app.press("label:Settings")?;
+    app.wait_for("label:Storage")?;
+    app.press("label:Storage")?;
     app.wait_for("label:Storage folder")?;
     app.type_text("label:Storage folder", storage.to_str().unwrap())?;
     app.press("label:Save storage folder")?;
     app.wait_for("Saved")?;
+    app.press("label:Debug")?;
     app.wait_for("label:Copy")?;
     app.press("label:Copy")?;
     app.wait_for(
         "Copies imported files into the storage folder and leaves the originals in place.",
     )?;
+    app.press("label:Close settings")?;
     app.press("label:Categories")?;
     app.wait_for("No categories yet")?;
     app.press("label:New category")?;
@@ -198,7 +202,7 @@ fn keyboard_filter_survives_navigation_and_preset_reopens() -> Result<(), String
     app.press("label:Save current filter")?;
     app.wait_for("label:Reading list")?;
     app.press("label:Settings")?;
-    app.press("label:All files")?;
+    app.press("label:Close settings")?;
     app.wait_for("label:Favorited ×")?;
     drop(app);
     let mut reopened = window(profile.path());
@@ -227,9 +231,11 @@ fn compact_navigation_preserves_search_and_reaches_settings() -> Result<(), Stri
     app.wait_for("Your library is empty")?;
     app.press("label:Navigation")?;
     app.press("label:Settings")?;
+    app.wait_for("label:Storage")?;
+    app.press("label:Storage")?;
     app.wait_for("label:Storage folder")?;
     app.set_viewport(size(px(1200.), px(800.)))?;
-    app.press("label:All files")?;
+    app.press("label:Close settings")?;
     app.wait_for("Your library is empty")
 }
 
@@ -244,10 +250,13 @@ fn file_menu_asks_before_deleting() -> Result<(), String> {
     let mut app = window(&dir.path().join("config"));
     app.wait_for("Your library is empty")?;
     app.press("label:Settings")?;
+    app.wait_for("label:Storage")?;
+    app.press("label:Storage")?;
     app.wait_for("label:Storage folder")?;
     app.type_text("label:Storage folder", storage.to_str().unwrap())?;
     app.press("label:Save storage folder")?;
     app.wait_for("Saved")?;
+    app.press("label:Close settings")?;
     app.press("label:Categories")?;
     app.press("label:New category")?;
     app.wait_for("label:Category name")?;
@@ -296,6 +305,8 @@ fn command_k_focuses_search_from_another_page() -> Result<(), String> {
     let mut app = window(profile.path());
     app.wait_for("Your library is empty")?;
     app.press("label:Settings")?;
+    app.wait_for("label:Storage")?;
+    app.press("label:Storage")?;
     app.wait_for("label:Storage folder")?;
     let focused = |s: &nsh_testing::Screen| {
         s.commands()

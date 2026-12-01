@@ -41,13 +41,14 @@ pub enum Page {
     Schemas,
     Prompts,
     Cleanup,
-    Settings,
 }
 #[derive(Clone, Copy)]
 pub struct App {
     pub service: Stored<Library>,
 
     pub page: Signal<Page>,
+    pub settings: Signal<bool>,
+    pub settings_section: Signal<settings::Section>,
     pub category: Signal<Option<i64>>,
     pub revision: Signal<u64>,
     pub message: Signal<String>,
@@ -263,6 +264,8 @@ pub fn start(dir: PathBuf, writes: reader::writes::ReaderWrites) -> AnyElement {
                     find: signal(0),
                     found: stored(0),
                     page: signal(Page::Library),
+                    settings: signal(false),
+                    settings_section: signal(settings::Section::General),
                     category: signal(None),
                     revision,
                     message,
@@ -288,6 +291,7 @@ fn chrome(app: App, menu: Signal<bool>) {
     }
     set_title_bar(TitleBarStyle::Hidden, Some(px(52.)));
     let go = move |page: Page| {
+        app.settings.set(false);
         menu.set(false);
         app.page.set(page);
     };
@@ -299,7 +303,10 @@ fn chrome(app: App, menu: Signal<bool>) {
                 MenuItem::separator(),
                 MenuItem::new("Settings…")
                     .shortcut("mod+,")
-                    .on_select(move || go(Page::Settings)),
+                    .on_select(move || {
+                        menu.set(false);
+                        app.settings.set(true);
+                    }),
                 MenuItem::separator(),
                 MenuItem::role(MenuRole::Hide),
                 MenuItem::role(MenuRole::HideOthers),
@@ -370,6 +377,7 @@ fn chrome(app: App, menu: Signal<bool>) {
 
 /// Opens the library (if elsewhere) and focuses its search field.
 fn find(app: App, menu: Signal<bool>) {
+    app.settings.set(false);
     menu.set(false);
     if !matches!(app.page.get_untracked(), Page::Library) {
         app.page.set(Page::Library);
@@ -388,13 +396,17 @@ fn find_on_current_page(app: App, menu: Signal<bool>) {
 
 fn shortcuts(app: App, menu: Signal<bool>) {
     let go = move |page: Page| {
+        app.settings.set(false);
         menu.set(false);
         app.page.set(page);
     };
     on_key("mod+k", move |_| find(app, menu));
     on_key("mod+f", move |_| find_on_current_page(app, menu));
     on_key("mod+i", move |_| go(Page::Import));
-    on_key("mod+,", move |_| go(Page::Settings));
+    on_key("mod+,", move |_| {
+        menu.set(false);
+        app.settings.set(true);
+    });
     on_key("mod+1", move |_| {
         app.category.set(None);
         go(Page::Library);
@@ -437,7 +449,7 @@ fn workspace(app: App) -> AnyElement {
         page => page,
     });
     let workspace = workspace_content(app, menu, workspace_page);
-    nsh_base::nav_stack()
+    let pages = nsh_base::nav_stack()
         .w_full()
         .h_full()
         .child(
@@ -453,12 +465,17 @@ fn workspace(app: App) -> AnyElement {
                 Page::Reader(id) => Some(untracked(|| reader::navigation::screen(app, id))),
                 _ => None,
             }
-        }))
+        }));
+    view()
+        .size_full()
+        .child(pages)
+        .child(settings::dialog(app))
         .into_element()
 }
 
 fn workspace_content(app: App, menu: Signal<bool>, workspace_page: Memo<Page>) -> AnyElement {
     let narrow = computed(compact);
+    let rail_width = signal(px(240.));
     let page = view().flex_1().min_w_0().min_h_0().child(dynamic(move || {
         let page = workspace_page.get();
         untracked(|| match page {
@@ -466,7 +483,6 @@ fn workspace_content(app: App, menu: Signal<bool>, workspace_page: Memo<Page>) -
             Page::Reader(_) => unreachable!("the reader has its own navigation page"),
             Page::File(id) => detail::screen(app, id),
             Page::Import => imports::screen(app),
-            Page::Settings => settings::screen(app),
             page => admin::screen(app, page),
         })
     }));
@@ -522,7 +538,7 @@ fn workspace_content(app: App, menu: Signal<bool>, workspace_page: Memo<Page>) -
                 .gap_0()
                 .child(when(
                     move || !narrow.get() || menu.get(),
-                    move || navigation(app, menu, narrow),
+                    move || navigation(app, menu, narrow, rail_width),
                 ))
                 .child(main),
         )
@@ -544,7 +560,8 @@ fn nav_group(name: &str) -> Text {
         .pb(px(6.))
 }
 
-fn navigation(app: App, menu: Signal<bool>, narrow: Memo<bool>) -> View {
+fn navigation(app: App, menu: Signal<bool>, narrow: Memo<bool>, width: Signal<Points>) -> View {
+    let initial = stored(width.get_untracked());
     let library = view()
         .gap(px(2.))
         .child(nav_group("Library"))
@@ -573,41 +590,35 @@ fn navigation(app: App, menu: Signal<bool>, narrow: Memo<bool>) -> View {
                 list.into_element()
             })
         }));
-    let group = |name: &str, items: &[(Page, &str, Icon)]| {
-        let mut list = view().gap(px(2.)).child(nav_group(name));
-        for &(target, caption_text, glyph) in items {
-            list = list.child(nav_item(app, menu, caption_text, glyph, target, None));
-        }
-        list
-    };
-    let manage = group(
-        "Manage",
-        &[
-            (Page::Categories, "Categories", Icon::Categories),
-            (Page::Tags, "Tags", Icon::Tags),
-            (Page::Authors, "Authors", Icon::Authors),
-            (Page::Cleanup, "Cleanup", Icon::Cleanup),
-        ],
-    );
-    let advanced = group(
-        "Advanced",
-        &[
-            (Page::Schemas, "Schemas", Icon::Schemas),
-            (Page::Prompts, "Prompts", Icon::Prompts),
-        ],
-    );
+    let mut manage = view()
+        .gap(px(2.))
+        .px_3()
+        .py_2()
+        .border_t_1()
+        .border_color(rule);
+    for (page, name, glyph) in [
+        (Page::Categories, "Categories", Icon::Categories),
+        (Page::Schemas, "Schemas", Icon::Schemas),
+        (Page::Tags, "Tags", Icon::Tags),
+        (Page::Authors, "Authors", Icon::Authors),
+        (Page::Cleanup, "Cleanup", Icon::Cleanup),
+        (Page::Prompts, "Prompts", Icon::Prompts),
+    ] {
+        manage = manage.child(nav_item(app, menu, name, glyph, page, None));
+    }
     let footer = view()
         .px_3()
-        .py_3()
+        .py_2()
         .border_t_1()
         .border_color(rule)
-        .child(nav_item(
-            app,
-            menu,
+        .child(nav_button(
             "Settings",
             Icon::Settings,
-            Page::Settings,
-            None,
+            move || app.settings.get(),
+            move || {
+                menu.set(false);
+                app.settings.set(true);
+            },
         ));
     view()
         .test_id("navigation")
@@ -615,7 +626,7 @@ fn navigation(app: App, menu: Signal<bool>, narrow: Memo<bool>) -> View {
             if narrow.get() {
                 window().width
             } else {
-                px(232.)
+                width.get()
             }
         })
         .flex_shrink_0()
@@ -657,13 +668,25 @@ fn navigation(app: App, menu: Signal<bool>, narrow: Memo<bool>) -> View {
                     .pt(move || px(if narrow.get() { 12. } else { 8. }))
                     .pb_4()
                     .gap_6()
-                    .child(library)
-                    .child(manage)
-                    .child(view().h(px(1.)).mx(px(10.)).bg(rule))
-                    .child(advanced),
+                    .child(library),
             ),
         )
+        .child(manage)
         .child(footer)
+        .child(when(
+            move || !narrow.get(),
+            move || {
+                nsh_base::resize_handle()
+                    .edge(nsh_base::HandleEdge::Trailing)
+                    .accessibility_label("Resize sidebar")
+                    .on_drag_start(move || {
+                        initial.replace(width.get_untracked());
+                    })
+                    .on_drag_move(move |offset: &Points| {
+                        width.set((initial.get() + *offset).clamp(px(180.), px(320.)));
+                    })
+            },
+        ))
 }
 
 fn nav_button(
