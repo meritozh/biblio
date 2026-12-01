@@ -6,57 +6,7 @@ pub async fn file_delete_source(app: Library, path: String) -> Result<(), String
 }
 
 pub async fn file_delete(app: Library, id: i64) -> Result<FileDeleteResponse, String> {
-    let pool = app.pool.clone();
-
-    // Get file info before deleting. `storage_kind` tells us whether the
-    // row's `path` is a local filesystem path or a Baidu Pan path.
-    let file_info: Option<(String, bool, String)> =
-        sqlx::query_as("SELECT path, in_storage, storage_kind FROM files WHERE id = ?")
-            .bind(id)
-            .fetch_optional(&pool)
-            .await
-            .map_err(|e| e.to_string())?;
-
-    let Some((stored_path, in_storage, storage_kind)) = file_info else {
-        // Already gone — treat as success so a double-click doesn't error.
-        return Ok(FileDeleteResponse { success: true });
-    };
-
-    // Resolve stored relative path → absolute for the external op.
-    // Baidu's API and fs::remove both want the full path.
-    let roots = super::settings::load_path_roots(&pool).await?;
-    let path = crate::path_resolve::to_absolute(
-        &storage_kind,
-        &stored_path,
-        &roots.storage_path,
-        &roots.app_root,
-    )
-    .to_string_lossy()
-    .to_string();
-
-    // Strict ordering: external resource first, DB row second. A failure
-    // here aborts before the row is touched so the user can retry against
-    // the same id. Matches the bulk-delete worker's policy and prevents
-    // orphans on Baidu Pan / in the storage folder.
-    if storage_kind == "remote" {
-        super::remote::delete_on_remote_for_file(&pool, id, &path).await?;
-    } else if in_storage {
-        if let Err(e) = fs::remove_file(&path) {
-            // "Already missing on disk" satisfies the invariant — the
-            // external state is what we wanted. Anything else (permission
-            // denied, file locked, IO error) propagates.
-            if e.kind() != std::io::ErrorKind::NotFound {
-                return Err(format!("Failed to remove local file: {e}"));
-            }
-        }
-    }
-
-    sqlx::query("DELETE FROM files WHERE id = ?")
-        .bind(id)
-        .execute(&pool)
-        .await
-        .map_err(|e| e.to_string())?;
-
+    removal::remove(&app, id).await?;
     Ok(FileDeleteResponse { success: true })
 }
 

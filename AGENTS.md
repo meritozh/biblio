@@ -27,7 +27,7 @@ Biblio is a native Rust application built with NSH. It uses resource schemas to 
 - Uploads go through `upload_worker::wrap_and_upload`, which encrypts each file with `services::container` before sending it. Remote names are opaque and extensionless. The catalog holds the original filenames. The encryption key lives in `app_settings`. Losing the key makes encrypted files unrecoverable.
 - Dispatch downloads using `files.remote_container` alone. `bbx1` identifies a single encrypted object even above today’s size threshold, `bbx1-split` identifies ordered encrypted parts, and SQL `NULL` identifies a legacy raw object. Use `reencrypt_worker` for legacy backfills.
 - Uploads above 10 GiB of plaintext split into independent encrypted objects. Their identifiers live in `remote_parts`. The parent row has a placeholder path and null `remote_fs_id` and `remote_md5`. `download_worker::download_split` appends decrypted parts in order and checks the result against `remote_size`.
-- Delete remote files through `remote::delete_on_remote_for_file` so every remote part is removed. The foreign-key cascade removes the corresponding local part rows.
+- Delete files through `removal::remove`, which deletes the stored bytes or every remote part, then the local cache, then the record. Each remote part's `remote_parts` row is deleted as soon as that part is deleted, so a retry resumes.
 - Baidu slice uploads assume SVIP (32 MiB per slice). Other tiers support 16 or 4 MiB, and a block list is limited to about 2,048 slices. Keep `SLICE_CONCURRENCY = 1` because concurrent slice requests can lose their bodies. Use the 600-second `SLICE_TIMEOUT` for slice requests.
 
 ## Principles

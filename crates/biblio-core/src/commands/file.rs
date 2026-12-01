@@ -14,6 +14,7 @@ pub mod folder_import;
 pub mod listing;
 mod query_filter;
 pub mod reanalyze;
+pub(crate) mod removal;
 pub mod search_lucky_status;
 mod storage_files;
 pub mod update_favorite;

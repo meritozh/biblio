@@ -370,18 +370,159 @@ pub async fn file_replace(
     // Commit the new copy before retiring the old one. A validation, copy,
     // cover or database error must leave the curated library entry intact.
     let mut created = file_create(
-        app.clone(), path, display_name, category_id, tag_ids, author_ids,
-        metadata, progress, is_favorite, cover_data, cover_mime_type, staged_cover_path,
-    ).await?;
-    if let Err(error) = super::delete_move::file_delete(app, existing_file_id).await {
-        let cleanup_warning = format!(
-            "Imported replacement #{}; remove previous file #{} separately: {}",
-            created.id, existing_file_id, error
-        );
+        app.clone(),
+        path,
+        display_name,
+        category_id,
+        tag_ids,
+        author_ids,
+        metadata,
+        progress,
+        is_favorite,
+        cover_data,
+        cover_mime_type,
+        staged_cover_path,
+    )
+    .await?;
+    if let Err(error) = removal::remove(&app, existing_file_id).await {
+        let cleanup_warning = format!("The existing record was not deleted: {error}");
         created.warning = Some(match created.warning {
             Some(source_warning) => format!("{source_warning}\n{cleanup_warning}"),
             None => cleanup_warning,
         });
     }
     Ok(created)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{FileCreateResponse, file_replace};
+    use crate::{
+        commands::{file::create_replace::file_get, test_helpers::Profile},
+        schema::{COMIC, NOVEL},
+    };
+    use std::{fs, path::Path};
+
+    async fn replace(
+        profile: &Profile,
+        old_id: i64,
+        source: &Path,
+        schema: &str,
+    ) -> FileCreateResponse {
+        file_replace(
+            profile.app.clone(),
+            old_id,
+            source.to_str().unwrap().into(),
+            "Replacement".into(),
+            Some(profile.category(schema).await),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn replace_removes_the_old_cache() {
+        let profile = Profile::new().await;
+        let old_cache = profile.storage.join(".cache/previous.txt");
+        fs::create_dir_all(old_cache.parent().unwrap()).unwrap();
+        fs::write(&old_cache, b"old cache").unwrap();
+        let source = profile.sources.join("incoming.txt");
+        fs::write(&source, b"new text").unwrap();
+        // The old split copy's remote parts have already been deleted.
+        sqlx::raw_sql(
+            "INSERT INTO files (id, path, display_name, storage_kind, remote_container, local_cache_path)
+             VALUES (77, 'placeholder', 'Old book', 'remote', 'bbx1-split', '.cache/previous.txt');
+             INSERT INTO reader_books (file_id, paragraph_byte, restart_byte) VALUES (77, 2, 3);",
+        )
+        .execute(&profile.app.pool)
+        .await
+        .unwrap();
+
+        let created = replace(&profile, 77, &source, NOVEL).await;
+        assert!(created.warning.is_none());
+        assert!(created.source_disposed);
+        assert!(!old_cache.exists());
+        assert_eq!(
+            file_get(profile.app.clone(), 77).await.err().as_deref(),
+            Some("File not found")
+        );
+        let position: Option<i64> =
+            sqlx::query_scalar("SELECT restart_byte FROM reader_books WHERE file_id = 77")
+                .fetch_optional(&profile.app.pool)
+                .await
+                .unwrap();
+        assert_eq!(position, None);
+        let new_record = file_get(profile.app.clone(), created.id).await.unwrap();
+        assert_eq!(fs::read(new_record.path).unwrap(), b"new text");
+    }
+
+    #[tokio::test]
+    async fn replace_of_an_external_record_keeps_its_file() {
+        let profile = Profile::new().await;
+        let external = profile.sources.join("previous.txt");
+        fs::write(&external, b"previous text").unwrap();
+        let source = profile.sources.join("incoming.txt");
+        fs::write(&source, b"new text").unwrap();
+        let old_id =
+            sqlx::query("INSERT INTO files (path, display_name) VALUES (?, 'External book')")
+                .bind(external.to_str().unwrap())
+                .execute(&profile.app.pool)
+                .await
+                .unwrap()
+                .last_insert_rowid();
+
+        let created = replace(&profile, old_id, &source, NOVEL).await;
+        assert!(created.warning.is_none());
+        assert_eq!(fs::read(external).unwrap(), b"previous text");
+        assert_eq!(
+            file_get(profile.app.clone(), old_id).await.err().as_deref(),
+            Some("File not found")
+        );
+        let new_record = file_get(profile.app.clone(), created.id).await.unwrap();
+        assert_eq!(fs::read(new_record.path).unwrap(), b"new text");
+    }
+
+    #[tokio::test]
+    async fn replace_cleanup_failure_keeps_both_records_and_warns() {
+        let profile = Profile::with_failing_trash().await;
+        let source = profile.sources.join("incoming");
+        fs::create_dir(&source).unwrap();
+        fs::write(source.join("page.png"), b"new page").unwrap();
+        let old_path = profile.storage.join("previous.txt");
+        fs::create_dir(&old_path).unwrap();
+        let old_id = sqlx::query(
+            "INSERT INTO files (path, display_name, in_storage) VALUES ('previous.txt', 'Old book', 1)",
+        )
+        .execute(&profile.app.pool)
+        .await
+        .unwrap()
+        .last_insert_rowid();
+
+        let created = replace(&profile, old_id, &source, COMIC).await;
+        assert!(!created.source_disposed);
+        let warning = created.warning.unwrap();
+        let (source_warning, cleanup_warning) = warning.split_once('\n').unwrap();
+        assert_eq!(
+            source_warning,
+            format!("The source stayed at {}: Trash is unavailable", source.display())
+        );
+        assert!(cleanup_warning.starts_with("The existing record was not deleted: file: "));
+        assert_eq!(fs::read(source.join("page.png")).unwrap(), b"new page");
+        assert!(old_path.is_dir());
+        assert_eq!(
+            file_get(profile.app.clone(), old_id).await.unwrap().display_name,
+            "Old book"
+        );
+        let new_record = file_get(profile.app.clone(), created.id).await.unwrap();
+        let archive = fs::File::open(new_record.path).unwrap();
+        assert_eq!(zip::ZipArchive::new(archive).unwrap().len(), 1);
+    }
 }
