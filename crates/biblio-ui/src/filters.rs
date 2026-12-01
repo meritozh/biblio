@@ -3,6 +3,11 @@ use biblio_core::commands::{file::FilterCondition, settings as prefs};
 use nsh_core::prelude::*;
 use std::collections::BTreeMap;
 
+#[allow(dead_code)] // Pages adopt the condition editor in later features.
+mod conditions;
+#[allow(unused_imports)]
+pub use conditions::{Commit, CustomField, NameKind, conditions_editor};
+
 const OPS: &[(&str, &str, &[&str])] = &[
     (
         "Authors",

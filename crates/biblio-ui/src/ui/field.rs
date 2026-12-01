@@ -30,6 +30,25 @@ pub fn input(hint: &str, value: Signal<String>) -> Input {
         .auto_capitalize(AutoCapitalize::None)
         .on_change(move |s: &str| value.set(s.into()))
 }
+
+/// A numeric field with keyboard and button steps.
+pub(crate) fn number_input_face() -> nsh_base::NumberInputElement {
+    let step = |s: nsh_core::element::StyleRefinement| s.w(px(24.)).items_center().justify_center();
+    nsh_base::number_input()
+        .flex_row()
+        .min_h(px(28.))
+        .min_w_0()
+        .border_1()
+        .border_color(keyline)
+        .rounded(px(RADIUS))
+        .bg(sheet)
+        .focus_within(|s| s.border_color(accent).outline(px(2.)).outline_color(tint))
+        .input_style(|s| s.flex_1().min_w_0().text_color(ink).text_size(px(13.)))
+        .decrement_button_style(step)
+        .increment_button_style(step)
+        .decrement_button(label("−"))
+        .increment_button(label("+"))
+}
 /// The small muted label above a field.
 pub fn field_label(name: impl Into<String>) -> Text {
     label(name)
