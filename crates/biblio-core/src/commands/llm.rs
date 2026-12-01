@@ -177,7 +177,10 @@ fn build_client(config: &LlmConfig) -> Result<openai::CompletionsClient, String>
 }
 
 pub async fn llm_test_connection(app: crate::Library) -> Result<String, String> {
-    let config = llm_config_get(app).await?;
+    test_config(llm_config_get(app).await?).await
+}
+
+pub async fn test_config(config: LlmConfig) -> Result<String, String> {
     let client = build_client(&config)?;
 
     let agent = client

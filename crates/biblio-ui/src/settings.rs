@@ -257,6 +257,15 @@ fn model(app: App, config: &llm::LlmConfig) -> AnyElement {
     let url = signal(config.base_url.clone());
     let model = signal(config.model.clone());
     let secret = signal(config.api_key.clone());
+    let draft = move || llm::LlmConfig {
+        enabled: enabled.get_untracked(),
+        base_url: url.get_untracked(),
+        api_key: secret.get_untracked(),
+        model: model.get_untracked(),
+        analyze_content: analyze.get_untracked(),
+    };
+    let status = signal(String::new());
+    let reveal = signal(false);
     view()
         .gap_3()
         .child(note("An OpenAI-compatible endpoint suggests titles, authors and tags while files are analyzed."))
@@ -267,29 +276,26 @@ fn model(app: App, config: &llm::LlmConfig) -> AnyElement {
             view()
                 .gap_1()
                 .child(field_label("API key"))
-                .child(input("API key", secret).masked(true)),
+                .child(row().gap_2().child(input("API key", secret).flex_1().masked(move ||!reveal.get())).child(ghost("Show / hide API key",move ||reveal.update(|v|*v=!*v)))),
         )
         .child(
             row()
                 .gap_2()
                 .child(primary("Save LLM settings", move || {
-                    app.save(llm::llm_config_set(
-                        app.db(),
-                        llm::LlmConfig {
-                            enabled: enabled.get_untracked(),
-                            base_url: url.get_untracked(),
-                            api_key: secret.get_untracked(),
-                            model: model.get_untracked(),
-                            analyze_content: analyze.get_untracked(),
-                        },
-                    ))
+                    app.save(llm::llm_config_set(app.db(),draft()))
                 }))
-                .child(button("Test saved connection", move || {
-                    app.local_job(llm::llm_test_connection(app.db()), move |result| {
-                        app.message.set(result)
-                    })
+                .child(button("Test connection", move || {
+                    let config=draft();
+                    if !app.busy.get_untracked() {
+                        status.set("Testing connection…".into());
+                        app.local_job(async move {Ok(llm::test_config(config).await)},move |result|{
+                            status.set(match result {Ok(reply)=>format!("Connected · {reply}"),Err(message)=>message});
+                        });
+                    }
                 })),
         )
+        .child(text(move ||status.get()).text_color(secondary).number_of_lines(3))
+
         .into_element()
 }
 
@@ -361,7 +367,12 @@ fn remote_form(app: App, config: &remote::RemoteConfig) -> AnyElement {
     ));
     if config.enabled {
         let key = signal(None::<String>);
-        s = s
+        s = s.child(setting("App key",None,label(config.app_key.clone())))
+            .child(setting("Token expiry",None,label(if config.access_token_expires_at>0 {
+                let now=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs() as i64;
+                let remaining=config.access_token_expires_at.saturating_sub(now);
+                if remaining<=0 {"Expired".into()} else if remaining<86400 {"Within 24 hours".into()} else {format!("In {} days",remaining/86400)}
+            }else{"Unknown".into()})))
             .child(setting(
                 "Connected",
                 Some("Remote folder"),
@@ -397,10 +408,11 @@ fn remote_form(app: App, config: &remote::RemoteConfig) -> AnyElement {
                         .child(caption("Recovery key · keep it safe; without it remote files cannot be decrypted."))
                         .child(
                             nsh_base::text_view()
-                                .markdown(k)
+                                .markdown(k.clone())
                                 .selectable(true)
                                 .text_color(ink),
                         )
+                        .child(small("Copy recovery key",move ||set_clipboard(k.clone())))
                 })
             }))
             .child(app.load(remote::remote_legacy_count(app.db()), move |n| {
@@ -419,14 +431,18 @@ fn remote_form(app: App, config: &remote::RemoteConfig) -> AnyElement {
                     )
                     .into_element()
                 } else {
-                    view().into_element()
+                    caption("All cloud files are encrypted.").into_element()
                 }
             }));
     } else {
         let key = signal(config.app_key.clone());
         let token = signal(String::new());
+        let reveal = signal(false);
+        let help = signal(false);
         let root = signal(config.app_root.clone());
         s = s
+            .child(small("Authorization instructions",move ||help.update(|v|*v=!*v)))
+            .child(when(move ||help.get(),|| note("Enter your Baidu application key, authorize Biblio in the browser, then paste the redirect URL or access token here.")))
             .child(field("App key", key))
             .child(button("Authorize in browser", move || {
                 app.local_job(
@@ -442,7 +458,7 @@ fn remote_form(app: App, config: &remote::RemoteConfig) -> AnyElement {
                 view()
                     .gap_1()
                     .child(field_label("Access token or redirect URL"))
-                    .child(input("Access token or redirect URL", token).masked(true)),
+                    .child(row().gap_2().child(input("Access token or redirect URL", token).flex_1().masked(move ||!reveal.get())).child(ghost("Show / hide token",move ||reveal.update(|v|*v=!*v)))),
             )
             .child(field("Remote folder", root))
             .child(primary("Connect", move || {
