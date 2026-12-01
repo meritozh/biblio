@@ -1,6 +1,6 @@
 # 破坏性操作：implement spec
 
-Feature: `docs/feature/destructive-actions.md` @ `27cdbff61faac614c2bfc360dc99427e8efa790d`
+Feature: `docs/feature/destructive-actions.md` @ `e81f88f3eb93a37b8fed36fd9e960863416e4e02`
 
 This spec is open until the feature ships, and `/go-work` carries it out. Do not edit it while working it; only `to-implement-spec` changes it. Before work starts or resumes, check that the hash above still matches `git hash-object docs/feature/destructive-actions.md`; if it does not, the feature changed, so stop and rerun `to-implement-spec`. Each step is one commit whose message ends with the trailer `Spec-Step: destructive-actions#<n>`. The commit that lands the last step sets the feature doc's Status to `shipped` and moves this file to `docs/spec/archived/<YYYY-MM-DD>-destructive-actions.md` with `git mv`, dated that day. Nothing reads an archived spec again.
 
@@ -269,7 +269,7 @@ pub async fn file_delete(app: Library, id: i64) -> Result<FileDeleteResponse, St
 
 ### `core/commands/file/reanalyze.rs` 重新分析（changed）
 
-`file_reanalyze_missing_tags` 只写标签、作者和元数据。删除改分类的分支（`reanalyze.rs:224–232`），也删除它唯一调用的 `delete_move::file_move_category`。`ui/admin.rs` 中 Missing tags 的说明改为「Run analysis again on novels that have no tags. It adds tags, authors and metadata, and never changes a category.」。
+`file_reanalyze_missing_tags` 只写标签。删除改分类的分支（`reanalyze.rs:224–232`），也删除它唯一调用的 `delete_move::file_move_category`。`ui/admin.rs` 中 Missing tags 的说明改为「Run analysis again on novels that have no tags. It adds tags and never changes a category.」。
 
 ### `ui/consequences.rs`（new）
 
