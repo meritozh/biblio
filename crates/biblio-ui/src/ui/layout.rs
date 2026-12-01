@@ -1,6 +1,7 @@
 //! Page structure: headers, sections, rows, empty states and disclosure.
 use super::*;
 use nsh_core::{element::desktop::title_bar, platform::Os};
+use std::rc::Rc;
 
 /// The height of the band the hidden title bar leaves at the top of the
 /// window: what the host reports, else the height asked for on macOS.
@@ -210,7 +211,12 @@ pub fn setting(name: impl Into<String>, help: Option<&str>, control: impl IntoEl
 }
 /// The empty state: the line mark, one serif sentence and the next step.
 pub fn empty(heading: &str, help: &str) -> View {
-    view()
+    empty_with(heading, help, None)
+}
+
+/// The empty state, with an optional Default button for the next action.
+pub fn empty_with(heading: &str, help: &str, action: Option<(&str, Rc<dyn Fn()>)>) -> View {
+    let mut state = view()
         .w_full()
         .items_center()
         .justify_center()
@@ -225,7 +231,21 @@ pub fn empty(heading: &str, help: &str) -> View {
                 .text_center()
                 .pt_3(),
         )
-        .child(note(help.to_owned()).text_center().max_w(px(420.)))
+        .child(note(help.to_owned()).text_center().max_w(px(420.)));
+    if let Some((name, run)) = action {
+        state = state.child(button(name, move || run()).self_center());
+    }
+    state
+}
+
+/// A centered spinner beside `caption`, "Loading…" when `None`.
+pub fn loading(caption: Option<&str>) -> View {
+    row()
+        .w_full()
+        .justify_center()
+        .p_8()
+        .child(icon(Icon::Loading, secondary).app_class(Some("motion-safe:animate-spin".into())))
+        .child(super::caption(caption.unwrap_or("Loading…")))
 }
 
 /// A row that discloses content below it: chevron, caption, a count at
@@ -304,4 +324,51 @@ pub fn reveal(
 /// A hairline.
 pub fn separator() -> View {
     view().h(px(1.)).w_full().bg(rule)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{super::testing::mount, *};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    #[test]
+    fn empty_state_offers_its_action() -> Result<(), String> {
+        let presses = Arc::new(AtomicUsize::new(0));
+        let count = presses.clone();
+        let mut app = mount(move || {
+            let count = count.clone();
+            empty_with(
+                "No books yet",
+                "Add a file to get started",
+                Some((
+                    "Add a file",
+                    Rc::new(move || {
+                        count.fetch_add(1, Ordering::Relaxed);
+                    }),
+                )),
+            )
+            .into_element()
+        });
+        app.wait_for("No books yet")?;
+        app.wait_for("Add a file to get started")?;
+        assert_eq!(presses.load(Ordering::Relaxed), 0);
+        app.press("label:Add a file")?;
+        assert_eq!(presses.load(Ordering::Relaxed), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn loading_state_shows_its_caption() -> Result<(), String> {
+        let mut app = mount(|| {
+            view()
+                .child(loading(None))
+                .child(loading(Some("Reading the catalogue…")))
+                .into_element()
+        });
+        app.wait_for("Loading…")?;
+        app.wait_for("Reading the catalogue…")
+    }
 }

@@ -8,6 +8,8 @@ mod icon;
 mod layout;
 mod overlay;
 mod table;
+#[cfg(test)]
+pub(crate) mod testing;
 mod theme;
 
 pub use button::*;
