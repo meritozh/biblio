@@ -103,12 +103,13 @@ pub(super) fn zip_image_dir(
         dir: &std::path::Path,
         zw: &mut zip::ZipWriter<std::fs::File>,
         opts: &zip::write::SimpleFileOptions,
-    ) -> Result<(), String> {
+    ) -> Result<usize, String> {
         let mut entries: Vec<_> = std::fs::read_dir(dir)
             .map_err(|e| format!("Failed to read {}: {e}", dir.display()))?
             .filter_map(|e| e.ok())
             .collect();
         entries.sort_by_key(|e| e.file_name());
+        let mut files = 0;
         for entry in entries {
             let name = entry.file_name();
             let name_str = name.to_string_lossy();
@@ -117,7 +118,7 @@ pub(super) fn zip_image_dir(
             }
             let p = entry.path();
             if p.is_dir() {
-                walk(root, &p, zw, opts)?;
+                files += walk(root, &p, zw, opts)?;
             } else if p.is_file() && is_image_filename(&name_str) {
                 let rel = p
                     .strip_prefix(root)
@@ -133,14 +134,14 @@ pub(super) fn zip_image_dir(
                 let bytes = std::fs::read(&p).map_err(|e| format!("read {}: {e}", p.display()))?;
                 zw.write_all(&bytes)
                     .map_err(|e| format!("zip write: {e}"))?;
+                files += 1;
             }
         }
-        Ok(())
+        Ok(files)
     }
 
-    walk(source_dir, source_dir, &mut zw, &opts)?;
-    zw.finish().map_err(|e| format!("zip finish: {e}"))?;
-    Ok(final_dest)
+    let files = walk(source_dir, source_dir, &mut zw, &opts)?;
+    finish_folder_zip(zw, final_dest, files)
 }
 
 /// Archive the WHOLE directory tree under `source_dir` into a `.zip` at
@@ -186,12 +187,13 @@ pub(super) fn zip_dir(
         dir: &std::path::Path,
         zw: &mut zip::ZipWriter<std::fs::File>,
         opts: &zip::write::SimpleFileOptions,
-    ) -> Result<(), String> {
+    ) -> Result<usize, String> {
         let mut entries: Vec<_> = std::fs::read_dir(dir)
             .map_err(|e| format!("Failed to read {}: {e}", dir.display()))?
             .filter_map(|e| e.ok())
             .collect();
         entries.sort_by_key(|e| e.file_name());
+        let mut files = 0;
         for entry in entries {
             let name = entry.file_name();
             let name_str = name.to_string_lossy();
@@ -204,7 +206,7 @@ pub(super) fn zip_dir(
                 // runtime (e.g. `save/`) survive the round-trip, then recurse.
                 zw.add_directory(zip_name(root, &p)?, *opts)
                     .map_err(|e| format!("zip add_directory: {e}"))?;
-                walk(root, &p, zw, opts)?;
+                files += walk(root, &p, zw, opts)?;
             } else if p.is_file() {
                 zw.start_file(zip_name(root, &p)?, *opts)
                     .map_err(|e| format!("zip start_file: {e}"))?;
@@ -214,12 +216,31 @@ pub(super) fn zip_dir(
                     std::fs::File::open(&p).map_err(|e| format!("open {}: {e}", p.display()))?;
                 std::io::copy(&mut src, zw)
                     .map_err(|e| format!("zip write {}: {e}", p.display()))?;
+                files += 1;
             }
         }
-        Ok(())
+        Ok(files)
     }
 
-    walk(source_dir, source_dir, &mut zw, &opts)?;
+    let files = walk(source_dir, source_dir, &mut zw, &opts)?;
+    finish_folder_zip(zw, final_dest, files)
+}
+
+fn finish_folder_zip(
+    zw: zip::ZipWriter<fs::File>,
+    final_dest: PathBuf,
+    files: usize,
+) -> Result<PathBuf, String> {
+    if files == 0 {
+        drop(zw);
+        if let Err(error) = fs::remove_file(&final_dest) {
+            eprintln!(
+                "Could not remove empty archive {}: {error}",
+                final_dest.display()
+            );
+        }
+        return Err("NOTHING_TO_PACK".to_string());
+    }
     zw.finish().map_err(|e| format!("zip finish: {e}"))?;
     Ok(final_dest)
 }

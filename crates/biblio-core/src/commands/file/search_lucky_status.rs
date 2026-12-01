@@ -374,10 +374,14 @@ pub async fn file_replace(
         metadata, progress, is_favorite, cover_data, cover_mime_type, staged_cover_path,
     ).await?;
     if let Err(error) = super::delete_move::file_delete(app, existing_file_id).await {
-        created.warning = Some(format!(
+        let cleanup_warning = format!(
             "Imported replacement #{}; remove previous file #{} separately: {}",
             created.id, existing_file_id, error
-        ));
+        );
+        created.warning = Some(match created.warning {
+            Some(source_warning) => format!("{source_warning}\n{cleanup_warning}"),
+            None => cleanup_warning,
+        });
     }
     Ok(created)
 }

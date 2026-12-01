@@ -162,7 +162,9 @@ pub async fn file_create(
         .canonicalize()
         .map_err(|e| format!("Failed to resolve storage path: {}", e))?;
 
-    // Check source is not inside storage_path
+    if storage_canonical.starts_with(&source_canonical) {
+        return Err("SOURCE_CONTAINS_STORAGE".to_string());
+    }
     if source_canonical.starts_with(&storage_canonical) {
         return Err("SOURCE_ALREADY_IN_STORAGE".to_string());
     }
@@ -390,19 +392,33 @@ pub async fn file_create(
         }
     };
 
-    // DB committed. In move mode, remove the original source now that the
-    // import is durably recorded. Best-effort: a failed cleanup leaves a
-    // harmless duplicate at the source, never data loss.
-    if !use_copy {
-        if source_is_dir {
-            let _ = fs::remove_dir_all(&source_canonical);
+    // Dispose of the source only after the catalog commit.
+    let (source_disposed, warning) = if use_copy {
+        (false, None)
+    } else {
+        let disposal = if source_is_dir {
+            app.trash.put(&source_canonical)
         } else {
-            let _ = fs::remove_file(&source_canonical);
+            fs::remove_file(&source_canonical).map_err(|error| error.to_string())
+        };
+        match disposal {
+            Ok(()) => (true, None),
+            Err(error) => (
+                false,
+                Some(format!(
+                    "The source stayed at {}: {error}",
+                    source_path.display()
+                )),
+            ),
         }
-    }
+    };
 
     if let Some(path) = staged_cover_path { app.covers.take(&path); }
-    Ok(FileCreateResponse { id: file_id, warning: None })
+    Ok(FileCreateResponse {
+        id: file_id,
+        source_disposed,
+        warning,
+    })
 }
 
 /// Rename a file on disk to match current metadata, updating DB atomically.
@@ -501,6 +517,7 @@ pub async fn rename_file_to_match_metadata(
 #[derive(Serialize)]
 pub struct FileCreateResponse {
     pub id: i64,
+    pub source_disposed: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub warning: Option<String>,
 }
@@ -607,4 +624,240 @@ pub(super) async fn move_file_to_category_folder(
     let cat_id = new_category_id.ok_or_else(|| "CATEGORY_REQUIRED".to_string())?;
     relocate_file_to_category_folder(pool, file_id, &current_path, cat_id).await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        commands::{category::category_get, test_helpers::Profile},
+        schema::{COMIC, GALGAME, NOVEL},
+    };
+    use std::{io::Read, path::Path};
+
+    async fn import(
+        profile: &Profile,
+        source: &Path,
+        category_id: i64,
+    ) -> Result<FileCreateResponse, String> {
+        file_create(
+            profile.app.clone(),
+            source.to_str().unwrap().into(),
+            "Imported work".into(),
+            Some(category_id),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+    }
+
+    async fn stored_path(profile: &Profile, created: &FileCreateResponse) -> String {
+        file_get(profile.app.clone(), created.id)
+            .await
+            .unwrap()
+            .path
+    }
+
+    async fn assert_nothing_imported(profile: &Profile, category_id: i64) {
+        let listing = super::super::listing::file_list(
+            profile.app.clone(),
+            Some(category_id),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(listing.total, 0);
+        let category = category_get(profile.app.clone(), category_id)
+            .await
+            .unwrap();
+        let folder = profile.storage.join(category.folder_name.unwrap());
+        assert!(fs::read_dir(folder).unwrap().next().is_none());
+        assert!(profile.trash.put_paths().is_empty());
+    }
+
+    #[tokio::test]
+    async fn import_refuses_a_source_that_contains_the_storage_folder() {
+        let profile = Profile::new().await;
+        let category = profile.category(COMIC).await;
+        let source = profile.storage.parent().unwrap();
+        let image = source.join("page.png");
+        fs::write(&image, b"page").unwrap();
+
+        for path in [source, profile.storage.as_path()] {
+            let result = import(&profile, path, category).await;
+            assert_eq!(result.err().as_deref(), Some("SOURCE_CONTAINS_STORAGE"));
+        }
+        assert_eq!(fs::read(image).unwrap(), b"page");
+        assert_nothing_imported(&profile, category).await;
+    }
+
+    #[tokio::test]
+    async fn move_import_removes_a_file_source_after_commit() {
+        let profile = Profile::new().await;
+        let category = profile.category(NOVEL).await;
+        let source = profile.sources.join("book.txt");
+        fs::write(&source, b"chapter one").unwrap();
+
+        sqlx::raw_sql(
+            "CREATE TABLE import_guard (
+                file_id INTEGER REFERENCES files(id) DEFERRABLE INITIALLY DEFERRED
+             );
+             CREATE TRIGGER reject_import AFTER INSERT ON files
+             BEGIN INSERT INTO import_guard VALUES (-1); END;",
+        )
+        .execute(&profile.app.pool)
+        .await
+        .unwrap();
+        assert!(import(&profile, &source, category).await.is_err());
+        assert_eq!(fs::read(&source).unwrap(), b"chapter one");
+        assert_nothing_imported(&profile, category).await;
+        sqlx::query("DROP TRIGGER reject_import")
+            .execute(&profile.app.pool)
+            .await
+            .unwrap();
+
+        let created = import(&profile, &source, category).await.unwrap();
+        assert!(created.source_disposed);
+        assert!(created.warning.is_none());
+        assert!(!source.exists());
+        assert!(profile.trash.put_paths().is_empty());
+        assert_eq!(
+            fs::read(stored_path(&profile, &created).await).unwrap(),
+            b"chapter one"
+        );
+    }
+
+    #[tokio::test]
+    async fn move_import_sends_a_folder_source_to_trash_whole() {
+        let profile = Profile::new().await;
+        let category = profile.category(COMIC).await;
+        let source = profile.sources.join("comic");
+        fs::create_dir_all(source.join("pages")).unwrap();
+        fs::write(source.join("pages/page.png"), b"page").unwrap();
+        fs::write(source.join("notes.txt"), b"not a page").unwrap();
+        let canonical_source = source.canonicalize().unwrap();
+
+        let created = import(&profile, &source, category).await.unwrap();
+        assert!(created.source_disposed);
+        assert!(created.warning.is_none());
+        assert!(!source.exists());
+        assert_eq!(profile.trash.put_paths(), [canonical_source]);
+        let archive = fs::File::open(stored_path(&profile, &created).await).unwrap();
+        let mut archive = zip::ZipArchive::new(archive).unwrap();
+        assert_eq!(archive.len(), 1);
+        let mut page = Vec::new();
+        archive
+            .by_name("pages/page.png")
+            .unwrap()
+            .read_to_end(&mut page)
+            .unwrap();
+        assert_eq!(page, b"page");
+    }
+
+    #[tokio::test]
+    async fn copy_import_keeps_file_and_folder_sources() {
+        let profile = Profile::new().await;
+        profile.set_import_mode("copy").await;
+        let novel = profile.category(NOVEL).await;
+        let source_file = profile.sources.join("book.txt");
+        fs::write(&source_file, b"chapter one").unwrap();
+
+        let created = import(&profile, &source_file, novel).await.unwrap();
+        assert!(!created.source_disposed);
+        assert!(created.warning.is_none());
+        assert_eq!(fs::read(&source_file).unwrap(), b"chapter one");
+        assert_eq!(
+            fs::read(stored_path(&profile, &created).await).unwrap(),
+            b"chapter one"
+        );
+
+        for (schema, name) in [(COMIC, "page.png"), (GALGAME, "game.dat")] {
+            let category = profile.category(schema).await;
+            let source = profile.sources.join(schema);
+            fs::create_dir(&source).unwrap();
+            fs::write(source.join(name), b"").unwrap();
+
+            let created = import(&profile, &source, category).await.unwrap();
+            assert!(!created.source_disposed);
+            assert!(created.warning.is_none());
+            assert!(source.join(name).is_file());
+            let archive = fs::File::open(stored_path(&profile, &created).await).unwrap();
+            let mut archive = zip::ZipArchive::new(archive).unwrap();
+            assert_eq!(archive.by_name(name).unwrap().size(), 0);
+        }
+        assert!(profile.trash.put_paths().is_empty());
+    }
+
+    #[tokio::test]
+    async fn trash_failure_keeps_the_source_and_warns() {
+        let profile = Profile::with_failing_trash().await;
+        let category = profile.category(GALGAME).await;
+        let source = profile.sources.join("game");
+        fs::create_dir(&source).unwrap();
+        fs::write(source.join("game.dat"), b"game").unwrap();
+        fs::write(source.join(".notes"), b"notes").unwrap();
+
+        let created = import(&profile, &source, category).await.unwrap();
+        assert!(!created.source_disposed);
+        assert_eq!(
+            created.warning.unwrap(),
+            format!(
+                "The source stayed at {}: Trash is unavailable",
+                source.display()
+            )
+        );
+        assert_eq!(fs::read(source.join("game.dat")).unwrap(), b"game");
+        assert_eq!(fs::read(source.join(".notes")).unwrap(), b"notes");
+        let record = file_get(profile.app.clone(), created.id).await.unwrap();
+        let archive = fs::File::open(record.path).unwrap();
+        let mut archive = zip::ZipArchive::new(archive).unwrap();
+        let mut bytes = Vec::new();
+        archive
+            .by_name("game.dat")
+            .unwrap()
+            .read_to_end(&mut bytes)
+            .unwrap();
+        assert_eq!(bytes, b"game");
+    }
+
+    #[tokio::test]
+    async fn folder_with_nothing_to_pack_is_refused() {
+        let profile = Profile::new().await;
+        let category = profile.category(COMIC).await;
+        let source = profile.sources.join("comic");
+        fs::create_dir(&source).unwrap();
+        fs::write(source.join("notes.txt"), b"notes").unwrap();
+
+        let result = import(&profile, &source, category).await;
+        assert_eq!(result.err().as_deref(), Some("NOTHING_TO_PACK"));
+        assert_eq!(fs::read(source.join("notes.txt")).unwrap(), b"notes");
+        assert_nothing_imported(&profile, category).await;
+    }
+
+    #[tokio::test]
+    async fn folder_with_only_empty_directories_is_refused() {
+        let profile = Profile::new().await;
+        let category = profile.category(GALGAME).await;
+        let source = profile.sources.join("game");
+        let empty = source.join("saves/slot");
+        fs::create_dir_all(&empty).unwrap();
+
+        let result = import(&profile, &source, category).await;
+        assert_eq!(result.err().as_deref(), Some("NOTHING_TO_PACK"));
+        assert!(empty.is_dir());
+        assert_nothing_imported(&profile, category).await;
+    }
 }
