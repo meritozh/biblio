@@ -432,6 +432,7 @@ dependencies = [
  "pangocairo",
  "rfd",
  "serde_json",
+ "sqlx",
  "tempfile",
  "tokio",
  "tokio-util",

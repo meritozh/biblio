@@ -7,6 +7,9 @@ use std::{
     time::Duration,
 };
 
+#[path = "desktop/destructive_actions.rs"]
+mod destructive_actions;
+
 const WAIT: Duration = Duration::from_secs(5);
 
 /// Writes to the profile at `config` straight through the catalogue, before
@@ -234,7 +237,7 @@ fn compact_navigation_preserves_search_and_reaches_settings() -> Result<(), Stri
 }
 
 #[test]
-fn file_menu_asks_before_deleting() -> Result<(), String> {
+fn delete_confirm_names_the_file() -> Result<(), String> {
     use nsh_testing::DialogAnswer;
     let dir = tempfile::tempdir().unwrap();
     let storage = dir.path().join("books");
@@ -275,13 +278,10 @@ fn file_menu_asks_before_deleting() -> Result<(), String> {
     app.wait_for("label:Save file")?;
     // Confirming deletes it and returns to the (now empty) category.
     app.on_dialog(|d| {
-        assert!(
-            d.title
-                .as_deref()
-                .unwrap_or_default()
-                .contains("Winter ledger"),
-            "the alert names the file"
-        );
+        assert_eq!(d.title.as_deref(), Some("Delete “Winter ledger.txt”?"));
+        let detail = d.message.as_deref().unwrap();
+        assert!(detail.contains("storage folder"));
+        assert!(detail.contains("Library records and reading positions"));
         DialogAnswer::Press("Delete".into())
     });
     app.press("label:More actions")?;

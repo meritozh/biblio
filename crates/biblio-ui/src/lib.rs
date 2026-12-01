@@ -1,6 +1,7 @@
 mod admin;
 mod app;
 mod catalog;
+mod consequences;
 mod detail;
 mod filters;
 mod imports;

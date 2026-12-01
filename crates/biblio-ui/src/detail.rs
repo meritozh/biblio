@@ -1,12 +1,14 @@
 //! One file: its slip, the commands about it, and its form.
 use crate::{
     app::{App, Page},
+    consequences::{self, Item, Plan, Scope, Stored},
     ui::*,
 };
 use biblio_core::commands::{
     self as api, author, cache, cover as artwork, file, metadata, remote, tag,
 };
 use nsh_core::prelude::*;
+use std::{path::Path, rc::Rc};
 
 async fn cover_uri(db: biblio_core::Library, id: i64) -> Result<Option<String>, String> {
     match artwork::cover_get(db, id).await {
@@ -164,14 +166,15 @@ fn choose_cover(app: App, id: i64) {
 /// Every command about the file that is not part of its form.
 fn actions(app: App, file: &api::FileWithDetails) -> impl IntoElement {
     let id = file.id;
-    let name = file.display_name.clone();
     let path = file.path.clone();
-    let local = file
-        .local_cache_path
-        .clone()
-        .or_else(|| (file.storage_kind.as_deref() != Some("remote")).then(|| file.path.clone()));
-    let remote_file = file.storage_kind.as_deref() == Some("remote");
-    let cached = file.local_cache_path.is_some();
+    let item = Item::from(file);
+    let stored = item.stored;
+    let local = match stored {
+        Stored::Remote { cached: true } => file.local_cache_path.clone(),
+        Stored::Remote { cached: false } => None,
+        Stored::Local | Stored::External => Some(file.path.clone()),
+    };
+    let scope = Rc::new(Scope::new(vec![item]));
     let mut m = menu(trigger("More actions", Some(Icon::More), false, false))
         .align(Align::End)
         .child(menu_item("Copy path", Some(Icon::Copy), move || {
@@ -198,58 +201,56 @@ fn actions(app: App, file: &api::FileWithDetails) -> impl IntoElement {
             )
         }))
         .child(menu_separator());
-    if remote_file {
-        m = m.child(menu_item("Download", Some(Icon::Download), move || {
-            app.job(
-                remote::file_download_from_remote(app.db(), vec![id]),
-                |_| {},
-            )
-        }));
-        if cached {
-            m = m.child(menu_item(
-                "Clear cached file",
-                Some(Icon::Trash),
-                move || {
-                    ask(
-                        "Clear the cached copy?",
-                        "The remote copy stays; open the file again to download it.",
-                        "Clear cached file",
-                        false,
-                        move || app.save(cache::cache_clear(app.db(), id)),
-                    )
-                },
-            ));
+    let action_scope = scope.clone();
+    m = match stored {
+        Stored::Remote { cached: false } => {
+            m.child(menu_item("Download", Some(Icon::Download), move || {
+                if let Plan::Act { ids, .. } = consequences::download(&action_scope) {
+                    app.job(remote::file_download_from_remote(app.db(), ids), |_| {});
+                }
+            }))
         }
-    } else {
-        m = m.child(menu_item(
+        Stored::Remote { cached: true } => m.child(menu_item(
+            "Clear cached file",
+            Some(Icon::Trash),
+            move || {
+                if let Plan::Ask(confirmation, ids) = consequences::clear_cache(&action_scope) {
+                    consequences::ask(confirmation, move || {
+                        app.save(cache::cache_clear(app.db(), ids[0]));
+                    });
+                }
+            },
+        )),
+        Stored::Local => m.child(menu_item(
             "Move to Baidu Netdisk",
             Some(Icon::Upload),
             move || {
-                ask(
-                    "Move this file to Baidu Netdisk?",
-                    "It is encrypted on this computer, uploaded, and removed from local storage.",
-                    "Move to Baidu Netdisk",
-                    false,
-                    move || app.job(remote::file_upload_to_remote(app.db(), vec![id]), |_| {}),
-                )
+                if let Plan::Ask(confirmation, ids) = consequences::upload(&action_scope) {
+                    consequences::ask(confirmation, move || {
+                        app.job(remote::file_upload_to_remote(app.db(), ids), |_| {});
+                    });
+                }
             },
-        ));
-    }
-    m.child(menu_separator())
-        .child(menu_danger("Delete file and library record", Icon::Trash, move || {
-            ask(
-                format!("Delete “{name}”?"),
-                "The file is removed from storage, including any remote copy, and its library record is deleted. This cannot be undone.",
-                "Delete",
-                true,
-                move || {
-                    app.job(file::delete_move::file_delete(app.db(), id), move |_| {
-                        app.page.set(Page::Library);
-                        app.refresh();
-                    })
-                },
-            )
-        }))
+        )),
+        Stored::External => m,
+    };
+    m.child(menu_separator()).child(menu_danger(
+        "Delete file and library record",
+        Icon::Trash,
+        move || {
+            if let Plan::Ask(confirmation, ids) = consequences::delete(&scope) {
+                consequences::ask(confirmation, move || {
+                    app.job(
+                        file::delete_move::file_delete(app.db(), ids[0]),
+                        move |_| {
+                            app.page.set(Page::Library);
+                            app.refresh();
+                        },
+                    );
+                });
+            }
+        },
+    ))
 }
 
 fn file_page(app: App, file: &api::FileWithDetails) -> AnyElement {
@@ -336,6 +337,9 @@ fn form(app: App, file: &api::FileWithDetails) -> View {
     let progress = signal(file.progress.clone().unwrap_or_default());
     let cat = signal(file.category_id);
     let original = file.category_id;
+    let managed = file.in_storage && file.storage_kind.as_deref() != Some("remote");
+    let path = file.path.clone();
+    let original_name = file.display_name.clone();
     let mut body = view()
         .gap_4()
         .flex_1()
@@ -354,13 +358,36 @@ fn form(app: App, file: &api::FileWithDetails) -> View {
                         .child(category_picker(app, cat)),
                 )
                 .child(primary("Save file", move || {
-                    app.save(file::update_favorite::file_update(
-                        app.db(),
-                        id,
-                        Some(name.get_untracked()),
-                        cat.get_untracked().filter(|v| Some(*v) != original),
-                        Some(progress.get_untracked()),
-                    ))
+                    let category = cat.get_untracked().filter(|id| Some(*id) != original);
+                    let name = name.get_untracked();
+                    let progress = progress.get_untracked();
+                    let save = move || {
+                        app.save(file::update_favorite::file_update(
+                            app.db(),
+                            id,
+                            Some(name),
+                            category,
+                            Some(progress),
+                        ));
+                    };
+                    if let Some(category) = category.filter(|_| managed) {
+                        let title = original_name.clone();
+                        app.job(
+                            category_move(app.db(), path.clone(), category),
+                            move |destination| {
+                                if let Some(destination) = destination {
+                                    consequences::ask(
+                                        consequences::move_category(&title, &destination),
+                                        save,
+                                    );
+                                } else {
+                                    save();
+                                }
+                            },
+                        );
+                    } else {
+                        save();
+                    }
                 })),
         );
     for (kind, is_tag) in [("Tags", true), ("Authors", false)] {
@@ -494,6 +521,33 @@ fn form(app: App, file: &api::FileWithDetails) -> View {
         ),
     );
     body.child(meta)
+}
+
+/// Returns the name of the category if saving would move the stored file.
+async fn category_move(
+    db: biblio_core::Library,
+    path: String,
+    category: i64,
+) -> Result<Option<String>, String> {
+    let category = api::category::category_get(db.clone(), category).await?;
+    let storage = api::settings::storage_get_path(db)
+        .await?
+        .filter(|path| !path.is_empty())
+        .ok_or("STORAGE_PATH_NOT_CONFIGURED")?;
+    let storage = Path::new(&storage);
+    let canonical_storage = storage
+        .canonicalize()
+        .map_err(|error| format!("Failed to resolve storage path: {error}"))?;
+    let folder = category
+        .folder_name
+        .unwrap_or_else(|| api::validation::sanitize_folder_name(&category.name));
+    let target = canonical_storage.join(folder);
+    let source = Path::new(&path);
+    let source = match source.strip_prefix(storage) {
+        Ok(relative) => canonical_storage.join(relative),
+        Err(_) => source.to_path_buf(),
+    };
+    Ok((source.parent() != Some(target.as_path())).then_some(category.name))
 }
 
 fn metadata_field(app: App, id: i64, key: String, initial: String, ty: String) -> AnyElement {

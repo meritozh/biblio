@@ -1,6 +1,10 @@
 //! Selection mode: a tick on each file and a bar of bulk commands.
-use crate::{app::App, ui::*};
-use biblio_core::commands::{author, cache, remote, tag};
+use crate::{
+    app::App,
+    consequences::{self, Item, Plan, Scope},
+    ui::*,
+};
+use biblio_core::commands::{author, cache, file::listing::file_list_by_ids, remote, tag};
 use nsh_core::prelude::*;
 use std::collections::BTreeSet;
 
@@ -51,39 +55,73 @@ impl Selection {
                     self.ids
                         .with_untracked(|s| s.iter().copied().collect::<Vec<_>>())
                 };
-                let count = move || self.ids.with_untracked(BTreeSet::len);
-                let more = menu(trigger("More selection commands", Some(Icon::More), false, false))
-                    .child(menu_item("Upload to Baidu Netdisk", Some(Icon::Upload), move || {
-                        let n = count();
-                        ask(
-                            format!("Upload {n} files to Baidu Netdisk?"),
-                            "Each file is encrypted on this computer, uploaded, and then removed from local storage.",
-                            "Upload",
-                            false,
-                            move || app.job(remote::file_upload_to_remote(app.db(), ids()), |_| {}),
-                        )
-                    }))
-                    .child(menu_item("Clear cached copies", Some(Icon::Trash), move || {
-                        let n = count();
-                        ask(
-                            format!("Clear cached copies of {n} files?"),
-                            "Remote files keep their remote copy; only the local cache is removed.",
-                            "Clear caches",
-                            false,
-                            move || clear_caches(app, ids()),
-                        )
-                    }))
-                    .child(menu_separator())
-                    .child(menu_danger("Delete selected files", Icon::Trash, move || {
-                        let n = count();
-                        ask(
-                            format!("Delete {n} files and their library records?"),
-                            "The files are removed from storage, including remote copies. This cannot be undone.",
-                            "Delete",
-                            true,
-                            move || app.job(remote::file_delete_via_worker(app.db(), ids()), |_| {}),
-                        )
-                    }));
+                let more = menu(trigger(
+                    "More selection commands",
+                    Some(Icon::More),
+                    false,
+                    false,
+                ))
+                .child(menu_item(
+                    "Upload to Baidu Netdisk",
+                    Some(Icon::Upload),
+                    move || {
+                        with_scope(app, ids(), move |scope| {
+                            match consequences::upload(&scope) {
+                                Plan::Ask(confirmation, ids) => {
+                                    consequences::ask(confirmation, move || {
+                                        app.job(
+                                            remote::file_upload_to_remote(app.db(), ids),
+                                            |_| {},
+                                        );
+                                    })
+                                }
+                                Plan::Nothing(message) => app.message.set(message),
+                                Plan::Act { .. } => unreachable!("upload requires confirmation"),
+                            }
+                        });
+                    },
+                ))
+                .child(menu_item(
+                    "Clear cached copies",
+                    Some(Icon::Trash),
+                    move || {
+                        with_scope(app, ids(), move |scope| {
+                            match consequences::clear_cache(&scope) {
+                                Plan::Ask(confirmation, ids) => {
+                                    consequences::ask(confirmation, move || {
+                                        clear_caches(app, ids);
+                                    })
+                                }
+                                Plan::Nothing(message) => app.message.set(message),
+                                Plan::Act { .. } => {
+                                    unreachable!("clearing caches requires confirmation")
+                                }
+                            }
+                        });
+                    },
+                ))
+                .child(menu_separator())
+                .child(menu_danger(
+                    "Delete selected files",
+                    Icon::Trash,
+                    move || {
+                        with_scope(app, ids(), move |scope| {
+                            match consequences::delete(&scope) {
+                                Plan::Ask(confirmation, ids) => {
+                                    consequences::ask(confirmation, move || {
+                                        app.job(
+                                            remote::file_delete_via_worker(app.db(), ids),
+                                            |_| {},
+                                        );
+                                    })
+                                }
+                                Plan::Act { .. } | Plan::Nothing(_) => {
+                                    unreachable!("delete always asks")
+                                }
+                            }
+                        });
+                    },
+                ));
                 wrap()
                     .gap_2()
                     .px_3()
@@ -110,7 +148,27 @@ impl Selection {
                         Variant::Ghost,
                         ButtonSize::Sm,
                         Some(Icon::Download),
-                        move || app.job(remote::file_download_from_remote(app.db(), ids()), |_| {}),
+                        move || {
+                            with_scope(app, ids(), move |scope| {
+                                let Plan::Act { ids, note } = consequences::download(&scope) else {
+                                    unreachable!("download does not ask");
+                                };
+                                if ids.is_empty() {
+                                    if let Some(note) = note {
+                                        app.message.set(note);
+                                    }
+                                } else {
+                                    app.job(
+                                        remote::file_download_from_remote(app.db(), ids),
+                                        move |_| {
+                                            if let Some(note) = note {
+                                                app.message.set(note);
+                                            }
+                                        },
+                                    );
+                                }
+                            })
+                        },
                     ))
                     .child(more)
             },
@@ -119,23 +177,39 @@ impl Selection {
     }
 }
 
+fn with_scope(app: App, ids: Vec<i64>, action: impl FnOnce(Scope) + 'static) {
+    let db = app.db();
+    app.job(
+        async move {
+            let rows = file_list_by_ids(db, ids).await?;
+            Ok(Scope::new(rows.iter().map(Item::from).collect()))
+        },
+        action,
+    );
+}
+
 fn clear_caches(app: App, selected: Vec<i64>) {
     let db = app.db();
     app.job(
         async move {
-            let rows = biblio_core::commands::file::listing::file_list_by_ids(db.clone(), selected)
-                .await?;
-            let mut count = 0;
+            let rows = file_list_by_ids(db.clone(), selected).await?;
+            let mut cleared = 0;
+            let mut failures = Vec::new();
             for row in rows {
-                if row.local_cache_path.is_some() {
-                    cache::cache_clear(db.clone(), row.id).await?;
-                    count += 1;
+                match cache::cache_clear(db.clone(), row.id).await {
+                    Ok(_) => cleared += 1,
+                    Err(error) => failures.push(format!("{} · {error}", row.display_name)),
                 }
             }
-            Ok(count)
+            Ok((cleared, failures))
         },
-        move |n| {
-            app.message.set(format!("{n} caches cleared"));
+        move |(cleared, failures)| {
+            let mut summary = format!("{cleared} cleared, {} failed", failures.len());
+            if !failures.is_empty() {
+                summary.push_str(". ");
+                summary.push_str(&failures.join(" · "));
+            }
+            app.message.set(summary);
             app.refresh();
         },
     );
