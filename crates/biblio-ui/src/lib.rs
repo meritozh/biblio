@@ -9,6 +9,7 @@ pub mod runtime;
 pub mod settings;
 pub mod shell;
 pub mod store;
+pub mod transfers;
 pub mod ui;
 
 use nsh_base::theme;

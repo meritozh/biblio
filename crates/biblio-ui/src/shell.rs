@@ -28,6 +28,7 @@ pub fn shell() -> impl IntoElement {
     let state = AppState::new();
     provide_context(state);
     crate::model::file_store::provide_file_store();
+    crate::transfers::provide_transfers();
     state.load_schemas();
     state.load_categories();
     view()

@@ -112,6 +112,13 @@ pub fn listen(name: &'static str, f: impl Fn(&Value) + 'static) {
     });
 }
 
+/// Delivers a core event to the listeners as if a worker had emitted it.
+/// For headless tests; call it on the engine thread.
+#[doc(hidden)]
+pub fn emit_for_test(name: &str, payload: &Value) {
+    dispatch(name, payload);
+}
+
 fn dispatch(name: &str, payload: &Value) {
     let matching: Vec<Listener> = LISTENERS.with_borrow(|l| {
         l.all
