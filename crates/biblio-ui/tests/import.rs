@@ -180,7 +180,20 @@ fn page(seeded: Seeded) -> View {
     let catalog = signal(String::from("loading"));
     let refresh = move || {
         backend.run(
-            move |lib| file_list(lib, Some(novel), None, None, None, None, None, None, None),
+            move |lib| {
+                file_list(
+                    lib,
+                    Some(novel),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+            },
             move |r| {
                 let mut names: Vec<String> = r
                     .files

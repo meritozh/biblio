@@ -11,9 +11,7 @@
 use super::filters::{Condition, apply_conditions, parse_conditions, serialize_conditions};
 use super::types::{FileEntry, SortKey};
 use crate::runtime::{Backend, listen};
-use biblio_core::commands::file::{
-    listing::file_list, search_lucky_status::file_lucky, search_lucky_status::file_search,
-};
+use biblio_core::commands::file::{listing::file_list, search_lucky_status::file_lucky};
 use nsh_core::prelude::*;
 use std::collections::HashMap;
 use std::future::Future;
@@ -422,7 +420,7 @@ where
 #[derive(Clone, PartialEq, Debug, Default)]
 pub struct FetchFilesParams {
     pub category_id: Option<i64>,
-    /// Free text; non-empty after trimming routes through `file_search`.
+    /// Free text for `file_list`; blank means a plain list.
     pub query: Option<String>,
     pub sort_by: Option<SortKey>,
     pub sort_desc: Option<bool>,
@@ -431,8 +429,8 @@ pub struct FetchFilesParams {
     pub offset: Option<i32>,
 }
 
-/// `fetchFiles`: one page of files through `file_search` (with a query) or
-/// `file_list`. A failure is logged and reads as an empty page, as in
+/// `fetchFiles`: one page of files through `file_list`, with the free-text
+/// query when there is one. A failure is logged and reads as an empty page, as in
 /// v0.10.0, so the future never fails.
 pub fn fetch_files(
     backend: Backend,
@@ -446,38 +444,19 @@ pub fn fetch_files(
         .map(str::to_owned);
     let conditions = serialize_conditions(&params.conditions);
     let sort_by = params.sort_by.as_ref().map(SortKey::as_string);
-    let request = backend.call(move |lib| async move {
-        match query {
-            Some(query) => {
-                file_search(
-                    lib,
-                    query,
-                    params.category_id,
-                    None,
-                    None,
-                    sort_by,
-                    params.sort_desc,
-                    conditions,
-                    params.limit,
-                    params.offset,
-                )
-                .await
-            }
-            None => {
-                file_list(
-                    lib,
-                    params.category_id,
-                    None,
-                    None,
-                    sort_by,
-                    params.sort_desc,
-                    conditions,
-                    params.limit,
-                    params.offset,
-                )
-                .await
-            }
-        }
+    let request = backend.call(move |lib| {
+        file_list(
+            lib,
+            params.category_id,
+            None,
+            None,
+            sort_by,
+            params.sort_desc,
+            conditions,
+            query,
+            params.limit,
+            params.offset,
+        )
     });
     async move {
         match request.await {

@@ -4,8 +4,17 @@ use super::*;
 /// indexed term to match.
 const TRIGRAM_MIN_CHARS: usize = 3;
 
+/// Latin tokens shorter than this stay exact-only — edit-distance expansion
+/// on 3-char words is too noisy (almost every neighbor hits something).
+const FUZZY_MIN_CHARS: usize = 4;
+
+/// Cap fuzzy expansions per token so a long typo doesn't explode the MATCH
+/// expression into hundreds of OR clauses.
+const FUZZY_VARIANT_CAP: usize = 16;
+
 /// What kind of SQL filter to apply for a typed search query. Returned by
-/// [`prepare_search_filter`] so `file_search` can pick the matching SQL.
+/// [`prepare_search_filter`] so `file_list` / `file_lucky` can pick the
+/// matching SQL.
 pub(super) enum SearchFilter {
     /// Use FTS5 `MATCH` with the given expression. Fast, ranked.
     Fts(String),
@@ -21,12 +30,16 @@ pub(super) enum SearchFilter {
 /// Strategy:
 ///   1. Replace every FTS5 operator character (`"'`:()-+*^`) with a space
 ///      so we never accidentally parse a user's punctuation as syntax.
-///   2. Split on whitespace; if the longest remaining token is < 3 chars,
-///      fall back to `LIKE '%q%'` against the trimmed raw query — trigram
-///      indexes 3-character windows and returns nothing for shorter input.
-///   3. Otherwise quote each token and AND them together. The trigram
-///      tokenizer matches substrings inside indexed text, so we don't need
-///      a `*` prefix marker.
+///   2. Split on whitespace; if no remaining token is ≥ 3 chars, fall back
+///      to `LIKE '%q%'` against the trimmed raw query — trigram indexes
+///      3-character windows and returns nothing for shorter input.
+///   3. Otherwise quote each ≥3-char token and AND them together. The
+///      trigram tokenizer matches substrings inside indexed text, so we
+///      don't need a `*` prefix marker.
+///   4. For Latin alphanumeric tokens ≥ 4 chars, OR in edit-distance-1
+///      variants (single deletion + adjacent transposition) so typos like
+///      `kafaka` still hit `kafka`. CJK stays exact — a wrong character is
+///      a different word, not a typo in the Latin sense.
 ///
 /// Returns None if the query has no usable content (all whitespace, all
 /// punctuation, etc.) — callers should treat that as "no filter" rather
@@ -53,8 +66,9 @@ pub(super) fn prepare_search_filter(raw: &str) -> Option<SearchFilter> {
     // token can never MATCH and — ANDed with the rest — would zero out the
     // whole query (e.g. "JP 火影忍者" returned nothing). Keep only tokens long
     // enough for the index; drop the shorter ones from the FTS expression.
-    let fts_terms: Vec<&&str> = terms
+    let fts_terms: Vec<&str> = terms
         .iter()
+        .copied()
         .filter(|t| t.chars().count() >= TRIGRAM_MIN_CHARS)
         .collect();
 
@@ -73,18 +87,84 @@ pub(super) fn prepare_search_filter(raw: &str) -> Option<SearchFilter> {
         return Some(SearchFilter::Like(format!("%{}%", pattern)));
     }
 
-    // Quote each term so spaces, slashes, and other token-internal
-    // punctuation are searched literally rather than parsed as FTS5
-    // syntax. Trigram needs the entire term as a contiguous substring.
-    let quoted: Vec<String> = fts_terms.iter().map(|t| format!("\"{}\"", t)).collect();
-    Some(SearchFilter::Fts(quoted.join(" ")))
+    // Each token becomes either `"exact"` or `("exact" OR "fuzzy" …)`.
+    // FTS5 requires an explicit AND next to parenthesized OR groups.
+    let clauses: Vec<String> = fts_terms.iter().map(|t| fts_clause_for_term(t)).collect();
+    Some(SearchFilter::Fts(clauses.join(" AND ")))
 }
 
+fn quote_fts_term(term: &str) -> String {
+    format!("\"{}\"", term)
+}
+
+/// Latin alphanumeric tokens are eligible for typo expansion. Everything
+/// else (CJK, punctuation leftovers, short words) stays exact-only.
+fn is_fuzzy_eligible(term: &str) -> bool {
+    let len = term.chars().count();
+    len >= FUZZY_MIN_CHARS && term.chars().all(|c| c.is_ascii_alphanumeric())
+}
+
+/// Build the MATCH clause for one token, optionally OR-ing edit-distance-1
+/// neighbors for Latin typos.
+fn fts_clause_for_term(term: &str) -> String {
+    let exact = quote_fts_term(term);
+    if !is_fuzzy_eligible(term) {
+        return exact;
+    }
+
+    let variants = edit_distance_1_variants(term);
+    if variants.is_empty() {
+        return exact;
+    }
+
+    let mut parts = Vec::with_capacity(1 + variants.len());
+    parts.push(exact);
+    for variant in variants {
+        parts.push(quote_fts_term(&variant));
+    }
+    format!("({})", parts.join(" OR "))
+}
+
+/// Generate deletion + adjacent-transposition variants. Substitutions and
+/// insertions are skipped: the fan-out is huge and trigram already covers
+/// many near-miss substrings for free.
+fn edit_distance_1_variants(term: &str) -> Vec<String> {
+    let chars: Vec<char> = term.chars().collect();
+    let mut out: Vec<String> = Vec::new();
+
+    for i in 0..chars.len() {
+        let deleted: String = chars
+            .iter()
+            .enumerate()
+            .filter(|(j, _)| *j != i)
+            .map(|(_, c)| *c)
+            .collect();
+        if deleted.chars().count() >= TRIGRAM_MIN_CHARS {
+            out.push(deleted);
+        }
+    }
+
+    for i in 0..chars.len().saturating_sub(1) {
+        let mut swapped = chars.clone();
+        swapped.swap(i, i + 1);
+        out.push(swapped.into_iter().collect());
+    }
+
+    out.sort_unstable();
+    out.dedup();
+    out.retain(|v| v != term);
+    out.truncate(FUZZY_VARIANT_CAP);
+    out
+}
+
+/// Thin alias over [`listing::file_list`] with a required `query`. Kept so
+/// older callers / integration tests keep working; new code should invoke
+/// `file_list` with an optional `query` instead.
 pub async fn file_search(
     app: Library,
     query: String,
     category_id: Option<i64>,
-    _tag_ids: Option<Vec<i64>>,
+    tag_ids: Option<Vec<i64>>,
     _metadata_filters: Option<Vec<MetadataFilter>>,
     sort_by: Option<String>,
     sort_desc: Option<bool>,
@@ -92,112 +172,19 @@ pub async fn file_search(
     limit: Option<i32>,
     offset: Option<i32>,
 ) -> Result<FileListResponse, String> {
-    let pool = app.pool.clone();
-
-    let limit = limit.unwrap_or(50);
-    let offset = offset.unwrap_or(0);
-    // The aliased form is needed because the search query joins `files_fts`
-    // and references columns through `f.`. `field:<key>` adds a metadata
-    // JOIN for custom-schema-field sorting.
-    let sort_desc = sort_desc.unwrap_or(true);
-    let (sort_join, order_by) = match sort_by.as_deref() {
-        Some(s) if s.starts_with("field:") => {
-            match custom_sort_clause(&pool, s, sort_desc, "f").await {
-                Some((join, order)) => (join, order),
-                None => (
-                    String::new(),
-                    order_by_clause(sort_by.as_deref(), sort_desc, "f"),
-                ),
-            }
-        }
-        _ => (
-            String::new(),
-            order_by_clause(sort_by.as_deref(), sort_desc, "f"),
-        ),
-    };
-    let (filter_sql, filter_binds) = build_filter_sql(conditions.as_deref().unwrap_or(&[]), "f");
-
-    // If the user's query sanitizes to nothing, return an empty result set
-    // with total = 0. The frontend routes empty queries to `file_list`, so
-    // this path really only covers the all-punctuation / all-whitespace
-    // edge case.
-    let Some(filter) = prepare_search_filter(&query) else {
-        return Ok(FileListResponse {
-            files: Vec::new(),
-            total: 0,
-        });
-    };
-
-    // Same pattern as file_list: build the WHERE once and share it between
-    // the row query and the count query so `total` matches what's loadable.
-    let mut where_tail = String::new();
-    if let Some(cat_id) = category_id {
-        where_tail.push_str(&format!(" AND f.category_id = {}", cat_id));
-    }
-    where_tail.push_str(&filter_sql);
-
-    let (row_query, count_query, bind_value) = match &filter {
-        SearchFilter::Fts(expr) => (
-            format!(
-                "SELECT f.id, f.path, f.display_name, f.category_id, f.file_status, f.in_storage, f.original_path, f.progress, f.storage_kind, f.remote_provider, f.local_cache_path, f.is_favorite, f.created_at, f.updated_at \
-                 FROM files f \
-                 JOIN files_fts ON files_fts.rowid = f.id{} \
-                 WHERE files_fts MATCH ?{} \
-                 {} LIMIT {} OFFSET {}",
-                sort_join, where_tail, order_by, limit, offset
-            ),
-            format!(
-                "SELECT COUNT(*) FROM files f \
-                 JOIN files_fts ON files_fts.rowid = f.id \
-                 WHERE files_fts MATCH ?{}",
-                where_tail
-            ),
-            expr.clone(),
-        ),
-        SearchFilter::Like(pattern) => (
-            format!(
-                "SELECT f.id, f.path, f.display_name, f.category_id, f.file_status, f.in_storage, f.original_path, f.progress, f.storage_kind, f.remote_provider, f.local_cache_path, f.is_favorite, f.created_at, f.updated_at \
-                 FROM files f{} \
-                 WHERE (f.display_name LIKE ? ESCAPE '\\' OR f.path LIKE ? ESCAPE '\\'){} \
-                 {} LIMIT {} OFFSET {}",
-                sort_join, where_tail, order_by, limit, offset
-            ),
-            format!(
-                "SELECT COUNT(*) FROM files f \
-                 WHERE (f.display_name LIKE ? ESCAPE '\\' OR f.path LIKE ? ESCAPE '\\'){}",
-                where_tail
-            ),
-            pattern.clone(),
-        ),
-    };
-
-    let mut row_stmt = sqlx::query_as::<_, FileEntry>(&row_query).bind(&bind_value);
-    if matches!(filter, SearchFilter::Like(_)) {
-        row_stmt = row_stmt.bind(&bind_value);
-    }
-    for b in &filter_binds {
-        row_stmt = row_stmt.bind(b);
-    }
-    let files: Vec<FileEntry> = row_stmt.fetch_all(&pool).await.map_err(|e| e.to_string())?;
-
-    let mut count_stmt = sqlx::query_as::<_, (i64,)>(&count_query).bind(&bind_value);
-    if matches!(filter, SearchFilter::Like(_)) {
-        count_stmt = count_stmt.bind(&bind_value);
-    }
-    for b in &filter_binds {
-        count_stmt = count_stmt.bind(b);
-    }
-    let total: (i64,) = count_stmt
-        .fetch_one(&pool)
-        .await
-        .map_err(|e| e.to_string())?;
-
-    let items = hydrate_file_items(&pool, files).await?;
-
-    Ok(FileListResponse {
-        files: items,
-        total: total.0,
-    })
+    super::listing::file_list(
+        app,
+        category_id,
+        tag_ids,
+        None,
+        sort_by,
+        sort_desc,
+        conditions,
+        Some(query),
+        limit,
+        offset,
+    )
+    .await
 }
 
 pub async fn file_lucky(

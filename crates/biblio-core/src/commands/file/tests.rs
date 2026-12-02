@@ -68,6 +68,7 @@ mod filename_tests {
     fn search_filter_single_token_quoted_for_fts() {
         // Trigram tokenizer matches substrings inside indexed text, so the
         // quoted whole-token form is enough — no `*` prefix marker needed.
+        // CJK stays exact (no Latin-style typo expansion).
         assert_eq!(fts_expr("三体老师").as_deref(), Some("\"三体老师\""));
     }
 
@@ -75,16 +76,19 @@ mod filename_tests {
     fn search_filter_multiple_tokens_anded_with_quotes() {
         assert_eq!(
             fts_expr("三体老师 刘慈欣").as_deref(),
-            Some("\"三体老师\" \"刘慈欣\"")
+            Some("\"三体老师\" AND \"刘慈欣\"")
         );
     }
 
     #[test]
     fn search_filter_strips_fts5_operators() {
-        assert_eq!(
-            fts_expr("hello(world):today").as_deref(),
-            Some("\"hello\" \"world\" \"today\"")
-        );
+        let expr = fts_expr("hello(world):today").expect("fts");
+        // Operators become whitespace splits; each Latin token ≥4 chars is
+        // wrapped in a fuzzy OR-group that still includes the exact term.
+        assert!(expr.contains("\"hello\""));
+        assert!(expr.contains("\"world\""));
+        assert!(expr.contains("\"today\""));
+        assert!(expr.contains(" OR "));
     }
 
     #[test]
@@ -108,6 +112,32 @@ mod filename_tests {
         assert!(prepare_search_filter("").is_none());
         assert!(prepare_search_filter("   ").is_none());
         assert!(prepare_search_filter("\"\"()").is_none());
+    }
+
+    #[test]
+    fn search_filter_latin_typo_expands_with_or_group() {
+        let expr = fts_expr("kafaka").expect("fts");
+        // Exact term plus a deletion/transposition neighbor that recovers
+        // the intended spelling (`kafka` via deleting the extra `a`).
+        assert!(expr.starts_with('('));
+        assert!(expr.contains("\"kafaka\""));
+        assert!(expr.contains("\"kafka\""));
+        assert!(expr.contains(" OR "));
+    }
+
+    #[test]
+    fn search_filter_short_latin_stays_exact() {
+        // 3-char Latin is trigram-eligible but below the fuzzy threshold.
+        assert_eq!(fts_expr("cat").as_deref(), Some("\"cat\""));
+    }
+
+    #[test]
+    fn search_filter_fuzzy_tokens_still_and_across_words() {
+        let expr = fts_expr("kafaka murakami").expect("fts");
+        let groups: Vec<&str> = expr.split(") AND (").collect();
+        assert_eq!(groups.len(), 2, "expected two AND-ed OR groups: {expr}");
+        assert!(expr.contains("\"kafaka\""));
+        assert!(expr.contains("\"murakami\""));
     }
 }
 
@@ -293,5 +323,96 @@ mod custom_sort_tests {
         );
         // Not a field sort at all → none.
         assert!(custom_sort_clause(&pool, "name", true, "").await.is_none());
+    }
+}
+
+#[cfg(test)]
+mod unified_list_tests {
+    use super::listing::file_list;
+    use super::search_lucky_status::file_search;
+    use crate::Library;
+
+    async fn library_with(names: &[&str]) -> (tempfile::TempDir, Library) {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = Library::open(dir.path().to_owned(), |_, _| {})
+            .await
+            .unwrap();
+        for (i, name) in names.iter().enumerate() {
+            sqlx::query("INSERT INTO files (path, display_name) VALUES (?, ?)")
+                .bind(format!("novel/{i}.txt"))
+                .bind(name)
+                .execute(&lib.pool)
+                .await
+                .unwrap();
+        }
+        (dir, lib)
+    }
+
+    async fn names(lib: &Library, query: Option<&str>) -> Vec<String> {
+        let mut names: Vec<String> = file_list(
+            lib.clone(),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            query.map(str::to_owned),
+            None,
+            None,
+        )
+        .await
+        .unwrap()
+        .files
+        .into_iter()
+        .map(|f| f.display_name)
+        .collect();
+        names.sort();
+        names
+    }
+
+    #[tokio::test]
+    async fn file_list_takes_an_optional_free_text_query() {
+        let (_dir, lib) = library_with(&[
+            "The Trial by Kafka",
+            "Norwegian Wood",
+            "三体",
+            "Kafka Shore",
+        ])
+        .await;
+        assert_eq!(names(&lib, None).await.len(), 4);
+        assert_eq!(names(&lib, Some("   ")).await.len(), 4);
+        // A query that sanitizes to nothing is an empty page, not everything.
+        assert!(names(&lib, Some("\"()")).await.is_empty());
+        // Typo expansion through the FTS path.
+        assert_eq!(
+            names(&lib, Some("kafaka")).await,
+            ["Kafka Shore", "The Trial by Kafka"]
+        );
+        // Multi-word stays AND-ed across fuzzy groups.
+        assert_eq!(
+            names(&lib, Some("kafaka trail")).await,
+            ["The Trial by Kafka"]
+        );
+        // CJK below the trigram window goes through LIKE, exact.
+        assert_eq!(names(&lib, Some("三体")).await, ["三体"]);
+        assert!(names(&lib, Some("三本")).await.is_empty());
+
+        let alias = file_search(
+            lib.clone(),
+            "norwegain".into(),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(alias.total, 1);
+        assert_eq!(alias.files[0].display_name, "Norwegian Wood");
     }
 }
