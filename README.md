@@ -64,6 +64,7 @@ Prerequisites: Rust (edition 2024).
 BIBLIO_CONFIG_DIR=$TMPDIR/biblio-dev cargo run --locked
 cargo test --locked --workspace
 cargo check --locked --workspace --all-targets
+scripts/bundle-macos.sh release   # ad-hoc signed Biblio.app under target/
 ```
 
 ## Configuration

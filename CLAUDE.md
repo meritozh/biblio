@@ -12,6 +12,7 @@ Biblio organizes local files into category folders with metadata, tags and autho
 | Check before commit | `cargo test --locked --workspace` |
 | Test an existing library upgrade | `cargo test --locked -p biblio-core --lib database::tests::opens_populated_tauri_database_and_preserves_migration_history -- --exact` |
 | Check all targets | `cargo check --locked --workspace --all-targets` |
+| Build a local macOS bundle | `scripts/bundle-macos.sh release` |
 
 ### Layout
 
