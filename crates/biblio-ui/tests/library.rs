@@ -354,3 +354,39 @@ fn a_bulk_upload_shows_in_the_transfer_panel() -> Result<(), String> {
     app.wait_for_within("text:Failed", Duration::from_secs(10))?;
     Ok(())
 }
+
+#[test]
+fn files_picked_with_add_import_into_the_selected_category() -> Result<(), String> {
+    let profile = seed(Seed {
+        storage: true,
+        ..Seed::default()
+    });
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let lib = Library::open(profile.profile.path().to_owned(), |_, _| {})
+                .await
+                .unwrap();
+            category_create(lib, "Novels".into(), None, "novel".into(), None)
+                .await
+                .unwrap();
+        });
+    let source = profile._sources.path().join("Foxtrot.txt");
+    std::fs::write(&source, "A short novel.").unwrap();
+
+    let mut app = start(profile.profile.path());
+    app.wait_for_within("text:— 0 volumes", Duration::from_secs(30))?;
+    app.on_pick_paths(vec![source])?;
+    app.press("label:Add to library")?;
+    app.press("label:Choose files…")?;
+    app.wait_until("the review offers the file", Duration::from_secs(20), |s| {
+        s.shows("Import 1")
+    })?;
+    app.press("text:Import 1")?;
+    // The import reloads the page's list when it completes.
+    app.wait_for_within("text:— 1 volume", Duration::from_secs(20))?;
+    app.wait_for("label:View Foxtrot.txt")?;
+    Ok(())
+}

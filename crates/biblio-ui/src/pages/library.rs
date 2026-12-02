@@ -17,6 +17,7 @@ mod lucky;
 use crate::{
     components::{FileActions, use_file_actions},
     file_list::{Callback, FileListProps, callback, file_list, reader, search_bar},
+    import::{ImportController, ImportProps},
     model::{
         FileEntry, SortKey, ViewMode,
         category_schema::schema_for_category_id,
@@ -325,64 +326,74 @@ pub fn page() -> AnyElement {
     });
 
     let on_import_complete: Rc<dyn Fn()> = Rc::new(move || home.owner.run(|| handle.reload()));
+    let import = ImportController::new(ImportProps {
+        category_id: Rc::new(move || app.selected_category_id.get()),
+        storage_ready: Rc::new(move || home.storage_configured.get() != Some(false)),
+        actions: home.actions,
+        on_import_complete,
+    });
 
-    view()
-        .flex_1()
-        .relative()
-        .child(ui::page_header(
-            Icon::Library,
-            "Library",
-            Some(Box::new(move || {
-                let total = handle.total();
-                format!(
-                    "— {total} {}",
-                    if total == 1 { "volume" } else { "volumes" }
-                )
-                .into()
-            })),
-            Some(header_actions(home).into_element()),
-        ))
-        .child(
+    import
+        .drop_target(
             view()
                 .flex_1()
-                .overflow_hidden()
-                .px_8()
-                .py_6()
-                .child(when(
-                    move || home.storage_configured.get() == Some(false),
-                    move || {
-                        ui::notice(
-                            false,
-                            "Storage path not configured",
-                            "Select a storage folder to start adding files.",
-                            settings_button(app, "Configure"),
+                .relative()
+                .child(ui::page_header(
+                    Icon::Library,
+                    "Library",
+                    Some(Box::new(move || {
+                        let total = handle.total();
+                        format!(
+                            "— {total} {}",
+                            if total == 1 { "volume" } else { "volumes" }
                         )
-                    },
+                        .into()
+                    })),
+                    Some(header_actions(home, import).into_element()),
                 ))
-                .child(when(
-                    move || {
-                        home.storage_configured.get() == Some(true)
-                            && !home.storage_accessible.get()
-                    },
-                    move || {
-                        ui::notice(
-                            true,
-                            "Storage path inaccessible",
-                            "The storage folder cannot be accessed.",
-                            settings_button(app, "Reconfigure"),
-                        )
-                    },
-                ))
-                .child(dynamic(move || {
-                    let shown = body.get();
-                    untracked(move || match shown {
-                        Body::NoCategories => no_categories(app).into_element(),
-                        Body::Loading => ui::loading_state().into_element(),
-                        Body::List => file_list(list_props(home, handle)),
-                    })
-                })),
+                .child(
+                    view()
+                        .flex_1()
+                        .overflow_hidden()
+                        .px_8()
+                        .py_6()
+                        .child(when(
+                            move || home.storage_configured.get() == Some(false),
+                            move || {
+                                ui::notice(
+                                    false,
+                                    "Storage path not configured",
+                                    "Select a storage folder to start adding files.",
+                                    settings_button(app, "Configure"),
+                                )
+                            },
+                        ))
+                        .child(when(
+                            move || {
+                                home.storage_configured.get() == Some(true)
+                                    && !home.storage_accessible.get()
+                            },
+                            move || {
+                                ui::notice(
+                                    true,
+                                    "Storage path inaccessible",
+                                    "The storage folder cannot be accessed.",
+                                    settings_button(app, "Reconfigure"),
+                                )
+                            },
+                        ))
+                        .child(dynamic(move || {
+                            let shown = body.get();
+                            untracked(move || match shown {
+                                Body::NoCategories => no_categories(app).into_element(),
+                                Body::Loading => ui::loading_state().into_element(),
+                                Body::List => file_list(list_props(home, handle)),
+                            })
+                        })),
+                )
+                .child(overlays(home))
+                .child(import.overlays()),
         )
-        .child(overlays(home, on_import_complete))
         .into_element()
 }
 
@@ -395,7 +406,7 @@ enum Body {
 }
 
 /// The search field, Lucky and the import button.
-fn header_actions(home: Home) -> View {
+fn header_actions(home: Home, import: ImportController) -> View {
     let commit = home.debounced_query;
     view()
         .flex_row()
@@ -419,9 +430,7 @@ fn header_actions(home: Home) -> View {
                 .child(icon(Icon::Dices))
                 .child(ui::btn_label("Lucky", BtnSize::Sm)),
         )
-        .child(import_button(move || {
-            home.storage_configured.get() == Some(false)
-        }))
+        .child(import.file_picker_button(move || home.storage_configured.get() == Some(false)))
 }
 
 fn settings_button(app: AppState, label: &'static str) -> impl IntoElement {
@@ -531,9 +540,10 @@ fn list_props(home: Home, handle: ViewHandle) -> FileListProps {
     }
 }
 
-/// `HomeOverlays` without the import pipeline: the transfer panels, the
-/// edit and delete dialogs, Lucky, then the pipeline's seam.
-fn overlays(home: Home, on_import_complete: Rc<dyn Fn()>) -> View {
+/// `HomeOverlays` without the import pipeline, which the page places as
+/// its own last child: the transfer panels, the edit and delete dialogs
+/// and Lucky.
+fn overlays(home: Home) -> View {
     let actions = home.actions;
     view()
         .child(transfer_panels())
@@ -547,7 +557,6 @@ fn overlays(home: Home, on_import_complete: Rc<dyn Fn()>) -> View {
             on_file_delete: callback(move |file| actions.delete_file(file)),
             remote_enabled: reader(move || home.remote_enabled.get()),
         }))
-        .child(import_overlays(on_import_complete))
 }
 
 /// Re-seeds sort, conditions and view mode from the selected category's
@@ -691,23 +700,4 @@ fn follow_storage(home: Home) {
             untracked(|| home.check_storage_path());
         }
     });
-}
-
-/// The import pipeline's Add button: v0.10.0 rendered `<FilePicker
-/// onFilesSelected schemaSlug disabled={storagePathConfigured === false}>`
-/// here, at the end of the header actions. The import module plugs in
-/// here; `disabled` is that flag (tracked).
-fn import_button(disabled: impl Fn() -> bool + 'static) -> AnyElement {
-    let _ = disabled;
-    view().into_element()
-}
-
-/// The import pipeline's overlays: v0.10.0 rendered `ProcessingPipeline`
-/// (with its minimized pill) at the end of `HomeOverlays` and the "Drop
-/// files to import" overlay over the page. The import module plugs in
-/// here; `on_import_complete` reloads the library view (v0.10.0's
-/// `onImportComplete` → `reload()`).
-fn import_overlays(on_import_complete: Rc<dyn Fn()>) -> AnyElement {
-    let _ = on_import_complete;
-    view().into_element()
 }
