@@ -20,6 +20,8 @@ const KIND: Kind = Kind {
     create_title: "Create Tag",
     placeholder: "Tag name",
     empty_message: "No tags yet.",
+    search_placeholder: "Search tags…",
+    search_label: "Search tags",
     delete_title: "Delete Tag",
     delete_description: |name| {
         format!(
@@ -28,9 +30,9 @@ const KIND: Kind = Kind {
         )
     },
     selectable: true,
-    list: |lib, limit, offset| -> CoreFuture<Vec<Row>> {
+    list: |lib, limit, offset, query| -> CoreFuture<Vec<Row>> {
         Box::pin(async move {
-            let page = tag_list(lib, Some(true), Some(limit), Some(offset), None).await?;
+            let page = tag_list(lib, Some(true), Some(limit), Some(offset), query).await?;
             Ok(page
                 .tags
                 .into_iter()
@@ -42,7 +44,7 @@ const KIND: Kind = Kind {
                 .collect())
         })
     },
-    count: |lib| Box::pin(tag_count(lib, None)),
+    count: |lib, query| Box::pin(tag_count(lib, query)),
     create: |lib, name| Box::pin(async move { Ok(tag_create(lib, name, None).await?.id) }),
     rename: |lib, id, name| {
         Box::pin(async move { tag_update(lib, id, Some(name), None).await.map(|_| ()) })

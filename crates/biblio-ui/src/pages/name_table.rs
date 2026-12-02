@@ -5,7 +5,7 @@
 
 use crate::{
     components::use_file_actions,
-    file_list::{FilteredFileListProps, callback, filtered_file_list, reader},
+    file_list::{FilteredFileListProps, callback, filtered_file_list, reader, search_bar},
     model::filters::Condition,
     runtime::{Backend, backend},
     ui::{self, ActionDialog, BtnSize, Icon, Variant},
@@ -49,15 +49,20 @@ pub(super) struct Kind {
     pub placeholder: &'static str,
     /// `No tags yet.`
     pub empty_message: &'static str,
+    /// `Search tags…`, the header search field's placeholder.
+    pub search_placeholder: &'static str,
+    /// `Search tags`, the header search field's accessible name.
+    pub search_label: &'static str,
     /// `Delete Tag`.
     pub delete_title: &'static str,
     /// The delete confirmation's description for a name.
     pub delete_description: fn(&str) -> String,
     /// Tags offer the multi-select "Filter Library" flow.
     pub selectable: bool,
-    /// One page with usage counts: `(limit, offset)`.
-    pub list: fn(Library, i64, i64) -> CoreFuture<Vec<Row>>,
-    pub count: fn(Library) -> CoreFuture<i64>,
+    /// One page with usage counts: `(limit, offset, name_query)`.
+    pub list: fn(Library, i64, i64, Option<String>) -> CoreFuture<Vec<Row>>,
+    /// The total, narrowed by `name_query`.
+    pub count: fn(Library, Option<String>) -> CoreFuture<i64>,
     /// Creates one and answers its id.
     pub create: fn(Library, String) -> CoreFuture<i64>,
     pub rename: fn(Library, i64, String) -> CoreFuture<()>,
@@ -99,6 +104,16 @@ fn append_new(rows: &mut Vec<Row>, page: Vec<Row>) {
     }
 }
 
+/// The empty state's message: v0.10.1's `No tags match "q".` while a
+/// query is active, else the page's `No tags yet.`
+fn empty_message(kind: &Kind, query: &str) -> String {
+    if query.is_empty() {
+        kind.empty_message.to_owned()
+    } else {
+        format!("No {} match \"{query}\".", kind.many)
+    }
+}
+
 /// The header tally: `…` while loading, `N of M` while pages remain.
 fn tally(loading: bool, loaded: usize, total: i64) -> String {
     if loading {
@@ -133,6 +148,10 @@ struct Table {
     selection_mode: Signal<bool>,
     /// The picked ids, in the order they were picked.
     selected: Signal<Vec<i64>>,
+    /// The search field's live text.
+    search_input: Signal<String>,
+    /// The committed, trimmed name search (`""` for none).
+    name_query: Signal<String>,
 }
 
 impl Table {
@@ -156,6 +175,8 @@ impl Table {
             delete_busy: signal(false),
             selection_mode: signal(false),
             selected: signal(Vec::new()),
+            search_input: signal(String::new()),
+            name_query: signal(String::new()),
         }
     }
 
@@ -164,13 +185,24 @@ impl Table {
         self.owner.run(|| spawn(task));
     }
 
-    /// `reload`: the first page and the count, on mount only. Mutations
-    /// patch the rows in place instead.
+    /// The committed query as the core takes it: `None` for no search.
+    fn query(self) -> Option<String> {
+        Some(self.name_query.get_untracked()).filter(|q| !q.is_empty())
+    }
+
+    /// `reload`: the first page and the count for the committed query, on
+    /// mount and when the query changes. Mutations patch the rows in place
+    /// instead, unless a query is active.
     fn reload(self) {
         let kind = self.kind;
+        let query = self.query();
         self.loading.set(true);
-        let page = self.backend.call(move |lib| (kind.list)(lib, PAGE_SIZE, 0));
-        let count = self.backend.call(kind.count);
+        let list_query = query.clone();
+        let page = self
+            .backend
+            .call(move |lib| (kind.list)(lib, PAGE_SIZE, 0, list_query));
+        let count_query = query.clone();
+        let count = self.backend.call(move |lib| (kind.count)(lib, count_query));
         self.spawn(async move {
             let (page, count) = match (page.await, count.await) {
                 (Ok(page), Ok(count)) => (page, count),
@@ -179,6 +211,10 @@ impl Table {
                     return;
                 }
             };
+            // A later search started its own reload; this answer is stale.
+            if self.query() != query {
+                return;
+            }
             batch(|| {
                 self.fetched_offset.set(page.len() as i64);
                 self.rows.set(page);
@@ -186,6 +222,17 @@ impl Table {
                 self.loading.set(false);
             });
         });
+    }
+
+    /// `onSearch`: commits the trimmed text and refetches from offset 0
+    /// when it differs from the committed query.
+    fn search(self, text: String) {
+        let trimmed = text.trim().to_owned();
+        if self.name_query.get_untracked() == trimmed {
+            return;
+        }
+        self.name_query.set(trimmed);
+        self.reload();
     }
 
     /// `handleLoadMore`.
@@ -196,11 +243,15 @@ impl Table {
         }
         self.loading_more.set(true);
         let kind = self.kind;
+        let query = self.query();
+        let page_query = query.clone();
         let page = self
             .backend
-            .call(move |lib| (kind.list)(lib, PAGE_SIZE, offset));
+            .call(move |lib| (kind.list)(lib, PAGE_SIZE, offset, page_query));
         self.spawn(async move {
             match page.await {
+                // A search reset the list while this page was in flight.
+                Ok(_) if self.query() != query => {}
                 Ok(page) => {
                     let fetched = page.len() as i64;
                     batch(|| {
@@ -226,6 +277,15 @@ impl Table {
         let result = self.backend.call(move |lib| (kind.create)(lib, name));
         self.spawn(async move {
             match result.await {
+                // A local diff can't tell whether the new row matches the
+                // active search: refetch instead.
+                Ok(_) if self.query().is_some() => {
+                    batch(|| {
+                        self.create_open.set(false);
+                        self.new_name.set(String::new());
+                    });
+                    self.reload();
+                }
                 Ok(id) => batch(|| {
                     self.create_open.set(false);
                     self.new_name.set(String::new());
@@ -262,7 +322,8 @@ impl Table {
         });
     }
 
-    /// `handleSaveEdit`: patches the name in place, without re-sorting.
+    /// `handleSaveEdit`: patches the name in place, without re-sorting, or
+    /// refetches while a search is active.
     fn save_edit(self) {
         let trimmed = self.edit_name.get_untracked().trim().to_owned();
         let Some(id) = self.editing_id.get_untracked() else {
@@ -276,6 +337,10 @@ impl Table {
         let result = self.backend.call(move |lib| (kind.rename)(lib, id, name));
         self.spawn(async move {
             match result.await {
+                Ok(()) if self.query().is_some() => {
+                    self.cancel_edit();
+                    self.reload();
+                }
                 Ok(()) => batch(|| {
                     self.cancel_edit();
                     self.rows.update(|rows| {
@@ -373,15 +438,18 @@ pub(super) fn management(kind: Kind, open: Signal<Option<Open>>) -> AnyElement {
     enum Body {
         Loading,
         Empty,
+        NoMatches,
         Rows,
     }
     let body = computed(move || {
         if table.loading.get() {
             Body::Loading
-        } else if table.rows.with(Vec::is_empty) {
+        } else if !table.rows.with(Vec::is_empty) {
+            Body::Rows
+        } else if table.name_query.with(String::is_empty) {
             Body::Empty
         } else {
-            Body::Rows
+            Body::NoMatches
         }
     });
 
@@ -403,6 +471,11 @@ pub(super) fn management(kind: Kind, open: Signal<Option<Open>>) -> AnyElement {
                     let shape = body.get();
                     untracked(|| match shape {
                         Body::Loading => ui::loading_state().into_element(),
+                        Body::NoMatches => ui::empty_state(
+                            Icon::Search,
+                            empty_message(&kind, &table.name_query.get_untracked()),
+                        )
+                        .into_element(),
                         Body::Empty => ui::empty_state(kind.icon, kind.empty_message)
                             .child(
                                 ui::button_with(
@@ -423,7 +496,7 @@ pub(super) fn management(kind: Kind, open: Signal<Option<Open>>) -> AnyElement {
         .into_element()
 }
 
-/// Select / Filter Library (N) for tags, then Add.
+/// The search field, Select / Filter Library (N) for tags, then Add.
 fn header_actions(table: Table) -> AnyElement {
     let kind = table.kind;
     let selection_mode = table.selection_mode;
@@ -432,6 +505,12 @@ fn header_actions(table: Table) -> AnyElement {
         .flex_row()
         .items_center()
         .gap_2()
+        .child(view().w_56().child(search_bar(
+            table.search_input,
+            Rc::new(move |text: String| table.search(text)),
+            kind.search_placeholder,
+            kind.search_label,
+        )))
         .child(kind.selectable.then(|| {
             dynamic(move || {
                 let on = selection_mode.get();
@@ -808,6 +887,32 @@ mod tests {
         let mut rows = vec![row(1, "a"), row(2, "b")];
         append_new(&mut rows, vec![row(2, "b"), row(3, "c")]);
         assert_eq!(names(&rows), ["a", "b", "c"]);
+    }
+
+    #[test]
+    fn the_empty_state_tells_no_matches_from_none_yet() {
+        let kind = Kind {
+            title: "Tags",
+            one: "tag",
+            many: "tags",
+            icon: Icon::Tag,
+            add_label: "",
+            create_title: "",
+            placeholder: "",
+            empty_message: "No tags yet.",
+            search_placeholder: "",
+            search_label: "",
+            delete_title: "",
+            delete_description: |_| String::new(),
+            selectable: false,
+            list: |_, _, _, _| Box::pin(async { Ok(Vec::new()) }),
+            count: |_, _| Box::pin(async { Ok(0) }),
+            create: |_, _| Box::pin(async { Ok(0) }),
+            rename: |_, _, _| Box::pin(async { Ok(()) }),
+            delete: |_, _| Box::pin(async { Ok(()) }),
+        };
+        assert_eq!(empty_message(&kind, ""), "No tags yet.");
+        assert_eq!(empty_message(&kind, "mys"), "No tags match \"mys\".");
     }
 
     #[test]

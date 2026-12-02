@@ -21,6 +21,8 @@ const KIND: Kind = Kind {
     create_title: "Create Author",
     placeholder: "Author name",
     empty_message: "No authors yet.",
+    search_placeholder: "Search authors…",
+    search_label: "Search authors",
     delete_title: "Delete Author",
     delete_description: |name| {
         format!(
@@ -29,9 +31,9 @@ const KIND: Kind = Kind {
         )
     },
     selectable: false,
-    list: |lib, limit, offset| -> CoreFuture<Vec<Row>> {
+    list: |lib, limit, offset, query| -> CoreFuture<Vec<Row>> {
         Box::pin(async move {
-            let page = author_list(lib, Some(true), Some(limit), Some(offset), None).await?;
+            let page = author_list(lib, Some(true), Some(limit), Some(offset), query).await?;
             Ok(page
                 .authors
                 .into_iter()
@@ -43,7 +45,7 @@ const KIND: Kind = Kind {
                 .collect())
         })
     },
-    count: |lib| Box::pin(author_count(lib, None)),
+    count: |lib, query| Box::pin(author_count(lib, query)),
     create: |lib, name| Box::pin(async move { Ok(author_create(lib, name).await?.id) }),
     rename: |lib, id, name| Box::pin(async move { author_update(lib, id, name).await.map(|_| ()) }),
     delete: |lib, id| Box::pin(async move { author_delete(lib, id).await.map(|_| ()) }),

@@ -416,6 +416,7 @@ fn header_actions(home: Home, import: ImportController) -> View {
             home.search_query,
             Rc::new(move |query: String| commit.set(query.trim().to_owned())),
             "Search title, path…",
+            "Search files",
         )))
         .child(
             ui::btn(Variant::Outline, BtnSize::Sm)

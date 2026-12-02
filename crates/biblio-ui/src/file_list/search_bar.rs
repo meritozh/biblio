@@ -13,10 +13,12 @@ const DEBOUNCE: Duration = Duration::from_millis(300);
 /// `SearchBar`: `value` is the caller's draft; `on_search` hears the text
 /// to search, 300 ms after the last edit (not on mount), at once on
 /// Return, and `""` from the clear button, which also empties the draft.
+/// `label` names the field for assistive technology.
 pub fn search_bar(
     value: Signal<String>,
     on_search: Callback<String>,
     placeholder: &'static str,
+    label: &'static str,
 ) -> View {
     let first_run = stored(true);
     let debounced = on_search.clone();
@@ -51,7 +53,7 @@ pub fn search_bar(
                 .submit_behavior(SubmitBehavior::Submit)
                 .on_submit(move |_: &str| submit(value.get_untracked()))
                 .placeholder(placeholder)
-                .label("Search files"),
+                .label(label),
         )
         .child(when(
             move || value.with(|v| !v.is_empty()),

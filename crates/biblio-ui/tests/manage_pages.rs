@@ -360,3 +360,84 @@ fn the_sidebar_link_returns_from_a_drill_down_to_its_list() -> Result<(), String
     assert!(!app.screen().shows("Tag: sci-fi"));
     Ok(())
 }
+
+#[test]
+fn tags_search_narrows_the_table_and_refetches_after_edits() -> Result<(), String> {
+    let seeded = seed();
+    let dir = seeded.profile.path();
+    let mut app = open_page(dir, "Tags")?;
+    app.wait_for_within("label:Filter Library by sci-fi", Duration::from_secs(10))?;
+    wait_shows(&mut app, "— 3 tags")?;
+
+    // Typing commits after a pause; list and count follow the query.
+    app.type_text("label:Search tags", "sp")?;
+    app.wait_for_gone("label:Filter Library by sci-fi", Duration::from_secs(5))?;
+    app.wait_for("label:Filter Library by space")?;
+    wait_shows(&mut app, "— 1 tag")?;
+    assert!(!app.screen().matches("label:Filter Library by unused")?);
+
+    // While a query is active, a created row shows only if it matches.
+    app.press("role:button[Add Tag]")?;
+    app.wait_for("text:Create Tag")?;
+    app.type_text("label:Name", "spark")?;
+    app.press("role:button[Create]")?;
+    app.wait_for_gone("text:Create Tag", Duration::from_secs(5))?;
+    app.wait_for("label:Filter Library by spark")?;
+    wait_shows(&mut app, "— 2 tags")?;
+    app.press("role:button[Add Tag]")?;
+    app.wait_for("text:Create Tag")?;
+    app.type_text("label:Name", "drama")?;
+    app.press("role:button[Create]")?;
+    app.wait_for_gone("text:Create Tag", Duration::from_secs(5))?;
+    wait_shows(&mut app, "— 2 tags")?;
+    assert!(!app.screen().matches("label:Filter Library by drama")?);
+
+    // A rename out of the query drops the row.
+    app.press("label:Edit spark")?;
+    app.wait_for("role:button[Save]")?;
+    app.clear("label:Name")?;
+    app.type_text("label:Name", "comedy")?;
+    app.press("role:button[Save]")?;
+    app.wait_for_gone("label:Filter Library by spark", Duration::from_secs(5))?;
+    wait_shows(&mut app, "— 1 tag")?;
+
+    // No matches reads differently from no tags at all.
+    app.clear("label:Search tags")?;
+    app.type_text("label:Search tags", "zzz")?;
+    wait_shows(&mut app, "No tags match \"zzz\".")?;
+    assert!(!app.screen().shows("No tags yet."));
+    // Only the header's Add Tag: the "no matches" state offers none.
+    assert_eq!(app.screen().count("role:button[Add Tag]")?, 1);
+
+    // Clearing restores the whole table from the top.
+    app.press("label:Clear search")?;
+    app.wait_for("label:Filter Library by unused")?;
+    wait_shows(&mut app, "— 5 tags")?;
+    app.wait_for("label:Filter Library by drama")?;
+    app.wait_for("label:Filter Library by comedy")?;
+    Ok(())
+}
+
+#[test]
+fn authors_search_narrows_the_table() -> Result<(), String> {
+    let seeded = seed();
+    let dir = seeded.profile.path();
+    let mut app = open_page(dir, "Authors")?;
+    app.wait_for_within("label:Filter Library by Jane Doe", Duration::from_secs(10))?;
+    wait_shows(&mut app, "— 2 authors")?;
+
+    app.type_text("label:Search authors", "nob")?;
+    app.wait_for_gone("label:Filter Library by Jane Doe", Duration::from_secs(5))?;
+    app.wait_for("label:Filter Library by Nobody")?;
+    wait_shows(&mut app, "— 1 author")?;
+
+    app.clear("label:Search authors")?;
+    app.type_text("label:Search authors", "Tolkien")?;
+    wait_shows(&mut app, "No authors match \"Tolkien\".")?;
+    assert!(!app.screen().shows("No authors yet."));
+
+    app.press("label:Clear search")?;
+    app.wait_for("label:Filter Library by Jane Doe")?;
+    wait_shows(&mut app, "— 2 authors")?;
+    Ok(())
+}
