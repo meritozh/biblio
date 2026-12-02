@@ -1,7 +1,8 @@
 //! The shared editing components on the real engine against a temp
 //! profile: the paginated picker (search, paging, select, create), tag
 //! create and assign in the metadata form, the edit dialog's save round
-//! trip, and the delete confirmation.
+//! trip, the delete confirmation, and the filter editor in live and
+//! buffered modes.
 
 use biblio_core::{
     Library,
@@ -14,10 +15,13 @@ use biblio_core::{
 };
 use biblio_ui::{
     components::{
-        MetadataFormProps, MetadataFormValues, TagManagerProps, metadata_form, tag_manager,
-        use_file_actions,
+        FilterEditorProps, MetadataFormProps, MetadataFormValues, TagManagerProps, filter_editor,
+        metadata_form, tag_manager, use_file_actions,
     },
-    model::{FileEntry, file_store::provide_file_store},
+    model::{
+        FileEntry, category_schema::CustomFilterField, file_store::provide_file_store,
+        filters::Condition,
+    },
     runtime::{backend, with_library},
     store::AppState,
 };
@@ -129,6 +133,7 @@ fn Harness(props: HarnessProps) -> impl IntoElement {
                         "picker" => picker_scene().into_element(),
                         "form" => form_scene().into_element(),
                         "actions" => actions_scene(seeded).into_element(),
+                        "filters" => filters_scene().into_element(),
                         other => text(format!("unknown scene {other}")).into_element(),
                     })
                 }))
@@ -233,6 +238,61 @@ fn actions_scene(seeded: Seeded) -> impl IntoElement {
         .child(press("Edit Dune", move || actions.edit_file_id(id)))
         .child(press("Delete Dune", move || actions.delete_file_id(id)))
         .child(actions.dialogs())
+}
+
+/// `field op [n] [value]` per condition.
+fn describe(conditions: &[Condition]) -> String {
+    let rows: Vec<String> = conditions
+        .iter()
+        .map(|c| {
+            let mut row = format!("{} {}", c.field.as_str(), c.op.as_str());
+            if let Some(n) = c.n {
+                row.push_str(&format!(" {n}"));
+            }
+            if let Some(value) = &c.value {
+                row.push_str(&format!(" {value}"));
+            }
+            row
+        })
+        .collect();
+    format!("[{}]", rows.join("; "))
+}
+
+/// A live editor and a buffered one, each showing what its owner holds.
+fn filters_scene() -> impl IntoElement {
+    let live = signal(Vec::<Condition>::new());
+    let applied = signal(Vec::<Condition>::new());
+    let closed = signal(0_u32);
+    let editor = |conditions: Signal<Vec<Condition>>, buffered: bool| {
+        filter_editor(FilterEditorProps {
+            conditions: Rc::new(move || conditions.get()),
+            on_conditions_change: Rc::new(move |next| conditions.set(next)),
+            tags: Rc::new(Vec::new),
+            authors: Rc::new(Vec::new),
+            custom_fields: Rc::new(move || {
+                vec![CustomFilterField {
+                    key: "rating".into(),
+                    label: "Rating".into(),
+                }]
+            }),
+            buffer_until_apply: buffered,
+            on_close: buffered.then(|| Rc::new(move || closed.update(|n| *n += 1)) as Rc<dyn Fn()>),
+        })
+    };
+    view()
+        .gap_4()
+        .child(text(move || {
+            format!("live: {}", live.with(|c| describe(c)))
+        }))
+        .child(view().test_id("live").child(editor(live, false)))
+        .child(text(move || {
+            format!(
+                "applied: {} closed: {}",
+                applied.with(|c| describe(c)),
+                closed.get()
+            )
+        }))
+        .child(view().test_id("buffered").child(editor(applied, true)))
 }
 
 fn start(scene: &str) -> (Headless, tempfile::TempDir) {
@@ -379,5 +439,41 @@ fn the_delete_dialog_confirms_then_removes_the_row() -> Result<(), String> {
     app.press("role:button[Delete]")?;
     app.wait_for_gone("text:Delete file?", Duration::from_secs(10))?;
     wait_shows(&mut app, "row: none")?;
+    Ok(())
+}
+
+#[test]
+fn the_filter_editor_edits_live_and_buffers_until_apply() -> Result<(), String> {
+    let (mut app, _dir) = start("filters");
+    app.wait_for_within("text:live: []", Duration::from_secs(30))?;
+
+    // Live: every edit reaches the owner.
+    app.press("id:live >> role:button[Add condition]")?;
+    wait_shows(&mut app, "live: [tags not_empty]")?;
+    app.press("id:live >> label:Condition operator")?;
+    app.press("text:has at least")?;
+    wait_shows(&mut app, "live: [tags count_gte]")?;
+    app.type_text("id:live >> label:N", "3")?;
+    wait_shows(&mut app, "live: [tags count_gte 3]")?;
+    app.press("id:live >> label:Condition field")?;
+    app.press("text:Favorite")?;
+    wait_shows(&mut app, "live: [favorite is true]")?;
+    app.press("id:live >> label:Remove condition")?;
+    wait_shows(&mut app, "live: []")?;
+    app.wait_for("id:live >> text:No filters yet. Add a condition to narrow the library.")?;
+
+    // Buffered: edits stay in the draft until Apply.
+    app.press("id:buffered >> role:button[Add condition]")?;
+    app.wait_for("id:buffered >> label:Remove condition")?;
+    assert!(app.shows("applied: [] closed: 0"));
+    app.press("id:buffered >> role:button[Apply]")?;
+    wait_shows(&mut app, "applied: [tags not_empty] closed: 1")?;
+
+    // Cancel drops the draft and goes back to what was applied.
+    app.press("id:buffered >> role:button[Clear all]")?;
+    app.wait_for("id:buffered >> text:No filters yet. Add a condition to narrow the library.")?;
+    app.press("id:buffered >> role:button[Cancel]")?;
+    wait_shows(&mut app, "applied: [tags not_empty] closed: 2")?;
+    app.wait_for("id:buffered >> label:Remove condition")?;
     Ok(())
 }
