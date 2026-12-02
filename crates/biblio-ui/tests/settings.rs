@@ -318,7 +318,12 @@ fn signs_in_to_baidu_shows_the_recovery_key_and_signs_out() -> Result<(), String
         .expect("copied the key");
     assert!(app.screen().shows(&copied));
     app.press("role:button[Hide recovery key]")?;
-    app.wait_for_gone(&format!("text:{copied}"), Duration::from_secs(5))?;
+    // `shows` compares literally: a `text:` selector would read a key
+    // that starts with `/` as a pattern.
+    let key = copied.clone();
+    app.wait_until("the key hidden", Duration::from_secs(5), move |screen| {
+        !screen.shows(&key)
+    })?;
 
     app.press("role:button[Sign out]")?;
     app.wait_for("text:Signed out of Baidu Pan.")?;
