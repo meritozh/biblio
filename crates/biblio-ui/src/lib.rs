@@ -1,6 +1,7 @@
 //! Biblio's native interface: the v0.10.0 screens on NSH.
 
 pub mod appearance;
+pub mod components;
 pub mod errors;
 pub mod model;
 pub mod pages;
