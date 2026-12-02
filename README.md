@@ -32,6 +32,8 @@ syncing files to and from Baidu Netdisk.
 
 ## Tech stack
 
+- **Interface**: Rust on [NSH](https://nsh.dev) 0.7.2 (native AppKit, GTK
+  and Win32 views), in `crates/biblio-ui`.
 - **Backend**: Rust, sqlx + SQLite, `rig` for LLM calls, in
   `crates/biblio-core`.
 - **Tests**: `cargo test`.
@@ -39,6 +41,11 @@ syncing files to and from Baidu Netdisk.
 ## Project structure
 
 ```text
+src/main.rs   desktop launcher
+crates/biblio-ui/src/
+  pages/      one module per screen (library, categories, schemas, ...)
+  settings/   the Settings dialog
+  ui/         styled controls over nsh_base
 crates/biblio-core/src/
   commands/   catalog operations (files, categories, tags, authors, schemas)
   database/   schema.sql + migrations (mod.rs)
@@ -54,6 +61,7 @@ packaging/    platform resources for the app bundle
 Prerequisites: Rust (edition 2024).
 
 ```bash
+BIBLIO_CONFIG_DIR=$TMPDIR/biblio-dev cargo run --locked
 cargo test --locked --workspace
 cargo check --locked --workspace --all-targets
 ```
@@ -69,7 +77,8 @@ app:
 - **Baidu Netdisk** — authorize the app to enable remote upload/download.
 
 The library lives in a profile directory that holds `biblio.db` and the
-transfer work folder.
+transfer work folder: `BIBLIO_CONFIG_DIR`, or `io.augite.biblio-nsh` in the
+platform's configuration directory.
 
 ## Database
 

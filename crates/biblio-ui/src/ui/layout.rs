@@ -1,0 +1,149 @@
+//! Page structure shared by every route: `PageHeader`, `EmptyState`,
+//! `LoadingState`, the ornament, and banners.
+
+use super::{Icon, icon, icon_sized, serif_italic, serif_text};
+use nsh_base::theme;
+use nsh_core::prelude::*;
+
+/// v0.10.0's `PageHeader`: an icon and a serif title with an italic hint,
+/// controls at the right, `px-8 pt-14 pb-5 border-b`. The band drags the
+/// window, as the Tauri overlay title bar did.
+pub fn page_header(
+    glyph: Icon,
+    title: impl IntoReactive<SharedString>,
+    subtitle: Option<Box<dyn Fn() -> SharedString>>,
+    actions: Option<AnyElement>,
+) -> View {
+    view()
+        .flex_row()
+        .items_end()
+        .justify_between()
+        .px_8()
+        .pt_14()
+        .pb_5()
+        .border_b_1()
+        .border_color(move || theme().border)
+        .window_drag(true)
+        .child(
+            view()
+                .flex_row()
+                .items_baseline()
+                .gap_3()
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap_3()
+                        .child(icon_sized(glyph, 24.0).text_color(move || theme().muted_foreground))
+                        .child(
+                            serif_text(title)
+                                .text_3xl()
+                                .text_color(move || theme().foreground)
+                                .role(AccessibilityRole::Header),
+                        ),
+                )
+                .child(subtitle.map(|hint| {
+                    serif_italic(move || hint())
+                        .text_sm()
+                        .text_color(move || theme().muted_foreground)
+                })),
+        )
+        .child(actions.map(|actions| {
+            view()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .window_drag(false)
+                .child(actions)
+        }))
+}
+
+/// v0.10.0's `EmptyState`: a large faded icon over a muted message.
+pub fn empty_state(glyph: Icon, message: impl IntoReactive<SharedString>) -> View {
+    view()
+        .items_center()
+        .justify_center()
+        .py_12()
+        .gap_4()
+        .child(icon_sized(glyph, 48.0).text_color(move || theme().muted_foreground.opacity(0.5)))
+        .child(
+            text(message)
+                .text_center()
+                .text_color(move || theme().muted_foreground),
+        )
+}
+
+/// v0.10.0's `LoadingState`: a centered muted "Loading...".
+pub fn loading_state() -> View {
+    view().h_32().items_center().justify_center().child(
+        text("Loading...")
+            .text_sm()
+            .text_color(move || theme().muted_foreground),
+    )
+}
+
+/// The `.ornament`: a fleuron between two hairlines.
+pub fn ornament() -> View {
+    let line = || view().flex_1().h(px(1.0)).bg(move || theme().border);
+    view()
+        .flex_row()
+        .items_center()
+        .gap_3()
+        .opacity(0.6)
+        .child(line())
+        .child(
+            serif_italic("❦")
+                .text_xs()
+                .text_color(move || theme().muted_foreground),
+        )
+        .child(line())
+}
+
+/// A notice row (`p-4 rounded` with an `AlertCircle`): a title, a hint and
+/// an action at the end.
+pub fn notice(
+    destructive: bool,
+    title: &'static str,
+    hint: &'static str,
+    action: impl IntoElement,
+) -> View {
+    view()
+        .flex_row()
+        .items_center()
+        .gap_3()
+        .p_4()
+        .mb_6()
+        .rounded_md()
+        .bg(move || {
+            if destructive {
+                theme().destructive.opacity(0.05)
+            } else {
+                theme().secondary.opacity(0.5)
+            }
+        })
+        .child(icon(Icon::AlertCircle).text_color(move || {
+            if destructive {
+                theme().destructive
+            } else {
+                theme().muted_foreground
+            }
+        }))
+        .child(
+            view()
+                .flex_1()
+                .min_w(px(0.0))
+                .child(
+                    text(title)
+                        .text_sm()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(move || theme().foreground),
+                )
+                .child(
+                    text(hint)
+                        .text_xs()
+                        .mt(px(2.0))
+                        .text_color(move || theme().muted_foreground),
+                ),
+        )
+        .child(action)
+}

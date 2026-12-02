@@ -1,5 +1,28 @@
+[package]
+name = "biblio-desktop"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[[bin]]
+name = "biblio"
+path = "src/main.rs"
+
+[dependencies]
+biblio-ui = { path = "crates/biblio-ui" }
+dirs = "6"
+env_logger = "0.11"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+nsh-platform-macos = { version = "=0.7.2", default-features = false, features = ["svg"] }
+[target.'cfg(target_os = "linux")'.dependencies]
+nsh-platform-linux = { version = "=0.7.2", default-features = false, features = ["svg"] }
+[target.'cfg(target_os = "windows")'.dependencies]
+nsh-platform-windows = { version = "=0.7.2", default-features = false, features = ["svg"] }
+
 [workspace]
-members = ["crates/biblio-core"]
+members = ["crates/biblio-core", "crates/biblio-ui"]
+default-members = [".", "crates/biblio-core", "crates/biblio-ui"]
 resolver = "3"
 
 [workspace.package]
@@ -20,6 +43,11 @@ opt-level = 3
 opt-level = 3
 [profile.dev.package.md-5]
 opt-level = 3
+
+# Unoptimized nsh-base generates enough unwind data to push the macOS
+# desktop binary over the 16 MiB compact-unwind offset limit.
+[profile.dev.package.nsh-base]
+opt-level = 1
 
 # Max-performance release build: cross-crate LTO and a single codegen unit
 # matter most for the byte-streaming crypto/hash hot loops. Keep unwinding so a

@@ -8,18 +8,22 @@ Biblio organizes local files into category folders with metadata, tags and autho
 
 | Purpose | Command |
 | --- | --- |
+| Run the native app on a disposable profile | `BIBLIO_CONFIG_DIR=$TMPDIR/biblio-dev cargo run --locked` |
 | Check before commit | `cargo test --locked --workspace` |
 | Test an existing library upgrade | `cargo test --locked -p biblio-core --lib database::tests::opens_populated_tauri_database_and_preserves_migration_history -- --exact` |
 | Check all targets | `cargo check --locked --workspace --all-targets` |
 
 ### Layout
 
+- `src/main.rs` picks the profile directory and starts the native platform host. The launcher and the headless tests in `crates/biblio-ui/tests/` open the window through `biblio_ui::root`.
+- `crates/biblio-ui/src/` owns the NSH 0.7.2 interface. `runtime` runs core calls on a tokio runtime and delivers core events to `listen`. `store` holds the window state and the route. `shell` draws the sidebar and the current page. `pages/` has one module per v0.10.0 route, and `settings/` has the Settings dialog. `ui/` wraps `nsh_base` controls in the v0.10.0 look; pages compose `ui/` instead of restyling controls. Theme tokens are in `resources/theme.json`. Fonts and Lucide icons are in `resources/` and are embedded in the binary.
 - `crates/biblio-core/src/` owns the catalog, migrations, import pipelines, remote providers and transfer workers. `Library::open` opens a profile directory and takes a callback that receives the events the workers emit.
 - `assets/` holds source artwork. `packaging/` holds the platform resources used to build the app bundle.
 
 ### Gotchas
 
-- This branch uses its own profile while the port is in progress. Never open the installed app's library at `~/Library/Application Support/io.augite.biblio/`: it has migrations 7 and 8 from `main` that this branch does not know.
+- This branch uses its own profile while the port is in progress. The default is `~/Library/Application Support/io.augite.biblio-nsh/`. Never open the installed app's library at `~/Library/Application Support/io.augite.biblio/`: it has migrations 7 and 8 from `main` that this branch does not know.
+- The port keeps v0.10.0's interactions and look. Read the v0.10.0 React source with `git show v0.10.0:src/<path>` before porting or changing a screen. Prefer `nsh_base` controls; small behavior differences from Radix are acceptable.
 - Imports copy or move files into the configured storage folder under their category. Recheck the storage path when a settings dialog closes.
 - Uploads go through `upload_worker::wrap_and_upload`, which encrypts each file with `services::container` before sending it. Remote names are opaque and extensionless. The catalog holds the original filenames. The encryption key lives in `app_settings`. Losing the key makes encrypted files unrecoverable.
 - Dispatch downloads using `files.remote_container` alone. `bbx1` identifies a single encrypted object even above today's size threshold, `bbx1-split` identifies ordered encrypted parts, and SQL `NULL` identifies a legacy raw object. Use `reencrypt_worker` for legacy backfills.
