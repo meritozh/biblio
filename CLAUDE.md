@@ -24,7 +24,7 @@ Biblio organizes local files into category folders with metadata, tags and autho
 
 ### Gotchas
 
-- This branch uses its own profile while the port is in progress. The default is `~/Library/Application Support/io.augite.biblio-nsh/`. Never open the installed app's library at `~/Library/Application Support/io.augite.biblio/`: it has migrations 7 and 8 from `main` that this branch does not know.
+- This branch uses its own profile while the port is in progress. The default is `~/Library/Application Support/io.augite.biblio-nsh/`. Do not open the installed app's library at `~/Library/Application Support/io.augite.biblio/` until the user switches profiles. Migrations 1–8 are byte-identical to `main`'s (`database::tests::migration_checksums_match_main`); keep them so, and take any later migration from `main` verbatim.
 - The port keeps v0.10.0's interactions and look. Read the v0.10.0 React source with `git show v0.10.0:src/<path>` before porting or changing a screen. Prefer `nsh_base` controls; small behavior differences from Radix are acceptable.
 - Imports copy or move files into the configured storage folder under their category. Recheck the storage path when a settings dialog closes.
 - Uploads go through `upload_worker::wrap_and_upload`, which encrypts each file with `services::container` before sending it. Remote names are opaque and extensionless. The catalog holds the original filenames. The encryption key lives in `app_settings`. Losing the key makes encrypted files unrecoverable.

@@ -143,6 +143,21 @@ fn get_migrations() -> Vec<Migration> {
                       ('comic', 'filename_folder', 'Folder filename extraction', 1, 2),\
                       ('galgame', 'filename', 'Filename extraction', 1, 0);",
         },
+        Migration {
+            version: 7,
+            description: "vndb pipeline step for galgame",
+            // The VNDB metadata lookup (review-dialog enrichment for
+            // galgame imports) becomes a toggleable pipeline step so the
+            // schema editor can switch it off. Frontend gates its VNDB
+            // panel on this step being enabled.
+            sql: "INSERT OR IGNORE INTO schema_pipeline_steps (schema_id, step_key, label, enabled, order_index) VALUES \
+                      ('galgame', 'vndb', 'VNDB metadata lookup', 1, 1);",
+        },
+        Migration {
+            version: 8,
+            description: "text reader state",
+            sql: include_str!("text_reader.sql"),
+        },
     ]
 }
 
@@ -214,7 +229,7 @@ mod tests {
                     .fetch_all(&pool)
                     .await
                     .unwrap();
-            assert_eq!(ledger, (1..=6).map(|v| (v, true)).collect::<Vec<_>>());
+            assert_eq!(ledger, (1..=8).map(|v| (v, true)).collect::<Vec<_>>());
             let row: (String,String,bool)=sqlx::query_as("SELECT f.path,t.name,f.is_favorite FROM files f JOIN file_tags ft ON f.id=ft.file_id JOIN tags t ON t.id=ft.tag_id WHERE f.id=91").fetch_one(&pool).await.unwrap();
             assert_eq!(row, ("Old library/title.txt".into(), "经典".into(), false));
             pool.close().await;
@@ -276,5 +291,33 @@ mod tests {
             .await
             .unwrap();
         assert!(favorite);
+    }
+
+    /// The ledger `main` writes: a library opened by either build keeps
+    /// opening in the other only while every applied migration's SQL is
+    /// byte-identical.
+    #[test]
+    fn migration_checksums_match_main() {
+        use sha2::{Digest, Sha384};
+        const MAIN: [&str; 8] = [
+            "E6DA0E47BB56EA628D419AB453B823D44220E6E7DE067DF1ECCF21A4588001F73A1EC334C26201372A3855D317BA6367",
+            "C5B810D7A498A21C85059BAC6DDC162AAA4394DED388EECD6E7A070E5DF4C628650F8CA7E609E4AE69FEB96292EBE024",
+            "70CEA11FCEBA2BDB02E42319184E8147267F1EFA0C7F8F10D28D95EE0C0E8B9A657D4B61275324FE8C6EDF17BA34EF71",
+            "8899942B12BC2D2D10C0478AB5E30484C6595DB4272D367B9992CD031D2D0B920BB72A4726765561A54EFF04B963ECEA",
+            "56D3A963DA0CF1FF18734A3D807BB4CDEDD38AD14C8C050BB7A72DEB3354082AD12F3C91D3368DFB88E2C22653196D0C",
+            "A8496DA36544243EEF23D34F0C10C20D8A68A19FAC140608A65D3DF3C431096BAB860CA9A84C505D5896FBB0E3A7F5BF",
+            "E666EB2749E0E34882AE85DC33F16A964FC6ABDCD4087C9FD94785CEDA61B37B19DE96326750293907EF8861062EFA33",
+            "02AEDC34B04EA954FBBF80EDDFAF6A181F20B0CFE2311598A9B9B4B03CC7CC93B7FC563D0A7515E33D6E444B055DE19E",
+        ];
+        let ours: Vec<String> = super::get_migrations()
+            .iter()
+            .map(|m| {
+                Sha384::digest(m.sql.as_bytes())
+                    .iter()
+                    .map(|b| format!("{b:02X}"))
+                    .collect()
+            })
+            .collect();
+        assert_eq!(ours, MAIN);
     }
 }
