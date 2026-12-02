@@ -2,7 +2,7 @@
     all(target_os = "windows", not(debug_assertions)),
     windows_subsystem = "windows"
 )]
-use biblio_ui::{APP_ID, root_with_reader_writes};
+use biblio_ui::{APP_ID, PROFILE_ID, root_with_reader_writes};
 #[cfg(target_os = "linux")]
 use nsh_platform_linux as platform;
 #[cfg(target_os = "macos")]
@@ -14,7 +14,7 @@ fn main() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
     env_logger::init();
     let dir = std::env::var_os("BIBLIO_CONFIG_DIR")
         .map(std::path::PathBuf::from)
-        .or_else(|| dirs::config_dir().map(|base| base.join(APP_ID)))
+        .or_else(|| dirs::config_dir().map(|base| base.join(PROFILE_ID)))
         .ok_or("Cannot locate the application configuration directory")?;
     let (root, writes) = root_with_reader_writes(&dir)?;
     let status = platform::run_app(

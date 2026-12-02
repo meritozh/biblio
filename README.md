@@ -78,7 +78,7 @@ app:
 - **Baidu Netdisk** — authorize the app to enable remote upload/download.
 
 The library lives in a profile directory that holds `biblio.db` and the
-transfer work folder: `BIBLIO_CONFIG_DIR`, or `io.augite.biblio-nsh` in the
+transfer work folder: `BIBLIO_CONFIG_DIR`, or `io.augite.biblio` in the
 platform's configuration directory.
 
 ## Database

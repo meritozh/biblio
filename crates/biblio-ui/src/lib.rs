@@ -22,9 +22,14 @@ use nsh_core::{
     prelude::*,
 };
 
-/// The profile and window identity of this port. It stays apart from the
-/// installed app's `io.augite.biblio` until the libraries are compatible.
+/// The window and bundle identity of this build, apart from the
+/// installed app's so the two never share window state.
 pub const APP_ID: &str = "io.augite.biblio-nsh";
+
+/// The library's profile directory under the platform's configuration
+/// directory: the installed app's, which this build opens too (their
+/// migration ledgers match).
+pub const PROFILE_ID: &str = "io.augite.biblio";
 
 type Setup = std::sync::Arc<dyn Fn() + Send + Sync>;
 
