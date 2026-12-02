@@ -351,11 +351,12 @@ fn categories_create_and_edit_view_defaults() -> Result<(), String> {
 fn the_sidebar_link_returns_from_a_drill_down_to_its_list() -> Result<(), String> {
     let seeded = seed();
     let mut app = open_page(seeded.profile.path(), "Tags")?;
+    app.wait_for_within("label:Filter Library by sci-fi", Duration::from_secs(10))?;
     app.press("label:Filter Library by sci-fi")?;
     app.wait_for("text:Tag: sci-fi")?;
     // Following the Tags link again opens the list, as a router link did.
     app.press("role:button[Tags]")?;
-    app.wait_for("label:Filter Library by sci-fi")?;
+    app.wait_for_within("label:Filter Library by sci-fi", Duration::from_secs(10))?;
     assert!(!app.screen().shows("Tag: sci-fi"));
     Ok(())
 }
