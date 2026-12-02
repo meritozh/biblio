@@ -90,29 +90,6 @@ impl ImportController {
                     .on_press(|| {})
                     .child(
                         view()
-                            .absolute()
-                            .top_4()
-                            .right_12()
-                            .tooltip(ui::hint("Minimize - analysis keeps running"))
-                            .child(
-                                button()
-                                    .p_1()
-                                    .rounded_xl()
-                                    .opacity(0.6)
-                                    .text_color(move || theme().muted_foreground)
-                                    .hover(|s| {
-                                        s.opacity(1.0)
-                                            .bg(move || theme().secondary)
-                                            .text_color(move || theme().foreground)
-                                    })
-                                    .accessibility_label("Minimize import dialog")
-                                    .on_press(move || self.minimize())
-                                    .child(ui::icon(Icon::Minus)),
-                            ),
-                    )
-                    .child(ui::modal_close(move || self.close()))
-                    .child(
-                        view()
                             .flex_row()
                             .items_baseline()
                             .gap_3()
@@ -186,7 +163,31 @@ impl ImportController {
                                             )),
                                     ),
                             ),
-                    ),
+                    )
+                    // Over the title row, as the last children.
+                    .child(
+                        view()
+                            .absolute()
+                            .top_4()
+                            .right_12()
+                            .tooltip(ui::hint("Minimize - analysis keeps running"))
+                            .child(
+                                button()
+                                    .p_1()
+                                    .rounded_xl()
+                                    .opacity(0.6)
+                                    .text_color(move || theme().muted_foreground)
+                                    .hover(|s| {
+                                        s.opacity(1.0)
+                                            .bg(move || theme().secondary)
+                                            .text_color(move || theme().foreground)
+                                    })
+                                    .accessibility_label("Minimize import dialog")
+                                    .on_press(move || self.minimize())
+                                    .child(ui::icon(Icon::Minus)),
+                            ),
+                    )
+                    .child(ui::modal_close(move || self.close())),
             )
     }
 
