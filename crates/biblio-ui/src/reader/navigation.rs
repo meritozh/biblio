@@ -74,7 +74,9 @@ pub struct ReaderNav {
 
 impl ReaderNav {
     pub(super) fn new() -> Self {
-        let writes = ReaderWrites::new();
+        // The launcher's writer when it gave one, so it can drain the last
+        // position after the event loop returns; else the window's own.
+        let writes = use_context::<ReaderWrites>().unwrap_or_else(ReaderWrites::new);
         // Dropped with the window's state: the last position reaches the
         // database before the window is gone.
         let _ = stored(WindowWriter(writes.clone()));

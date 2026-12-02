@@ -117,6 +117,18 @@ pub fn root_with(
     build_root(directory, key.into())
 }
 
+/// [`root`], with the reader's write lane the launcher keeps until the
+/// native event loop returns: [`reader::ReaderWrites::drain`] then saves the
+/// last reading position before the process exits.
+pub fn root_with_reader_writes(
+    directory: &std::path::Path,
+) -> Result<(Root, reader::ReaderWrites), &'static str> {
+    let writes = reader::ReaderWrites::new();
+    let window = writes.clone();
+    let root = root_with(directory, move || provide_context(window.clone()))?;
+    Ok((root, writes))
+}
+
 fn build_root(directory: &std::path::Path, setup: SharedString) -> Result<Root, &'static str> {
     let path: SharedString = directory
         .to_str()

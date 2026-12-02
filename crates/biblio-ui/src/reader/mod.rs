@@ -33,5 +33,6 @@ pub use contents::Outliner;
 pub use fonts::FontFamilies;
 pub use navigation::{OpenServices, ReaderNav, layer, provide_reader, reader_nav};
 pub use session::Scanner;
+pub use writes::ReaderWrites;
 
 pub(crate) use controls::settings_section;
