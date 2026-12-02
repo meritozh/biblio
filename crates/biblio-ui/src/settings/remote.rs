@@ -1,0 +1,925 @@
+//! Storage: v0.10.0's `RemoteStorageSetting` (Baidu Netdisk sign-in,
+//! sign-out, and the encryption tools while connected).
+
+use super::{ai::connected_badge, error_box, loading, secret_field, small_label};
+use crate::{
+    runtime::{backend, listen},
+    ui::{self, BtnSize, Icon, Variant, icon_sized, token},
+};
+use biblio_core::commands::remote::{
+    RemoteConfig, file_reencrypt_legacy, remote_config_get, remote_get_authorize_url,
+    remote_legacy_count, remote_login, remote_logout, remote_recovery_key,
+};
+use nsh_base::{button, link, theme};
+use nsh_core::prelude::*;
+use std::time::Duration;
+
+const DEFAULT_APP_ROOT: &str = "/apps/biblio";
+
+/// v0.10.0's `parseTokenInput` (`src/lib/baidu_oauth.ts`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ParsedToken {
+    access_token: String,
+    expires_in_secs: i64,
+}
+
+const DEFAULT_EXPIRES_IN: i64 = 2_592_000;
+
+/// The first value of `name` that follows a `#` or `&` and that
+/// `value_len` accepts (a length above zero), as the regexes
+/// `[#&]access_token=([^&#]+)` and `[#&]expires_in=(\d+)` find it.
+fn find_param<'a>(input: &'a str, name: &str, value_len: fn(&str) -> usize) -> Option<&'a str> {
+    let key = format!("{name}=");
+    let mut from = 0;
+    while let Some(at) = input[from..].find(&key).map(|i| i + from) {
+        if at > 0 && matches!(input.as_bytes()[at - 1], b'#' | b'&') {
+            let rest = &input[at + key.len()..];
+            let len = value_len(rest);
+            if len > 0 {
+                return Some(&rest[..len]);
+            }
+        }
+        from = at + 1;
+    }
+    None
+}
+
+/// The access token in a pasted redirect URL (its `access_token` and
+/// `expires_in` parameters), or the pasted text as the token itself.
+fn parse_token_input(input: &str) -> Option<ParsedToken> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let token = find_param(trimmed, "access_token", |rest| {
+        rest.find(['&', '#']).unwrap_or(rest.len())
+    });
+    if let Some(token) = token {
+        let expires_in_secs = find_param(trimmed, "expires_in", |rest| {
+            rest.bytes().take_while(u8::is_ascii_digit).count()
+        })
+        .and_then(|d| d.parse().ok())
+        .unwrap_or(DEFAULT_EXPIRES_IN);
+        return Some(ParsedToken {
+            access_token: token.to_owned(),
+            expires_in_secs,
+        });
+    }
+    Some(ParsedToken {
+        access_token: trimmed.to_owned(),
+        expires_in_secs: DEFAULT_EXPIRES_IN,
+    })
+}
+
+/// How long the token lasts, as v0.10.0 wrote it.
+fn expires_human(expires_in_secs: i64) -> String {
+    if expires_in_secs <= 0 {
+        "expired".into()
+    } else if expires_in_secs > 86_400 {
+        format!(
+            "{}d {}h",
+            expires_in_secs / 86_400,
+            (expires_in_secs % 86_400) / 3_600
+        )
+    } else {
+        format!(
+            "{}h {}m",
+            expires_in_secs / 3_600,
+            (expires_in_secs % 3_600) / 60
+        )
+    }
+}
+
+fn now_secs() -> i64 {
+    (nsh_core::time::unix_ms() / 1000.0).floor() as i64
+}
+
+/// Remote Storage (Baidu Pan): the sign-in form, or the connection and the
+/// encryption tools.
+pub fn section() -> AnyElement {
+    let backend = backend();
+    let config = signal_with(None::<RemoteConfig>, SignalEquals::Never);
+    let is_loading = signal(true);
+    let busy = signal(false);
+    let error = signal(None::<String>);
+    let success = signal(None::<&'static str>);
+    let app_key = signal(String::new());
+    let token_input = signal(String::new());
+    let app_root = signal(DEFAULT_APP_ROOT.to_owned());
+    let show_token = signal(false);
+    let current_epoch_secs = signal(now_secs());
+    set_interval(Duration::from_secs(60), move || {
+        current_epoch_secs.set(now_secs())
+    });
+
+    backend.run(
+        remote_config_get,
+        move |cfg: RemoteConfig| {
+            batch(|| {
+                app_key.set(cfg.app_key.clone());
+                app_root.set(if cfg.app_root.is_empty() {
+                    DEFAULT_APP_ROOT.to_owned()
+                } else {
+                    cfg.app_root.clone()
+                });
+                config.set(Some(cfg));
+                is_loading.set(false);
+            })
+        },
+        move |e| {
+            log::warn!("remote_config_get failed: {e}");
+            is_loading.set(false);
+        },
+    );
+
+    let flash = move |message: &'static str| {
+        success.set(Some(message));
+        set_timeout(Duration::from_secs(3), move || success.set(None));
+    };
+
+    let open_auth_url = move || {
+        let key = app_key.get_untracked().trim().to_owned();
+        if key.is_empty() {
+            error.set(Some("Enter your AppKey first.".into()));
+            return;
+        }
+        backend.run(
+            move |_| remote_get_authorize_url(key),
+            |url: String| {
+                let opened = open_url(url);
+                spawn(async move {
+                    if !opened.await {
+                        log::warn!("the authorization page did not open");
+                    }
+                });
+            },
+            move |e| error.set(Some(e)),
+        );
+    };
+
+    let login = move || {
+        batch(|| {
+            busy.set(true);
+            error.set(None);
+            success.set(None);
+        });
+        let Some(parsed) = parse_token_input(&token_input.get_untracked()) else {
+            batch(|| {
+                error.set(Some(
+                    "Please paste the access token or redirect URL.".into(),
+                ));
+                busy.set(false);
+            });
+            return;
+        };
+        let key = app_key.get_untracked().trim().to_owned();
+        if key.is_empty() {
+            batch(|| {
+                error.set(Some("AppKey is required.".into()));
+                busy.set(false);
+            });
+            return;
+        }
+        let root = Some(app_root.get_untracked().trim().to_owned()).filter(|r| !r.is_empty());
+        backend.run(
+            move |lib| remote_login(lib, key, parsed.access_token, parsed.expires_in_secs, root),
+            move |updated| {
+                batch(|| {
+                    config.set(Some(updated));
+                    token_input.set(String::new());
+                    busy.set(false);
+                });
+                flash("Connected — access token stored.");
+            },
+            move |e| {
+                batch(|| {
+                    error.set(Some(e));
+                    busy.set(false);
+                })
+            },
+        );
+    };
+
+    let logout = move || {
+        batch(|| {
+            busy.set(true);
+            error.set(None);
+        });
+        backend.run(
+            |lib| async move {
+                remote_logout(lib.clone()).await?;
+                remote_config_get(lib).await
+            },
+            move |fresh| {
+                batch(|| {
+                    config.set(Some(fresh));
+                    busy.set(false);
+                });
+                flash("Signed out of Baidu Pan.");
+            },
+            move |e| {
+                batch(|| {
+                    error.set(Some(e));
+                    busy.set(false);
+                })
+            },
+        );
+    };
+
+    let is_connected = move || config.with(|c| c.as_ref().is_some_and(|c| c.enabled));
+
+    when(is_loading, || loading(100.0))
+        .otherwise(move || {
+            view()
+                .gap_4()
+                .child(
+                    view()
+                        .child(
+                            text("Remote Storage (Baidu Pan)")
+                                .text_sm()
+                                .font_weight(FontWeight::SEMIBOLD),
+                        )
+                        .child(
+                            ui::muted(
+                                "Upload comic archives to Baidu Netdisk. Biblio keeps metadata + cover locally and encrypts each archive on this device before upload — Baidu only ever stores opaque, unreadable bytes under a random filename.",
+                            )
+                            .text_xs(),
+                        ),
+                )
+                .child(
+                    when(is_connected, move || {
+                        view()
+                            .gap_4()
+                            .child(connection(config, current_epoch_secs, busy, logout))
+                            .child(encryption_tools())
+                    })
+                    .otherwise(move || {
+                        sign_in_form(app_key, token_input, app_root, show_token, busy, open_auth_url, login)
+                    }),
+                )
+                .child(when(
+                    move || error.with(Option::is_some),
+                    move || {
+                        error_box(
+                            move || error.get().unwrap_or_default(),
+                            Some(Box::new(move || error.set(None))),
+                        )
+                    },
+                ))
+                .child(when(
+                    move || success.with(Option::is_some),
+                    move || {
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .text_color(move || token("success"))
+                            .child(icon_sized(Icon::Check, 12.0))
+                            .child(text(move || success.get().unwrap_or_default()).text_xs())
+                    },
+                ))
+        })
+        .into_element()
+}
+
+/// The connected box: the badge, the expiry warnings, Sign out, and the
+/// AppKey, upload root and token lifetime.
+fn connection(
+    config: Signal<Option<RemoteConfig>>,
+    now: Signal<i64>,
+    busy: Signal<bool>,
+    logout: impl Fn() + 'static,
+) -> View {
+    let field = move |read: fn(&RemoteConfig) -> String| {
+        move || config.with(|c| c.as_ref().map(read).unwrap_or_default())
+    };
+    let expires_in = move || {
+        let now = now.get();
+        config.with(|c| {
+            c.as_ref()
+                .filter(|_| now > 0)
+                .map_or(0, |c| c.access_token_expires_at - now)
+        })
+    };
+    let has_time = move || now.get() > 0;
+    view()
+        .gap_3()
+        .p_3()
+        .rounded_xl()
+        .border_1()
+        .border_color(move || token("success").opacity(0.3))
+        .bg(move || token("success-muted"))
+        .child(
+            view()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(connected_badge("Connected"))
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .child(when(
+                            move || has_time() && expires_in() > 0 && expires_in() < 604_800,
+                            || {
+                                view()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_1()
+                                    .text_color(move || token("warning"))
+                                    .child(icon_sized(Icon::AlertCircle, 12.0))
+                                    .child(text("Expires soon").text_xs())
+                            },
+                        ))
+                        .child(when(
+                            move || has_time() && expires_in() <= 0,
+                            || {
+                                text("Token expired — please re-authenticate")
+                                    .text_xs()
+                                    .text_color(move || theme().destructive)
+                            },
+                        ))
+                        .child(
+                            ui::btn(Variant::Outline, BtnSize::Sm)
+                                .disabled(busy)
+                                .on_press(logout)
+                                .child(icon_sized(Icon::LogOut, 12.0))
+                                .child(ui::btn_label("Sign out", BtnSize::Sm)),
+                        ),
+                ),
+        )
+        .child(
+            view()
+                .gap(px(2.0))
+                .text_color(move || theme().muted_foreground)
+                .child(labelled_mono(
+                    "AppKey: ",
+                    field(|c| format!("{}...", c.app_key.chars().take(8).collect::<String>())),
+                ))
+                .child(labelled_mono(
+                    "Upload root: ",
+                    field(|c| c.app_root.clone()),
+                ))
+                .child(
+                    text(move || {
+                        let human = if has_time() {
+                            expires_human(expires_in())
+                        } else {
+                            "checking...".into()
+                        };
+                        format!("Access token: {human}")
+                    })
+                    .text_xs(),
+                ),
+        )
+}
+
+/// `label <span class="font-mono">value</span>` in `text-xs`.
+fn labelled_mono(label: &'static str, value: impl Fn() -> String + 'static) -> View {
+    view()
+        .flex_row()
+        .flex_wrap()
+        .child(text(label).text_xs())
+        .child(mono(value).text_xs())
+}
+
+/// Text in the theme's monospaced font.
+fn mono(content: impl IntoReactive<SharedString>) -> Text {
+    text(content).font_family(move || theme().font_mono.clone().unwrap_or_else(|| "Menlo".into()))
+}
+
+/// Inline `<code>`: mono on the secondary background.
+fn code(content: &'static str) -> View {
+    view()
+        .px_1()
+        .rounded_sm()
+        .bg(move || theme().secondary)
+        .child(mono(content).text_xs())
+}
+
+fn sign_in_form(
+    app_key: Signal<String>,
+    token_input: Signal<String>,
+    app_root: Signal<String>,
+    show_token: Signal<bool>,
+    busy: Signal<bool>,
+    open_auth_url: impl Fn() + 'static,
+    login: impl Fn() + 'static,
+) -> View {
+    let key_missing = move || app_key.with(|k| k.trim().is_empty());
+    let token_missing = move || token_input.with(|t| t.trim().is_empty());
+    let hint = |content: &'static str| ui::muted(content).text_xs();
+    view()
+        .gap_3()
+        .child(collapsible_help())
+        .child(
+            view().gap(px(6.0)).child(small_label("AppKey")).child(
+                ui::text_field(app_key)
+                    .label("AppKey")
+                    .placeholder("Your Baidu AppKey from pan.baidu.com/union/console"),
+            ),
+        )
+        .child(
+            view().flex_row().child(
+                ui::button_with(Variant::Outline, BtnSize::Sm, None, "Open Authorization Page")
+                    .disabled(key_missing)
+                    .on_press(open_auth_url),
+            ),
+        )
+        .child(
+            view()
+                .gap(px(6.0))
+                .child(small_label("Access Token"))
+                .child(secret_field(
+                    move || token_input.get(),
+                    move |next| token_input.set(next),
+                    "Access Token",
+                    show_token,
+                    "Paste the access_token or full redirect URL here",
+                    ("Show token", "Hide token"),
+                    || false,
+                ))
+                .child(hint(
+                    "After authorizing in the browser, copy the access token from the redirect page and paste it here.",
+                )),
+        )
+        .child(
+            view()
+                .gap(px(6.0))
+                .child(small_label("Upload directory"))
+                .child(
+                    ui::text_field(app_root)
+                        .label("Upload directory")
+                        .placeholder("/apps/biblio")
+                        .font_family(move || {
+                            theme().font_mono.clone().unwrap_or_else(|| "Menlo".into())
+                        }),
+                )
+                .child(
+                    view()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .child(hint("Absolute path under your Baidu Pan. Must live inside an "))
+                        .child(code("/apps/..."))
+                        .child(hint(" directory; biblio creates it implicitly on first upload.")),
+                )
+                .child(when(
+                    move || app_root.with(|r| !r.is_empty() && !r.starts_with("/apps/")),
+                    || {
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap_1()
+                            .text_color(move || theme().destructive)
+                            .child(icon_sized(Icon::AlertCircle, 12.0))
+                            .child(
+                                text("Baidu OpenAPI requires paths under /apps/ — uploads may fail")
+                                    .text_xs(),
+                            )
+                    },
+                )),
+        )
+        .child(
+            view().flex_row().child(
+                ui::btn(Variant::Default, BtnSize::Sm)
+                    .accessibility_label("Connect")
+                    .disabled(move || busy.get() || token_missing() || key_missing())
+                    .on_press(login)
+                    .child(when(busy, ui::spinner))
+                    .child(ui::btn_label("Connect", BtnSize::Sm)),
+            ),
+        )
+}
+
+/// "How to get your AppKey and Access Token", folded by default.
+fn collapsible_help() -> View {
+    let open = signal(false);
+    let step = |n: usize, parts: View| {
+        view()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .child(text(format!("{n}. ")).text_xs())
+            .child(parts)
+    };
+    let words = |content: &'static str| text(content).text_xs();
+    view()
+        .rounded_lg()
+        .border_1()
+        .border_color(move || theme().border)
+        .child(
+            button()
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .w_full()
+                .p_2()
+                .transition_colors()
+                .duration(200.0)
+                .hover(|s| s.bg(move || theme().secondary.opacity(0.5)))
+                .on_press(move || open.update(|o| *o = !*o))
+                .child(
+                    icon_sized(Icon::ChevronRight, 12.0)
+                        .transition_transform()
+                        .duration(200.0)
+                        .rotate(move || {
+                            Radians(if open.get() {
+                                std::f32::consts::FRAC_PI_2
+                            } else {
+                                0.0
+                            })
+                        }),
+                )
+                .child(
+                    text("How to get your AppKey and Access Token")
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM),
+                ),
+        )
+        .child(when(open, move || {
+            view()
+                .px_2()
+                .pb_2()
+                .gap_1()
+                .text_color(move || theme().muted_foreground)
+                .child(step(
+                    1,
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .child(words("Create an app at "))
+                        .child(
+                            link()
+                                .href("https://pan.baidu.com/union/console")
+                                .text_color(move || theme().primary)
+                                .underline()
+                                .child(text("pan.baidu.com/union/console").text_xs()),
+                        ),
+                ))
+                .child(step(
+                    2,
+                    view().child(words("Copy the AppKey from your app's settings")),
+                ))
+                .child(step(
+                    3,
+                    view().child(words(
+                        "Enter the AppKey below and click \"Open Authorization Page\"",
+                    )),
+                ))
+                .child(step(
+                    4,
+                    view().child(words("Log into Baidu and authorize the app")),
+                ))
+                .child(step(
+                    5,
+                    view()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .child(words("On the redirect page, copy the "))
+                        .child(code("access_token"))
+                        .child(words(" from the URL")),
+                ))
+                .child(step(
+                    6,
+                    view().child(words("Paste it in the Access Token field below")),
+                ))
+        }))
+}
+
+/// Re-encrypt progress: files that reached a terminal state, of `total`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Progress {
+    done: i64,
+    total: i64,
+    failed: i64,
+}
+
+/// The recovery key backup and the "encrypt existing cloud files" backfill,
+/// shown while connected.
+fn encryption_tools() -> View {
+    let backend = backend();
+    let legacy_count = signal(None::<i64>);
+    let progress = signal(None::<Progress>);
+    let running = signal(false);
+    let recovery_key = signal(None::<String>);
+    let show_key = signal(false);
+    let copied = signal(false);
+    let err = signal(None::<String>);
+
+    let refresh_count = move || {
+        backend.run(
+            remote_legacy_count,
+            move |count| legacy_count.set(Some(count)),
+            move |_| legacy_count.set(None),
+        );
+    };
+    refresh_count();
+
+    // The worker emits an event per file; count terminal states against the
+    // total queued, and stop when every queued file has reached one. Core
+    // events arrive in the root's task: run under this view so the count
+    // refresh goes with it.
+    let owner = Owner::current();
+    listen("remote-reencrypt-progress", move |payload| {
+        owner.run(|| {
+            let status = payload.get("status").and_then(|s| s.as_str()).unwrap_or("");
+            if !matches!(status, "success" | "error" | "skipped") {
+                return;
+            }
+            let Some(mut p) = progress.get_untracked() else {
+                return;
+            };
+            p.done += 1;
+            if status == "error" {
+                p.failed += 1;
+            }
+            progress.set(Some(p));
+            if running.get_untracked() && p.done >= p.total {
+                running.set(false);
+                refresh_count();
+            }
+        })
+    });
+
+    let encrypt_all = move || {
+        err.set(None);
+        backend.run(
+            file_reencrypt_legacy,
+            move |total| {
+                if total == 0 {
+                    refresh_count();
+                    return;
+                }
+                batch(|| {
+                    progress.set(Some(Progress {
+                        done: 0,
+                        total,
+                        failed: 0,
+                    }));
+                    running.set(true);
+                });
+            },
+            move |e| err.set(Some(e)),
+        );
+    };
+
+    let toggle_key = move || {
+        err.set(None);
+        if recovery_key.with_untracked(Option::is_some) {
+            show_key.update(|s| *s = !*s);
+            return;
+        }
+        backend.run(
+            remote_recovery_key,
+            move |key| {
+                batch(|| {
+                    recovery_key.set(Some(key));
+                    show_key.update(|s| *s = !*s);
+                })
+            },
+            move |e| err.set(Some(e)),
+        );
+    };
+
+    let copy_key = move || {
+        err.set(None);
+        let put = move |key: String| {
+            recovery_key.set(Some(key.clone()));
+            drop(set_clipboard(key));
+            copied.set(true);
+            set_timeout(Duration::from_secs(2), move || copied.set(false));
+        };
+        match recovery_key.get_untracked() {
+            Some(key) => put(key),
+            None => backend.run(remote_recovery_key, put, move |e| err.set(Some(e))),
+        }
+    };
+
+    let count_line = move || {
+        if running.get()
+            && let Some(p) = progress.get()
+        {
+            let failed = if p.failed > 0 {
+                format!(" ({} failed)", p.failed)
+            } else {
+                String::new()
+            };
+            return format!("Encrypting {} / {}{failed}…", p.done, p.total);
+        }
+        let n = legacy_count.get().unwrap_or(0);
+        format!(
+            "{n} file{} uploaded before encryption {} still stored raw on Baidu.",
+            if n == 1 { "" } else { "s" },
+            if n == 1 { "is" } else { "are" }
+        )
+    };
+
+    view()
+        .gap_3()
+        .p_3()
+        .rounded_xl()
+        .border_1()
+        .border_color(move || theme().border)
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .child(icon_sized(Icon::Lock, 14.0).text_color(move || theme().primary))
+                .child(text("Encryption").text_xs().font_weight(FontWeight::SEMIBOLD)),
+        )
+        .child(
+            view()
+                .gap(px(6.0))
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            ui::btn(Variant::Outline, BtnSize::Sm)
+                                .on_press(toggle_key)
+                                .child(icon_sized(Icon::KeyRound, 12.0))
+                                .child(ui::btn_label(
+                                    move || {
+                                        if show_key.get() {
+                                            "Hide recovery key"
+                                        } else {
+                                            "Show recovery key"
+                                        }
+                                    },
+                                    BtnSize::Sm,
+                                )),
+                        )
+                        .child(when(
+                            move || recovery_key.with(Option::is_some),
+                            move || {
+                                ui::btn(Variant::Ghost, BtnSize::Sm)
+                                    .on_press(copy_key)
+                                    .child(dynamic(move || {
+                                        icon_sized(
+                                            if copied.get() { Icon::Check } else { Icon::Copy },
+                                            12.0,
+                                        )
+                                        .into_element()
+                                    }))
+                                    .child(ui::btn_label(
+                                        move || if copied.get() { "Copied" } else { "Copy" },
+                                        BtnSize::Sm,
+                                    ))
+                            },
+                        )),
+                )
+                .child(when(
+                    move || show_key.get() && recovery_key.with(Option::is_some),
+                    move || {
+                        view()
+                            .rounded_lg()
+                            .bg(move || theme().secondary)
+                            .px_2()
+                            .py(px(6.0))
+                            .child(
+                                mono(move || recovery_key.get().unwrap_or_default())
+                                    .text_size(px(11.0))
+                                    .selectable(true),
+                            )
+                    },
+                ))
+                .child(
+                    view()
+                        .flex_row()
+                        .items_start()
+                        .gap_1()
+                        .text_color(move || token("warning"))
+                        .child(icon_sized(Icon::AlertCircle, 12.0).mt(px(2.0)))
+                        .child(
+                            text(
+                                "Copy this key and back it up somewhere safe and offline. Without it, encrypted cloud files cannot be recovered if this device's database is lost.",
+                            )
+                            .text_xs()
+                            .flex_1(),
+                        ),
+                ),
+        )
+        .child(
+            view()
+                .border_t_1()
+                .border_color(move || theme().border)
+                .pt_3()
+                .child(dynamic(move || {
+                    // Shape only: nothing, all encrypted, or the backfill.
+                    let shape = match legacy_count.get() {
+                        None => 0,
+                        Some(0) if !running.get() => 1,
+                        Some(_) => 2,
+                    };
+                    untracked(move || match shape {
+                        0 => view().into_element(),
+                        1 => view()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.0))
+                            .text_color(move || token("success"))
+                            .child(icon_sized(Icon::ShieldCheck, 14.0))
+                            .child(text("All cloud files are encrypted.").text_xs())
+                            .into_element(),
+                        _ => view()
+                            .gap_2()
+                            .child(ui::muted(count_line).text_xs())
+                            .child(
+                                view().flex_row().child(
+                                    ui::btn(Variant::Default, BtnSize::Sm)
+                                        .disabled(running)
+                                        .on_press(encrypt_all)
+                                        .child(dynamic(move || {
+                                            if running.get() {
+                                                ui::spinner().into_element()
+                                            } else {
+                                                icon_sized(Icon::Lock, 12.0).into_element()
+                                            }
+                                        }))
+                                        .child(ui::btn_label(
+                                            move || {
+                                                if running.get() {
+                                                    "Encrypting…"
+                                                } else {
+                                                    "Encrypt existing files"
+                                                }
+                                            },
+                                            BtnSize::Sm,
+                                        )),
+                                ),
+                            )
+                            .into_element(),
+                    })
+                })),
+        )
+        .child(when(
+            move || err.with(Option::is_some),
+            move || error_box(move || err.get().unwrap_or_default(), None),
+        ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_a_bare_token() {
+        assert_eq!(parse_token_input("   "), None);
+        assert_eq!(
+            parse_token_input("  abc.def "),
+            Some(ParsedToken {
+                access_token: "abc.def".into(),
+                expires_in_secs: DEFAULT_EXPIRES_IN,
+            })
+        );
+    }
+
+    #[test]
+    fn parses_a_redirect_url() {
+        let url = "http://openapi.baidu.com/oauth/2.0/login_success#expires_in=2592000&access_token=121.abc&session_secret=&scope=basic";
+        assert_eq!(
+            parse_token_input(url),
+            Some(ParsedToken {
+                access_token: "121.abc".into(),
+                expires_in_secs: 2_592_000,
+            })
+        );
+        assert_eq!(
+            parse_token_input("x#access_token=t1&expires_in=60abc"),
+            Some(ParsedToken {
+                access_token: "t1".into(),
+                expires_in_secs: 60,
+            })
+        );
+        // `?access_token=` is not a fragment parameter: the whole text is the token.
+        assert_eq!(
+            parse_token_input("x?access_token=t1").map(|p| p.access_token),
+            Some("x?access_token=t1".into())
+        );
+        // An empty value does not match, as the regex's `[^&#]+` does not.
+        assert_eq!(
+            parse_token_input("x#access_token=&y").map(|p| p.access_token),
+            Some("x#access_token=&y".into())
+        );
+        assert_eq!(
+            parse_token_input("x#access_token=&access_token=t2").map(|p| p.access_token),
+            Some("t2".into())
+        );
+    }
+
+    #[test]
+    fn writes_the_token_lifetime() {
+        assert_eq!(expires_human(0), "expired");
+        assert_eq!(expires_human(-5), "expired");
+        assert_eq!(expires_human(90_061), "1d 1h");
+        assert_eq!(expires_human(3_661), "1h 1m");
+        assert_eq!(expires_human(86_400), "24h 0m");
+    }
+}
