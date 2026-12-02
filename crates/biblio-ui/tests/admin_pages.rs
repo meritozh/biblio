@@ -84,6 +84,7 @@ fn creates_edits_activates_and_deletes_a_prompt() -> Result<(), String> {
     app.wait_for("text:Create Prompt")?;
     assert!(!app.screen().enabled("role:button[Create]")?);
     assert!(app.screen().selected("label:Content analysis")?);
+    app.wait_for("label:Comic")?;
     app.press("label:Comic")?;
     app.wait_for("label:Cover detection")?;
     assert!(app.screen().selected("label:Filename extraction")?);

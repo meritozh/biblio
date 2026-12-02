@@ -4,7 +4,7 @@
 
 use crate::{
     errors::translate_error,
-    model::category_schema::{coerce_schema_slug, prompt_steps_for, schema_label},
+    model::category_schema::{all_schemas, coerce_schema_slug, prompt_steps_for, schema_label},
     runtime::{Backend, backend},
     store::{AppState, app},
     ui::{self, ActionDialog, BadgeVariant, BtnSize, Icon, Variant},
@@ -542,7 +542,10 @@ fn create_dialog(page: Page) -> impl IntoElement {
                                     .accessibility_label("Schema")
                                     .gap_2()
                                     .child(each(
-                                        move || schemas.get(),
+                                        // The built-in seeds until the
+                                        // library's schemas arrive, as the
+                                        // step list already does.
+                                        move || schemas.with(|s| all_schemas(s).to_vec()),
                                         |d| d.schema.id.clone(),
                                         move |def, _| {
                                             let id = def.get_untracked().schema.id;
