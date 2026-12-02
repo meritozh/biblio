@@ -28,6 +28,7 @@ const NAV_LINKS: [(Route, &str, Icon); 6] = [
 pub fn shell() -> impl IntoElement {
     let state = AppState::new();
     provide_context(state);
+    crate::model::file_store::provide_file_store();
     state.load_schemas();
     state.load_categories();
     view()

@@ -2,6 +2,7 @@
 
 pub mod appearance;
 pub mod errors;
+pub mod model;
 pub mod pages;
 pub mod runtime;
 pub mod settings;
