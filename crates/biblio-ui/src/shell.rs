@@ -38,26 +38,30 @@ pub fn shell() -> impl IntoElement {
         .bg(move || theme().background)
         .text_color(move || theme().foreground)
         .child(
-            h_resizable()
+            // An open book covers the window. The library stays mounted
+            // beneath it, so returning finds it where it was.
+            view()
                 .flex_1()
-                // An open book covers the window; the library stays mounted
-                // beneath it, so returning finds it where it was.
                 .style_when(move || book.is_open(), |s| s.hidden())
-                .handle_class("w-1 hover:bg-primary/10 active:bg-primary/20")
                 .child(
-                    resizable_panel()
-                        .size(px(SIDEBAR_DEFAULT))
-                        .size_range(px(SIDEBAR_MIN)..px(SIDEBAR_MAX))
-                        .child(sidebar()),
-                )
-                .child(
-                    resizable_panel().child(view().flex_1().overflow_hidden().child(dynamic(
-                        move || {
-                            let route = state.route.get();
-                            let _ = state.visit.get();
-                            untracked(|| pages::page(route))
-                        },
-                    ))),
+                    h_resizable()
+                        .flex_1()
+                        .handle_class("w-1 hover:bg-primary/10 active:bg-primary/20")
+                        .child(
+                            resizable_panel()
+                                .size(px(SIDEBAR_DEFAULT))
+                                .size_range(px(SIDEBAR_MIN)..px(SIDEBAR_MAX))
+                                .child(sidebar()),
+                        )
+                        .child(
+                            resizable_panel().child(view().flex_1().overflow_hidden().child(
+                                dynamic(move || {
+                                    let route = state.route.get();
+                                    let _ = state.visit.get();
+                                    untracked(|| pages::page(route))
+                                }),
+                            )),
+                        ),
                 ),
         )
         .child(reader::layer())

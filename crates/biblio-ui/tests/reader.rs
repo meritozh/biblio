@@ -3,27 +3,38 @@
 //! outline, find, chapter rules, encodings, the Settings section and the
 //! external application.
 
-#![allow(dead_code)]
-
 use biblio_core::{
     Library,
     commands::{
+        cache::{CopyState, ExternalOpener},
         category::category_create,
         file::create_replace::{file_create, file_get},
         settings::settings_set,
     },
     text_reader::{
-        book::ReadingPosition,
-        store::{ReaderState, ReaderStore},
+        CancellationToken,
+        book::{Encoding, ReadingPosition, TextBook},
+        rules,
+        store::{BookEdit, BookRule, DefaultRule, ReaderState, ReaderStore, TxtOpener},
     },
 };
+use biblio_ui::reader::{FontFamilies, OpenServices, Scanner};
 use nsh_core::prelude::*;
 use nsh_engine::EngineConfig;
 use nsh_testing::Headless;
 use std::{
+    fs::File,
+    io::{BufWriter, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
+    rc::Rc,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+        mpsc,
+    },
     time::Duration,
 };
+use tokio::sync::watch;
 
 const WAIT: Duration = Duration::from_secs(10);
 
@@ -150,6 +161,23 @@ fn open(w: &mut Headless, name: &str) -> Result<(), String> {
     click(w, &format!("View {name}"))
 }
 
+/// Lets the window run a moment (a late result would show by then).
+fn pause(w: &mut Headless) {
+    let _ = w.wait_until("a moment passes", Duration::from_millis(400), |_| false);
+}
+
+/// Runs the window until `done` holds (for effects outside the screen).
+fn until(w: &mut Headless, what: &str, done: impl Fn() -> bool) -> Result<(), String> {
+    let deadline = std::time::Instant::now() + WAIT;
+    while !done() {
+        if std::time::Instant::now() > deadline {
+            return Err(format!("{what} never happened"));
+        }
+        let _ = w.wait_until(what, Duration::from_millis(50), |_| false);
+    }
+    Ok(())
+}
+
 fn back(w: &mut Headless) -> Result<(), String> {
     click(w, "Back to library")
 }
@@ -177,5 +205,550 @@ fn opens_from_the_library_and_returns_to_it() -> Result<(), String> {
     w.wait_for("label:Another book.")?;
     w.press_key("mod+[")?;
     w.wait_for("label:View Other")?;
+    Ok(())
+}
+
+#[test]
+fn returning_keeps_the_library_scroll_and_selection_only_selects() -> Result<(), String> {
+    let names: Vec<String> = (0..60).map(|i| format!("Book {i:02}")).collect();
+    let books: Vec<(&str, &[u8])> = names
+        .iter()
+        .map(|n| (n.as_str(), b"Some text." as &[u8]))
+        .collect();
+    let books = Books::new(&books);
+    let mut w = books.window();
+    w.wait_for("label:View Book 00")?;
+    w.scroll("label:View Book 00", px(2400.))?;
+    w.wait_for_gone("label:View Book 00", WAIT)?;
+    let shown = w
+        .screen()
+        .texts()
+        .iter()
+        .find_map(|t| t.strip_prefix("Book ").map(|n| format!("Book {n}")))
+        .ok_or("no card on screen")?;
+    open(&mut w, &shown)?;
+    w.wait_for("label:Some text.")?;
+    back(&mut w)?;
+    // The grid shows the same rows again (give or take one).
+    let index: usize = shown[5..].parse().unwrap();
+    w.wait_until("the library where it was", WAIT, |s| {
+        (index.saturating_sub(5)..index + 10).any(|i| {
+            s.matches(&format!("label:View Book {i:02}"))
+                .unwrap_or(false)
+        })
+    })?;
+    assert!(!w.screen().matches("label:View Book 00")?, "still scrolled");
+
+    // In selection mode a click only selects.
+    w.press("role:button[Select]")?;
+    w.wait_for("text:Select files")?;
+    click(&mut w, &format!("Toggle selection of {shown}"))?;
+    w.wait_for("text:1 file selected")?;
+    pause(&mut w);
+    assert!(!w.screen().matches("id:reader")?);
+    Ok(())
+}
+
+#[test]
+fn resumes_at_the_saved_paragraph_after_reopening_the_app() -> Result<(), String> {
+    let content = (0..600)
+        .map(|n| format!("Passage {n:04} with a sentence that can wrap across the window.\n"))
+        .collect::<String>();
+    let books = Books::new(&[("Book", content.as_bytes())]);
+    let mut w = books.window();
+    open(&mut w, "Book")?;
+    w.wait_for("id:reader-viewport")?;
+    w.wait_for("label:/^Passage 0000/")?;
+    w.press("label:Book text")?;
+    for _ in 0..5 {
+        w.press_key("pagedown")?;
+    }
+    w.wait_for_gone("label:/^Passage 0000/", WAIT)?;
+    drop(w);
+    let at = books
+        .eventually("a position past the first screens", |s| {
+            s.book
+                .as_ref()
+                .and_then(|b| b.checkpoint.as_ref())
+                .is_some_and(|c| c.at.paragraph > 1000)
+        })
+        .book
+        .unwrap()
+        .checkpoint
+        .unwrap()
+        .at;
+    let line = content[at.paragraph as usize..].lines().next().unwrap();
+
+    let mut w = books.window();
+    open(&mut w, "Book")?;
+    w.wait_for(&format!("id:reader-viewport >> label:{line}"))?;
+    // A narrower window reflows the text around the same passage.
+    w.set_viewport(size(px(680.), px(720.)))?;
+    w.wait_for(&format!("id:reader-viewport >> label:{line}"))?;
+    drop(w);
+    std::thread::sleep(Duration::from_millis(600));
+    assert_eq!(books.saved(0).map(|a| a.paragraph), Some(at.paragraph));
+    Ok(())
+}
+
+fn journey() -> String {
+    let mut source = String::from("序言\n");
+    for (n, title) in [(1, "第一章 山行"), (2, "第二章 渡口"), (3, "第三章 归途")] {
+        source.push_str(title);
+        source.push('\n');
+        for i in 0..400 {
+            source.push_str(&format!(
+                "段落{n}-{i:03}。清晨的雨落在石阶上，他收起书卷，向渡口走去。\n"
+            ));
+        }
+    }
+    source
+}
+
+#[test]
+fn jumps_through_the_outline_of_chinese_chapters() -> Result<(), String> {
+    let source = journey();
+    let books = Books::new(&[("Journey", source.as_bytes())]);
+    let mut w = books.window();
+    open(&mut w, "Journey")?;
+    w.wait_for("label:序言")?;
+    w.wait_for("text:3 chapters")?;
+    click(&mut w, "Contents")?;
+    w.wait_for("label:/^扉页 ·/")?;
+    click(&mut w, "/^第三章 归途 ·/")?;
+    w.wait_for("id:reader-viewport >> text:第三章 归途")?;
+    w.wait_for("id:reader-viewport >> label:/^段落3-000/")?;
+    w.wait_until("the heading is set larger and bolder", WAIT, |s| {
+        let title = s.span_style("id:reader-viewport >> text:第三章 归途");
+        let body = s.span_style("id:reader-viewport >> text:/段落3-000/");
+        matches!((title, body), (Ok(t), Ok(b)) if t.font_size > b.font_size && t.font_weight > b.font_weight)
+    })?;
+    // Back to the text before the first chapter.
+    click(&mut w, "/^扉页 ·/")?;
+    w.wait_for("id:reader-viewport >> label:序言")?;
+    Ok(())
+}
+
+#[test]
+fn finds_next_and_previous_across_windows() -> Result<(), String> {
+    let mut contents = "ordinary line\n".repeat(2047);
+    contents.push_str("left needle here\n");
+    contents.push_str(&"ordinary line\n".repeat(30000));
+    contents.push_str("right needle here\n");
+    contents.push_str(&"last line\n".repeat(50));
+    let books = Books::new(&[("Book", contents.as_bytes())]);
+    let mut w = books.window();
+    open(&mut w, "Book")?;
+    w.wait_for("id:reader-viewport")?;
+    w.press_key("mod+f")?;
+    w.wait_for("label:Find text")?;
+    w.type_text("label:Find text", "needle")?;
+    for (action, line) in [
+        (None, "left needle here"),
+        (Some("Next match"), "right needle here"),
+        (Some("Previous match"), "left needle here"),
+        (Some("Previous match"), "right needle here"),
+    ] {
+        if let Some(name) = action {
+            click(&mut w, name)?;
+        }
+        w.wait_until(&format!("{line} highlighted"), WAIT, |screen| {
+            screen
+                .span_style(&format!("label:{line} >> text:needle"))
+                .is_ok_and(|s| s.background.is_some())
+        })?;
+    }
+    w.clear("label:Find text")?;
+    w.wait_until("no highlight", WAIT, |screen| {
+        screen
+            .span_style("label:right needle here >> text:needle")
+            .map_or(true, |s| s.background.is_none())
+    })?;
+    click(&mut w, "Close find")?;
+    w.wait_for_gone("label:Find text", WAIT)?;
+    Ok(())
+}
+
+fn rules_dialog(w: &mut Headless) -> Result<(), String> {
+    click(w, "Reading settings")?;
+    w.wait_for("role:button[Chapter rules]")?;
+    w.press("role:button[Chapter rules]")?;
+    w.wait_for("label:New rule")
+}
+
+#[test]
+fn previews_a_rule_then_applies_it_to_the_book() -> Result<(), String> {
+    let books = Books::new(&[("Book", b"Intro\nChapter 1\nDogs\n1\nCat\n2\nB")]);
+    let mut w = books.window();
+    open(&mut w, "Book")?;
+    w.wait_for("text:1 chapter")?;
+    rules_dialog(&mut w)?;
+    w.wait_for("text:Detected · 英文章节")?;
+    click(&mut w, "纯数字")?;
+    w.wait_for("text:Preview · 2 chapters")?;
+    w.wait_for("text:1 · 3")?;
+    // Cancelling the preview keeps the outline.
+    click(&mut w, "Cancel selection")?;
+    click(&mut w, "Close chapter rules")?;
+    click(&mut w, "Contents")?;
+    w.wait_for("label:Chapter 1 · 10")?;
+    rules_dialog(&mut w)?;
+    click(&mut w, "纯数字")?;
+    w.wait_for("text:Preview · 2 chapters")?;
+    click(&mut w, "Apply to this book")?;
+    w.wait_for("text:Default · 自动检测   This book · 纯数字")?;
+    click(&mut w, "Close chapter rules")?;
+    click(&mut w, "Contents")?;
+    w.wait_for("label:2 · 1")?;
+    drop(w);
+    let saved = books.eventually("the book's rule", |s| {
+        s.book.as_ref().is_some_and(|b| b.rule != BookRule::Inherit)
+    });
+    assert_eq!(saved.book.unwrap().rule, BookRule::Fixed("digits".into()));
+    assert_eq!(saved.default_rule, DefaultRule::Auto);
+    Ok(())
+}
+
+#[test]
+fn creates_tests_applies_and_deletes_a_template_rule() -> Result<(), String> {
+    let books = Books::new(&[("Book", b"Volume 1\nAct 1\nA\nAct 2\nB\nChapter 1\nC")]);
+    let mut w = books.window();
+    open(&mut w, "Book")?;
+    w.wait_for("text:1 chapter")?;
+    rules_dialog(&mut w)?;
+    click(&mut w, "New rule")?;
+    w.type_text("label:Rule name", "Acts")?;
+    w.type_text("label:Chapter expression", "Act ")?;
+    click(&mut w, "{序号}")?;
+    assert_eq!(
+        w.screen().input_text("label:Chapter expression")?,
+        Some("Act {序号}")
+    );
+    w.type_text("label:Volume expression", "Volume ")?;
+    click(&mut w, "{序号}")?;
+    for (sample, result) in [
+        ("Act 1", "Chapter"),
+        ("Volume 9", "Volume"),
+        ("Words", "No match"),
+    ] {
+        w.clear("label:Example heading")?;
+        w.type_text("label:Example heading", sample)?;
+        click(&mut w, "Test example")?;
+        w.wait_for(&format!("text:Example · {result}"))?;
+    }
+    click(&mut w, "Save rule")?;
+    w.wait_for("text:Preview · 2 chapters")?;
+    click(&mut w, "Apply to this book")?;
+    w.wait_for("text:Default · 自动检测   This book · Acts")?;
+    click(&mut w, "Close chapter rules")?;
+    w.wait_for("text:2 chapters")?;
+    click(&mut w, "Contents")?;
+    w.wait_for("label:Volume 1 · 0")?;
+    // The chapter runs to the next heading of this rule.
+    w.wait_for("label:Act 2 · 10")?;
+
+    // Deleting it returns the book to the global default.
+    rules_dialog(&mut w)?;
+    click(&mut w, "Acts")?;
+    click(&mut w, "Delete rule")?;
+    w.wait_for("text:Default · 自动检测   This book · 自动检测")?;
+    click(&mut w, "Close chapter rules")?;
+    w.wait_for("text:1 chapter")?;
+    click(&mut w, "Contents")?;
+    w.wait_for("label:Chapter 1 · 1")?;
+    drop(w);
+    let state = books.eventually("the rule gone", |s| {
+        s.book.as_ref().is_some_and(|b| b.rule == BookRule::Inherit)
+            && s.rules.iter().all(|r| r.draft.name != "Acts")
+    });
+    assert_eq!(state.default_rule, DefaultRule::Auto);
+    Ok(())
+}
+
+/// "第一章 山行\n清晨的雨落在石阶上。\n第二章 渡口\n他收起书卷，向渡口走去。\n" in GBK.
+const GBK_BOOK: &[u8] = b"\xb5\xda\xd2\xbb\xd5\xc2 \xc9\xbd\xd0\xd0\n\xc7\xe5\xb3\xbf\xb5\xc4\xd3\xea\xc2\xe4\xd4\xda\xca\xaf\xbd\xd7\xc9\xcf\xa1\xa3\n\xb5\xda\xb6\xfe\xd5\xc2 \xb6\xc9\xbf\xda\n\xcb\xfb\xca\xd5\xc6\xf0\xca\xe9\xbe\xed\xa3\xac\xcf\xf2\xb6\xc9\xbf\xda\xd7\xdf\xc8\xa5\xa1\xa3\n";
+
+#[test]
+fn previews_and_applies_an_encoding_override() -> Result<(), String> {
+    let books = Books::new(&[("GBK", GBK_BOOK)]);
+    // A wrong saved override shows mojibake until it is corrected.
+    with_db(&books.profile, async |db| {
+        ReaderStore::new(db)
+            .edit_book(books.paths[0].0, BookEdit::Encoding(Some(Encoding::Utf8)))
+            .await
+            .unwrap()
+    });
+    let mut w = books.window();
+    open(&mut w, "GBK")?;
+    w.wait_for("id:reader-viewport")?;
+    assert!(!w.shows("清晨的雨落在石阶上。"));
+    click(&mut w, "Reading settings")?;
+    click(&mut w, "Book encoding")?;
+    w.wait_for("text:Current encoding · UTF-8")?;
+    click(&mut w, "GBK")?;
+    w.wait_for("text:/清晨的雨落在石阶上/")?;
+    // Cancel keeps the book as it was.
+    click(&mut w, "Cancel encoding")?;
+    w.wait_for_gone("label:Confirm encoding", WAIT)?;
+    assert!(!w.shows("清晨的雨落在石阶上。"));
+    click(&mut w, "Book encoding")?;
+    click(&mut w, "GBK")?;
+    w.wait_for("text:/清晨的雨落在石阶上/")?;
+    click(&mut w, "Confirm encoding")?;
+    w.wait_for("id:reader-viewport >> label:清晨的雨落在石阶上。")?;
+    w.wait_for("text:2 chapters")?;
+    drop(w);
+    let state = books.eventually("the encoding saved", |s| {
+        s.book
+            .as_ref()
+            .is_some_and(|b| b.encoding == Some(Encoding::Gbk))
+    });
+    assert!(state.book.is_some());
+    assert_eq!(std::fs::read(&books.paths[0].1).unwrap(), GBK_BOOK);
+    Ok(())
+}
+
+#[test]
+fn opens_a_gbk_book_with_chinese_chapters_by_detection() -> Result<(), String> {
+    let books = Books::new(&[("GBK", GBK_BOOK)]);
+    let mut w = books.window();
+    open(&mut w, "GBK")?;
+    w.wait_for("id:reader-viewport >> label:清晨的雨落在石阶上。")?;
+    w.wait_for("text:2 chapters")?;
+    click(&mut w, "Contents")?;
+    w.wait_for("label:第二章 渡口 · 12")?;
+    Ok(())
+}
+
+fn settings_reader(w: &mut Headless) -> Result<(), String> {
+    click(w, "Settings")?;
+    w.wait_for("role:button[Reader]")?;
+    w.press("role:button[Reader]")?;
+    w.wait_for("label:Reset typography")
+}
+
+#[test]
+fn settings_and_the_reader_share_the_reading_preferences() -> Result<(), String> {
+    let books = Books::new(&[("Book", b"Start\n\n  \n\t\n  Line with indent\nMarker\n")]);
+    let mut w = books
+        .window_with(|| provide_context(FontFamilies(vec!["Test Reader Serif".into()].into())));
+    settings_reader(&mut w)?;
+    click(&mut w, "Font family")?;
+    w.press("text:Test Reader Serif")?;
+    click(&mut w, "Increase font size")?;
+    w.wait_for("text:19 pt")?;
+    click(&mut w, "Increase line height")?;
+    w.wait_for("text:1.7×")?;
+    click(&mut w, "Refine paragraphs")?;
+    click(&mut w, "Close")?;
+    open(&mut w, "Book")?;
+    w.wait_for("text:  Line with indent")?;
+    w.wait_until("the Settings typography reaches the reader", WAIT, |s| {
+        s.span_style("text:/^Start$/").is_ok_and(|style| {
+            style.font_size == px(19.)
+                && style.line_height == px(19. * 1.7)
+                && style
+                    .font_family
+                    .as_ref()
+                    .is_some_and(|f| f.name().as_ref() == "Test Reader Serif")
+        })
+    })?;
+    assert!(w.screen().texts().contains(&"\t"), "blank lines kept");
+    // A change in the reader reaches Settings.
+    click(&mut w, "Reading settings")?;
+    click(&mut w, "Increase font size")?;
+    w.wait_until("the book enlarges", WAIT, |s| {
+        s.span_style("text:/^Start$/")
+            .is_ok_and(|style| style.font_size == px(20.))
+    })?;
+    click(&mut w, "Refine paragraphs")?;
+    w.wait_until("blank lines merge", WAIT, |s| !s.texts().contains(&"\t"))?;
+    back(&mut w)?;
+    settings_reader(&mut w)?;
+    w.wait_for("text:20 pt")?;
+    click(&mut w, "Reset typography")?;
+    w.wait_for("text:18 pt")?;
+    click(&mut w, "Close")?;
+    drop(w);
+    let state = books.eventually("defaults restored", |s| {
+        s.typography.size == 18. && s.typography.family.is_none()
+    });
+    assert!(state.collapse_blanks, "reset keeps Refine paragraphs");
+    Ok(())
+}
+
+struct Launcher(Arc<Mutex<Vec<(PathBuf, String)>>>);
+
+impl ExternalOpener for Launcher {
+    fn launch(&self, path: &Path, program: Option<&str>) -> Result<(), String> {
+        self.0
+            .lock()
+            .unwrap()
+            .push((path.to_owned(), program.unwrap_or_default().into()));
+        Ok(())
+    }
+}
+
+#[test]
+fn the_external_application_opens_txt_without_the_reader() -> Result<(), String> {
+    let books = Books::new(&[("Book", b"Built-in text")]);
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let launched = calls.clone();
+    let mut w = books.window_with(move || {
+        provide_context(OpenServices {
+            launcher: Rc::new(Launcher(launched.clone())),
+            ..Default::default()
+        })
+    });
+    settings_reader(&mut w)?;
+    click(&mut w, "External application")?;
+    w.type_text("label:Application name or path", "Example Reader")?;
+    click(&mut w, "Save external application")?;
+    click(&mut w, "Close")?;
+    open(&mut w, "Book")?;
+    until(&mut w, "the program opens the book", || {
+        calls.lock().unwrap().len() == 1
+    })?;
+    assert!(!w.screen().matches("id:reader")?);
+    assert_eq!(
+        *calls.lock().unwrap(),
+        vec![(books.paths[0].1.clone(), "Example Reader".into())]
+    );
+    drop(w);
+    assert_eq!(
+        books.state(0).opener,
+        TxtOpener::External("Example Reader".into())
+    );
+    Ok(())
+}
+
+#[test]
+fn a_remote_book_waits_for_its_download_retries_and_goes_back() -> Result<(), String> {
+    let books = Books::new(&[("Book", b"Downloaded words")]);
+    let path = books.paths[0].1.clone();
+    let (tx, _) = watch::channel(CopyState::Queued);
+    let source = tx.clone();
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let requests = attempts.clone();
+    let mut w = books.window_with(move || {
+        let source = source.clone();
+        let requests = requests.clone();
+        provide_context(OpenServices {
+            readable: Rc::new(move |_, _| {
+                requests.fetch_add(1, Ordering::SeqCst);
+                let rx = source.subscribe();
+                Box::pin(async move { Ok(rx) })
+            }),
+            ..Default::default()
+        })
+    });
+    open(&mut w, "Book")?;
+    w.wait_for("text:Download queued…")?;
+    w.wait_for("id:reader-toolbar >> text:Book")?;
+    tx.send_replace(CopyState::Failed("Provider unavailable".into()));
+    w.wait_for("text:Provider unavailable")?;
+    tx.send_replace(CopyState::Downloading);
+    click(&mut w, "Retry")?;
+    w.wait_for("text:Downloading file…")?;
+    // Leaving abandons the open; a late copy does not bring it back.
+    back(&mut w)?;
+    w.wait_for("label:View Book")?;
+    tx.send_replace(CopyState::Ready(path.clone()));
+    pause(&mut w);
+    assert!(!w.screen().matches("id:reader")?);
+    open(&mut w, "Book")?;
+    w.wait_for("label:Downloaded words")?;
+    assert_eq!(attempts.load(Ordering::SeqCst), 3);
+    Ok(())
+}
+
+/// Writes 50 MiB of numbered passages, with marks at the start and at
+/// 32 MiB.
+fn write_sample(path: &Path) -> std::io::Result<()> {
+    const SIZE: u64 = 50 * 1024 * 1024;
+    let mut file = BufWriter::new(File::create(path)?);
+    for i in 0..SIZE / 128 {
+        let line = format!(
+            "Passage {i:06} | The ferry crosses the river. On the eastern bank, the keeper counts the lights."
+        );
+        writeln!(file, "{line:<127}")?;
+    }
+    for (at, text) in [
+        (0, "First book begins\nChapter 1\n"),
+        (MIDDLE, "Lower half begins\nChapter 2\n"),
+    ] {
+        file.seek(SeekFrom::Start(at))?;
+        file.write_all(text.as_bytes())?;
+    }
+    file.flush()
+}
+
+const MIDDLE: u64 = 32 * 1024 * 1024;
+
+#[test]
+fn reads_scrolls_and_leaves_while_the_outline_of_50_mib_is_blocked() -> Result<(), String> {
+    let books = Books::new(&[("Long", b""), ("Short", b"Chapter 1\nSecond book")]);
+    let path = books.paths[0].1.clone();
+    write_sample(&path).unwrap();
+    let book = TextBook::open(File::open(&path).unwrap(), None, &CancellationToken::new()).unwrap();
+    let checkpoint = book.checkpoint(ReadingPosition {
+        paragraph: MIDDLE,
+        restart: MIDDLE,
+    });
+    with_db(&books.profile, async |db| {
+        ReaderStore::new(db)
+            .edit_book(books.paths[0].0, BookEdit::Position(checkpoint))
+            .await
+            .unwrap()
+    });
+    // The first survey waits at the gate until the test releases it.
+    let (started, started_rx) = mpsc::channel();
+    let (release, gate) = mpsc::channel::<()>();
+    let (finished, finished_rx) = mpsc::channel();
+    let gate = Arc::new(Mutex::new(gate));
+    let first = Arc::new(AtomicUsize::new(0));
+    let mut w = books.window_with(move || {
+        let (first, started, gate, finished) = (
+            first.clone(),
+            started.clone(),
+            gate.clone(),
+            finished.clone(),
+        );
+        provide_context(Scanner(Arc::new(move |book, rules, stop| {
+            if first.fetch_add(1, Ordering::SeqCst) == 0 {
+                started.send(()).unwrap();
+                let _ = gate.lock().unwrap().recv_timeout(Duration::from_secs(25));
+                finished.send(stop.is_cancelled()).ok();
+                Err("abandoned outline".into())
+            } else {
+                rules::survey(book, rules, stop).map_err(|e| e.to_string())
+            }
+        })));
+    });
+    open(&mut w, "Long")?;
+    w.wait_for("label:Lower half begins")?;
+    started_rx.recv_timeout(WAIT).unwrap();
+    w.wait_for("text:Scanning chapters…")?;
+    w.press("label:Book text")?;
+    w.press_key("space")?;
+    pause(&mut w);
+    w.press_key("mod+[")?;
+    w.wait_for("label:View Short")?;
+    open(&mut w, "Short")?;
+    w.wait_for("label:Second book")?;
+    release.send(()).unwrap();
+    assert!(
+        finished_rx.recv_timeout(WAIT).unwrap(),
+        "old scan cancelled"
+    );
+    w.wait_for("text:1 chapter")?;
+    assert!(!w.shows("abandoned outline"));
+    drop(w);
+    std::thread::sleep(Duration::from_millis(600));
+    let reached = books.saved(0).unwrap().paragraph;
+    assert!(
+        reached > MIDDLE && reached < MIDDLE + 8192,
+        "a screen past the middle: {reached}"
+    );
     Ok(())
 }

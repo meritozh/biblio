@@ -33,7 +33,12 @@ pub(crate) fn content(c: Controller) -> impl IntoElement {
     view()
         .flex_1()
         .min_h(px(0.0))
-        .on_layout(move |bounds: &Bounds<Points>| width.set(bounds.size.width.0))
+        // A hidden list (under the reader) keeps its columns and its scroll.
+        .on_layout(move |bounds: &Bounds<Points>| {
+            if bounds.size.width.0 > 0.0 {
+                width.set(bounds.size.width.0)
+            }
+        })
         .child(dynamic(move || {
             let columns = columns.get();
             untracked(|| {

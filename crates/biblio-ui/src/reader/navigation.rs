@@ -117,6 +117,9 @@ impl ReaderNav {
     /// application for a TXT, the old behavior for anything else. A later
     /// open or [`ReaderNav::back`] abandons this one.
     pub fn activate(self, id: i64, title: String, entry: Entry) {
+        if self.open.with_untracked(Option::is_some) {
+            return;
+        }
         let serial = self.next_serial();
         let db = self.library();
         // Behind every accepted preference edit, the opener included.
@@ -159,24 +162,26 @@ impl ReaderNav {
     fn external(self, serial: u64, id: i64, title: String, program: String) {
         let services = self.services.get();
         let copy = run_service((services.readable)(self.library(), id));
-        spawn(async move {
-            let state = copy.await.and_then(|r| r).map(|rx| rx.borrow().clone());
-            if !self.is_current(serial) {
-                return;
-            }
-            match state {
-                Ok(CopyState::Ready(path)) => {
-                    if let Err(error) = services.launcher.launch(&path, Some(&program)) {
-                        ui::alert(format!("Failed to open: {error}"));
-                    }
+        self.owner.run(|| {
+            spawn(async move {
+                let state = copy.await.and_then(|r| r).map(|rx| rx.borrow().clone());
+                if !self.is_current(serial) {
+                    return;
                 }
-                _ => self.open.set(Some(Opened {
-                    serial,
-                    id,
-                    title,
-                    program: Some(program),
-                })),
-            }
+                match state {
+                    Ok(CopyState::Ready(path)) => {
+                        if let Err(error) = services.launcher.launch(&path, Some(&program)) {
+                            ui::alert(format!("Failed to open: {error}"));
+                        }
+                    }
+                    _ => self.open.set(Some(Opened {
+                        serial,
+                        id,
+                        title,
+                        program: Some(program),
+                    })),
+                }
+            })
         });
     }
 
@@ -221,6 +226,9 @@ fn screen(nav: ReaderNav, opened: Opened) -> AnyElement {
             nav.back();
         }
     });
+    // Find pressed while the book still loads opens the bar once it shows.
+    nav.find.set(0);
+    on_key("mod+f", move |_| nav.find.update(|n| *n += 1));
     let title = opened.title.clone();
     view()
         .key(format!("reader-{serial}"))

@@ -103,7 +103,8 @@ pub(super) fn compact() -> bool {
     window().width.0 < 760.0
 }
 
-/// A dialog's header: its title and the close button.
+/// A dialog's frame: its title, `content` scrolling below it, and the
+/// close button (named "Close <title>", as dialogs can stack).
 pub(super) fn dialog_frame(
     title: &'static str,
     close: impl Fn() + 'static,
@@ -124,6 +125,15 @@ pub(super) fn dialog_frame(
                 .flex_shrink(1.0)
                 .child(view().px_6().pb_6().gap_4().child(content)),
         )
-        .child(ui::modal_close(close))
+        .child(
+            btn(Variant::Ghost, BtnSize::Icon)
+                .size_7()
+                .absolute()
+                .top_4()
+                .right_4()
+                .accessibility_label(format!("Close {}", title.to_lowercase()))
+                .on_press(close)
+                .child(icon(Icon::X).opacity(0.7)),
+        )
         .into_element()
 }
