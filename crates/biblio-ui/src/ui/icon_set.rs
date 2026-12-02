@@ -20,6 +20,7 @@ icons! {
     AlertTriangle => "alert-triangle",
     ArrowDown => "arrow-down",
     ArrowLeft => "arrow-left",
+    ArrowRight => "arrow-right",
     ArrowUp => "arrow-up",
     BookOpen => "book-open",
     Bug => "bug",
@@ -81,6 +82,7 @@ icons! {
     Upload => "upload",
     User => "user",
     UserPlus => "user-plus",
+    UserX => "user-x",
     X => "x",
     XCircle => "x-circle",
 }

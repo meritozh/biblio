@@ -1,13 +1,17 @@
 //! The Cleanup page against a temp profile seeded through `biblio_core`:
 //! similar-name groups, deleting unused tags, assigning an author to
-//! authorless files, and a debug action's result panel.
+//! authorless files, merging two authors, and a Maintenance action's
+//! result panel.
 
 use biblio_core::{
     Library,
     commands::{
-        author::author_create,
+        author::{author_assign, author_create, author_list},
         category::category_create,
-        file::{create_replace::file_create, reanalyze::file_count_authorless_in_category},
+        file::{
+            create_replace::file_create, listing::file_list,
+            reanalyze::file_count_authorless_in_category,
+        },
         settings::settings_set,
         tag::{tag_create, tag_list},
     },
@@ -208,10 +212,100 @@ fn assigns_an_author_to_authorless_files() -> Result<(), String> {
 }
 
 #[test]
-fn a_debug_action_reports_its_result() -> Result<(), String> {
+fn merges_one_author_into_another() -> Result<(), String> {
+    let (profile, _storage) = seed();
+    // "J. Doe" credits Alpha Part 1 and Alpha Part 2; "Jane Doe" credits
+    // Alpha Part 2 too.
+    with_library(profile.path(), |lib| async move {
+        let files = file_list(lib.clone(), None, None, None, None, None, None, None, None).await?;
+        let id = |name: &str| {
+            files
+                .files
+                .iter()
+                .find(|f| f.display_name == name)
+                .map(|f| f.id)
+                .unwrap()
+        };
+        let jane = author_list(lib.clone(), None, None, None, Some("Jane Doe".into()))
+            .await?
+            .authors[0]
+            .id;
+        let typo = author_create(lib.clone(), "J. Doe".into()).await?.id;
+        author_assign(lib.clone(), id(NAMES[0]), vec![typo]).await?;
+        author_assign(lib.clone(), id(NAMES[1]), vec![typo, jane]).await?;
+        Ok(())
+    });
+
+    let mut app = open_cleanup(profile.path())?;
+    let card = "id:merge-author-card";
+    app.wait_for(&format!("{card} >> text:/^Merge one author into another/"))?;
+    assert!(
+        !app.screen()
+            .enabled(&format!("{card} >> role:button[Merge]"))?
+    );
+
+    // The same author on both sides is refused.
+    app.press(&format!("{card} >> label:From"))?;
+    app.wait_for("role:button >> text:J. Doe")?;
+    app.press("role:button >> text:J. Doe")?;
+    app.wait_for_gone("text:Search authors…", Duration::from_secs(5))?;
+    app.wait_for(&format!("{card} >> text:J. Doe (2)"))?;
+    app.press(&format!("{card} >> label:To"))?;
+    app.wait_for("role:button >> text:J. Doe")?;
+    app.press("role:button >> text:J. Doe")?;
+    app.wait_for_gone("text:Search authors…", Duration::from_secs(5))?;
+    app.wait_for(&format!(
+        "{card} >> text:Source and target are the same author."
+    ))?;
+    assert!(
+        !app.screen()
+            .enabled(&format!("{card} >> role:button[Merge]"))?
+    );
+
+    app.press(&format!("{card} >> label:To"))?;
+    app.wait_for("role:button >> text:Jane Doe")?;
+    app.press("role:button >> text:Jane Doe")?;
+    app.wait_for_gone("text:Search authors…", Duration::from_secs(5))?;
+    app.wait_for(&format!("{card} >> text:Jane Doe (1)"))?;
+    assert!(
+        app.screen()
+            .enabled(&format!("{card} >> role:button[Merge]"))?
+    );
+
+    app.press(&format!("{card} >> role:button[Merge]"))?;
+    app.wait_for("text:Merge \u{201c}J. Doe\u{201d} into \u{201c}Jane Doe\u{201d}?")?;
+    app.press("role:alertdialog >> role:button[Merge]")?;
+    app.wait_for_within(
+        "text:Relinked 1 file to Jane Doe and deleted the source.",
+        Duration::from_secs(10),
+    )?;
+    // The source is cleared; the target stays with its new count.
+    app.wait_for(&format!("{card} >> text:Jane Doe (2)"))?;
+    assert!(!app.screen().shows("J. Doe (2)"));
+    drop(app);
+
+    let authors = with_library(profile.path(), |lib| {
+        author_list(lib, Some(true), None, None, None)
+    });
+    let names: Vec<(&str, i64)> = authors
+        .authors
+        .iter()
+        .map(|a| (a.name.as_str(), a.usage_count))
+        .collect();
+    assert_eq!(names, [("Jane Doe", 2)]);
+    Ok(())
+}
+
+#[test]
+fn a_maintenance_action_reports_its_result() -> Result<(), String> {
     let (profile, _storage) = seed();
     let mut app = open_cleanup(profile.path())?;
     let card = "id:regenerate-covers-card";
+    // Maintenance starts collapsed.
+    app.wait_for("label:Maintenance")?;
+    assert!(!app.screen().matches(card)?);
+    assert!(!app.screen().matches("id:reanalyze-card")?);
+    app.press("label:Maintenance")?;
     // The seeded archives are not real, so every cover fails.
     app.wait_for_within(&format!("{card} >> text:/· 3$/"), Duration::from_secs(10))?;
     app.press(&format!("{card} >> role:button[Run]"))?;

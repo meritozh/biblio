@@ -1,8 +1,12 @@
-//! The Cleanup page: v0.10.0's `routes/cleanup.tsx` with
-//! `components/cleanup/*`. Unused tags and authors with a bulk delete, the
-//! debug actions, and groups of files whose names start alike, each with
-//! open, delete and "Keep all".
+//! The Cleanup page: v0.10.1's `routes/cleanup.tsx` with
+//! `components/cleanup/*`, in four sections: Author tools (assign an
+//! author to authorless files, merge two authors), unused tags and authors
+//! with a bulk delete, the Maintenance runs (collapsed until asked for),
+//! and groups of files whose names start alike, each with open, delete
+//! and "Keep all".
 
+mod author_tools;
+mod card;
 mod debug_actions;
 mod duplicate_group_card;
 mod unused_items;
@@ -305,10 +309,11 @@ pub fn page() -> AnyElement {
                     .px_8()
                     .py_6()
                     .gap_8()
+                    .child(view().gap_4().child(section_heading("Author tools")).child(
+                        author_tools::author_tools(Rc::new(move || page.fetch_unused())),
+                    ))
                     .child(unused_section(page))
-                    .child(debug_actions::debug_actions_section(Rc::new(move || {
-                        page.fetch_unused()
-                    })))
+                    .child(maintenance_section(page))
                     .child(similar_names_section(page)),
             ),
         )
@@ -326,6 +331,46 @@ fn section_heading(content: &'static str) -> Text {
         .font_weight(FontWeight::MEDIUM)
         .text_color(move || theme().muted_foreground)
         .role(AccessibilityRole::Header)
+}
+
+/// Maintenance: the expensive batch runs (LLM re-analyze, cover regen),
+/// behind a disclosure that starts closed so the common tools stay in
+/// focus.
+fn maintenance_section(page: Page) -> impl IntoElement {
+    let open = signal(false);
+    view()
+        .gap_4()
+        .child(
+            nsh_base::button()
+                .self_start()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .rounded_sm()
+                .text_color(move || theme().muted_foreground)
+                .hover(|s| s.text_color(move || theme().foreground))
+                .focus_visible(|s| s.outline(px(2.0)).outline_color(move || theme().ring))
+                .accessibility_label("Maintenance")
+                .on_press(move || open.update(|v| *v = !*v))
+                .child(dynamic(move || {
+                    let glyph = if open.get() {
+                        Icon::ChevronDown
+                    } else {
+                        Icon::ChevronRight
+                    };
+                    ui::icon_sized(glyph, 16.0).into_element()
+                }))
+                .child(
+                    text("Maintenance")
+                        .text_sm()
+                        .uppercase()
+                        .letter_spacing(px(0.35))
+                        .font_weight(FontWeight::MEDIUM),
+                ),
+        )
+        .child(when(open, move || {
+            debug_actions::maintenance_cards(Rc::new(move || page.fetch_unused()))
+        }))
 }
 
 /// The spinner line of a section while it loads.
