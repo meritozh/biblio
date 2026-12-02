@@ -3,7 +3,7 @@
 <plist version="1.0"><dict>
   <key>CFBundleName</key><string>Biblio</string>
   <key>CFBundleDisplayName</key><string>Biblio</string>
-  <key>CFBundleIdentifier</key><string>io.augite.biblio-nsh</string>
+  <key>CFBundleIdentifier</key><string>io.augite.biblio</string>
   <key>CFBundleExecutable</key><string>biblio</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>0.10.0</string>
