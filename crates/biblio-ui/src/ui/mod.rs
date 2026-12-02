@@ -11,6 +11,7 @@ mod layout;
 mod menus;
 mod mono;
 mod radio_option;
+mod select_chip;
 
 pub use action_dialog::*;
 pub use controls::*;
@@ -20,6 +21,7 @@ pub use layout::*;
 pub use menus::*;
 pub use mono::*;
 pub use radio_option::*;
+pub use select_chip::select_chip;
 
 use nsh_base::theme;
 use nsh_core::prelude::*;
