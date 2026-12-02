@@ -472,10 +472,13 @@ pub async fn rename_file_to_match_metadata(
         return Ok(());
     };
 
-    let new_path = get_unique_destination(&parent.join(&sanitized));
-    if new_path == current_path {
+    // A file already at its name keeps it: the unique-name search would
+    // count the file itself as a clash and rename it to "name (1)".
+    let target = parent.join(&sanitized);
+    if target == current_path {
         return Ok(());
     }
+    let new_path = get_unique_destination(&target);
     let new_path_str = new_path.to_string_lossy().to_string();
     let new_stored = crate::path_resolve::to_relative_local(&new_path_str, &roots.storage_path);
 

@@ -416,3 +416,53 @@ mod unified_list_tests {
         assert_eq!(alias.files[0].display_name, "Norwegian Wood");
     }
 }
+
+mod rename_to_metadata_tests {
+    use super::rename_file_to_match_metadata;
+    use crate::Library;
+
+    async fn stored_path(lib: &Library) -> String {
+        sqlx::query_scalar("SELECT path FROM files WHERE id = 1")
+            .fetch_one(&lib.pool)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_file_already_at_its_name_keeps_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = dir.path().join("storage");
+        std::fs::create_dir_all(storage.join("Novels")).unwrap();
+        std::fs::write(storage.join("Novels/Dune.txt"), b"text").unwrap();
+        let lib = Library::open(dir.path().join("profile"), |_, _| {})
+            .await
+            .unwrap();
+        sqlx::query("UPDATE app_settings SET value = ? WHERE key = 'storage_path'")
+            .bind(storage.to_str().unwrap())
+            .execute(&lib.pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO files (id, path, display_name, in_storage) VALUES (1, 'Novels/Dune.txt', 'Dune', 1)",
+        )
+        .execute(&lib.pool)
+        .await
+        .unwrap();
+
+        for _ in 0..2 {
+            rename_file_to_match_metadata(&lib.pool, 1).await.unwrap();
+            assert_eq!(stored_path(&lib).await, "Novels/Dune.txt");
+            assert!(storage.join("Novels/Dune.txt").exists());
+            assert!(!storage.join("Novels/Dune (1).txt").exists());
+        }
+
+        // A new title still renames the file.
+        sqlx::query("UPDATE files SET display_name = 'Dune Messiah' WHERE id = 1")
+            .execute(&lib.pool)
+            .await
+            .unwrap();
+        rename_file_to_match_metadata(&lib.pool, 1).await.unwrap();
+        assert_eq!(stored_path(&lib).await, "Novels/Dune Messiah.txt");
+        assert!(storage.join("Novels/Dune Messiah.txt").exists());
+    }
+}
