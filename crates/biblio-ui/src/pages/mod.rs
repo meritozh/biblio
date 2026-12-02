@@ -4,6 +4,7 @@ mod authors;
 mod categories;
 mod cleanup;
 mod library;
+mod name_table;
 mod prompts;
 mod schemas;
 mod tags;
