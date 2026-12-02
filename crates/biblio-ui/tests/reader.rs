@@ -778,7 +778,7 @@ fn reading_keys_leave_an_open_dialog_alone() -> Result<(), String> {
 }
 
 #[test]
-fn draining_the_launchers_writer_saves_the_last_position_at_once() -> Result<(), String> {
+fn draining_the_apps_writer_saves_the_last_position_at_once() -> Result<(), String> {
     let content = (0..600)
         .map(|n| format!("Passage {n:04} with a sentence that can wrap across the window.\n"))
         .collect::<String>();
@@ -796,7 +796,7 @@ fn draining_the_launchers_writer_saves_the_last_position_at_once() -> Result<(),
         w.press_key("pagedown")?;
     }
     w.wait_for_gone("label:/^Passage 0000/", WAIT)?;
-    // As the launcher does once the event loop returns: no wait for the
+    // As `App` does as the app quits: no wait for the
     // periodic save.
     writes.drain()?;
     drop(w);
