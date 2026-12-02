@@ -41,7 +41,9 @@ syncing files to and from Baidu Netdisk.
 ## Project structure
 
 ```text
-src/main.rs   desktop launcher
+nsh.json      app metadata for the nsh CLI (id, version, icon, theme)
+src/lib.rs    the app's UI set for nsh run / nsh package
+src/main.rs   cargo run launcher
 crates/biblio-ui/src/
   pages/      one module per screen (library, categories, schemas, ...)
   settings/   the Settings dialog
@@ -52,19 +54,19 @@ crates/biblio-core/src/
   pipeline/   import pipeline (sampling, decoding, LLM nodes)
   providers/  remote storage (baidu_netdisk) and VNDB
   services/   background workers (import, upload, download, delete)
-assets/       source artwork
-packaging/    platform resources for the app bundle
+assets/       source artwork and the app icon
+packaging/    the Developer ID entitlements
 ```
 
 ## Development
 
-Prerequisites: Rust (edition 2024).
+Prerequisites: Rust (edition 2024) and the [nsh CLI](https://nsh.dev) at the version of the `nsh-*` crates (0.8.0).
 
 ```bash
 BIBLIO_CONFIG_DIR=$TMPDIR/biblio-dev cargo run --locked
 cargo test --locked --workspace
 cargo check --locked --workspace --all-targets
-scripts/bundle-macos.sh release   # ad-hoc signed Biblio.app under target/
+nsh package --target macos        # ad-hoc signed Biblio.app under .nsh/out/
 ```
 
 ## Configuration
@@ -78,8 +80,8 @@ app:
 - **Baidu Netdisk** — authorize the app to enable remote upload/download.
 
 The library lives in a profile directory that holds `biblio.db` and the
-transfer work folder: `BIBLIO_CONFIG_DIR`, or `io.augite.biblio` in the
-platform's configuration directory.
+transfer work folder: `BIBLIO_CONFIG_DIR`, or the app's data directory
+(`~/Library/Application Support/io.augite.biblio` on macOS).
 
 ## Database
 

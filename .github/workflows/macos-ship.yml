@@ -21,6 +21,6 @@ jobs:
   ship:
     uses: meritozh/apple-ship/.github/workflows/reusable-ship.yml@main
     with:
-      kind: gpui
+      kind: nsh
       channel: ${{ inputs.channel || 'developer-id' }}
     secrets: inherit

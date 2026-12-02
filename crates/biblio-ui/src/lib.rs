@@ -18,7 +18,10 @@ pub mod ui;
 use nsh_base::theme;
 use nsh_core::{
     desktop::{TitleBarOptions, TitleBarStyle, WindowAttributes},
-    element::{Root, desktop::current_window},
+    element::{
+        Root,
+        desktop::{on_app_quit, window as app_window},
+    },
     prelude::*,
 };
 
@@ -44,15 +47,63 @@ struct DesktopProps {
     setup: Prop<SharedString>,
 }
 
+/// The files of `assets/` (the fonts), which the app's UI set ships: `nsh
+/// package` copies them into the app and the engine registers the fonts.
+pub fn assets() -> &'static [nsh_core::element::AssetFile] {
+    assets!()
+}
+
+/// The app's root (`nsh.json` `"root"`): the main window over the library
+/// in `BIBLIO_CONFIG_DIR`, or else in the app's data directory
+/// (`~/Library/Application Support/io.augite.biblio` on macOS).
 #[component]
-fn Desktop(props: DesktopProps) -> impl IntoElement {
+pub fn App() -> impl IntoElement {
+    let directory = std::env::var_os("BIBLIO_CONFIG_DIR")
+        .map(std::path::PathBuf::from)
+        .or_else(data_dir);
+    // The reader's write lane, drained as the app quits so the last reading
+    // position is saved.
+    let writes = reader::ReaderWrites::new();
+    provide_context(writes.clone());
+    on_app_quit(move || {
+        if let Err(error) = writes.drain() {
+            log::warn!("Reader save: {error}");
+        }
+        async {}
+    });
     // The Tauri window's overlay title bar: the app draws up to the top
     // edge and the traffic lights sit over the sidebar.
     let mut bar = TitleBarOptions::default();
     bar.style = TitleBarStyle::Hidden;
     let mut attributes = WindowAttributes::default();
+    attributes.title = Some("Biblio".to_owned());
     attributes.title_bar = Some(bar);
-    current_window().set(attributes);
+    app_window()
+        .id("main")
+        .default_size(Size::new(px(1280.0), px(800.0)))
+        .attributes(attributes)
+        .content(move || match &directory {
+            Some(directory) => library_window(directory),
+            None => view()
+                .flex_1()
+                .items_center()
+                .justify_center()
+                .child(ui::muted("Cannot locate the application data directory"))
+                .into_element(),
+        })
+}
+
+fn library_window(directory: &std::path::Path) -> AnyElement {
+    let path = directory.to_string_lossy().into_owned();
+    Desktop::element(DesktopProps {
+        directory: SharedString::from(path).into(),
+        setup: SharedString::default().into(),
+    })
+    .into_element()
+}
+
+#[component]
+fn Desktop(props: DesktopProps) -> impl IntoElement {
     appearance::init_theme();
     let setup = setups()
         .lock()
@@ -118,9 +169,9 @@ pub fn root_with(
     build_root(directory, key.into())
 }
 
-/// [`root`], with the reader's write lane the launcher keeps until the
-/// native event loop returns: [`reader::ReaderWrites::drain`] then saves the
-/// last reading position before the process exits.
+/// [`root`], with the reader's write lane [`App`] drains as the app quits:
+/// a test drains it as `on_app_quit` does. For tests.
+#[doc(hidden)]
 pub fn root_with_reader_writes(
     directory: &std::path::Path,
 ) -> Result<(Root, reader::ReaderWrites), &'static str> {
@@ -130,21 +181,32 @@ pub fn root_with_reader_writes(
     Ok((root, writes))
 }
 
+/// [`App`] on its own, as `cargo run` starts it: what `nsh package`'s
+/// runner adds from `nsh.json` (the app id, the theme) and its UI set (the
+/// fonts), given here.
+pub fn app_root() -> Result<Root, &'static str> {
+    with_theme(Root::of::<App>())
+}
+
 fn build_root(directory: &std::path::Path, setup: SharedString) -> Result<Root, &'static str> {
     let path: SharedString = directory
         .to_str()
         .ok_or("The configuration path is not valid UTF-8")?
         .to_owned()
         .into();
-    let tokens = nsh_base::tokens_of(Some(include_str!("../resources/theme.json")))
-        .map_err(|_| "The theme file is invalid")?;
-    Ok(Root::new::<Desktop>(move || DesktopProps {
+    with_theme(Root::new::<Desktop>(move || DesktopProps {
         directory: path.clone().into(),
         setup: setup.clone().into(),
-    })
-    .app_id(APP_ID)
-    .tokens(tokens)
-    .font(&include_bytes!("../resources/fonts/NunitoSans.ttf")[..])
-    .font(&include_bytes!("../resources/fonts/CormorantGaramond.ttf")[..])
-    .font(&include_bytes!("../resources/fonts/CormorantGaramond-Italic.ttf")[..]))
+    }))
+}
+
+fn with_theme(root: Root) -> Result<Root, &'static str> {
+    let tokens = nsh_base::tokens_of(Some(include_str!("../resources/theme.json")))
+        .map_err(|_| "The theme file is invalid")?;
+    Ok(root
+        .app_id(APP_ID)
+        .tokens(tokens)
+        .font(&include_bytes!("../assets/fonts/NunitoSans.ttf")[..])
+        .font(&include_bytes!("../assets/fonts/CormorantGaramond.ttf")[..])
+        .font(&include_bytes!("../assets/fonts/CormorantGaramond-Italic.ttf")[..]))
 }
