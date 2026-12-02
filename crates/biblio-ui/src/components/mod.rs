@@ -17,6 +17,7 @@ mod file_actions;
 mod filter_editor;
 mod metadata_form;
 mod paginated_picker;
+mod saved_filters_section;
 mod suggested_tag_chip;
 mod tag_badge;
 mod tag_manager;
@@ -67,6 +68,11 @@ impl<T: 'static> Copy for Handler<T> {}
 impl<T: 'static> Handler<T> {
     pub(crate) fn new(f: Rc<dyn Fn(T)>) -> Self {
         Self(stored(f))
+    }
+
+    /// The callback, to call after the handle's owner may be gone.
+    pub(crate) fn get(self) -> Rc<dyn Fn(T)> {
+        self.0.with(|f| f.clone())
     }
 
     /// Calls the callback outside the handle's borrow, so the callback may

@@ -204,3 +204,54 @@ fn a_typo_still_finds_a_latin_title() -> Result<(), String> {
     app.wait_for("text:— 1 volume")?;
     Ok(())
 }
+
+#[test]
+fn a_saved_filter_outlives_a_restart_on_the_same_profile() -> Result<(), String> {
+    let profile = seed();
+    let mut app = opened(profile.profile.path())?;
+
+    // Build "favorite is true" in the Filter popover and save it by name.
+    app.press("text:Filter")?;
+    app.wait_for("text:Save the current conditions to reuse them later.")?;
+    assert!(!app.screen().enabled("role:button[Save]")?);
+    app.press("role:button[Add condition]")?;
+    app.press("label:Condition field")?;
+    app.press("text:Favorite")?;
+    app.type_text("label:Saved filter name", "Starred")?;
+    app.press("role:button[Save]")?;
+    app.wait_for("label:Apply saved filter Starred")?;
+    app.wait_for("text:Favorites only")?;
+    assert_eq!(
+        app.screen().input_text("label:Saved filter name")?,
+        Some("")
+    );
+    // Leave without applying: the list is unfiltered.
+    app.press("role:button[Cancel]")?;
+    wait_listed(&mut app, &["Dune", "Foundation", "Emma"])?;
+    drop(app);
+    // Stopping the app wrote the preset to the profile's storage file.
+    let stored =
+        std::fs::read_to_string(profile.profile.path().join("desktop/storage.json")).unwrap();
+    assert!(stored.contains("biblio.saved-filters") && stored.contains("Starred"));
+
+    let mut app = opened(profile.profile.path())?;
+    app.press("text:Filter")?;
+    app.wait_for("label:Apply saved filter Starred")?;
+    app.press("label:Apply saved filter Starred")?;
+    app.wait_for("label:Remove condition")?;
+    app.press("role:button[Apply]")?;
+    wait_listed(&mut app, &["Foundation"])?;
+    app.wait_for("label:Remove Favorites only")?;
+
+    // Deleting it empties the list of presets, and it stays deleted.
+    app.press("text:Filter")?;
+    app.press("label:Delete saved filter Starred")?;
+    app.wait_for("text:Save the current conditions to reuse them later.")?;
+    app.press("role:button[Cancel]")?;
+    drop(app);
+    let mut app = opened(profile.profile.path())?;
+    app.press("text:Filter")?;
+    app.wait_for("text:Save the current conditions to reuse them later.")?;
+    assert!(!app.screen().matches("label:Apply saved filter Starred")?);
+    Ok(())
+}

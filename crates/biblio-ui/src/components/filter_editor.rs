@@ -1,6 +1,7 @@
-//! v0.10.0's `FilterEditor`: rows of field / operator / value conditions,
-//! live or buffered until Apply.
+//! `FilterEditor`: the saved filters, then rows of field / operator /
+//! value conditions, live or buffered until Apply.
 
+use super::saved_filters_section::saved_filters_section;
 use super::{
     Handler, PaginatedPickerProps, PickerMode, author_page_fetcher, paginated_picker, reader,
     tag_manager::picker_panel, tag_page_fetcher,
@@ -114,18 +115,71 @@ pub fn filter_editor(props: FilterEditorProps) -> AnyElement {
         }
     };
     let apply = move || {
-        on_change.call(draft.get_untracked());
-        close();
+        // Both callbacks are taken first: the new conditions may reload
+        // the owner's list and dispose this editor before `on_close` runs.
+        let next = draft.get_untracked();
+        let change = on_change.get();
+        let close = on_close.map(Handler::get);
+        change(next);
+        if let Some(close) = close {
+            close(());
+        }
     };
     let cancel = move || {
         draft.set(conditions.get_untracked());
         close();
     };
-    let has_rows = move || working.with(|w| !w.is_empty());
 
     view()
         .w(px(460.0))
+        .gap_4()
+        .child(saved_filters_section(
+            working,
+            lists.tags,
+            lists.authors,
+            commit,
+        ))
+        .child(conditions_block(
+            working, lists, commit, update, remove, add,
+        ))
+        .child(buffered.then(|| {
+            view()
+                .flex_row()
+                .items_center()
+                .justify_end()
+                .gap_2()
+                .pt_2()
+                .border_t_1()
+                .border_color(move || theme().border)
+                .child(
+                    ui::btn(Variant::Ghost, BtnSize::Sm)
+                        .on_press(cancel)
+                        .child(ui::btn_label("Cancel", BtnSize::Sm)),
+                )
+                .child(
+                    ui::btn(Variant::Default, BtnSize::Sm)
+                        .on_press(apply)
+                        .child(ui::btn_label("Apply", BtnSize::Sm)),
+                )
+        }))
+        .into_element()
+}
+
+/// The "Filter conditions" header, the rows and "Add condition".
+fn conditions_block(
+    working: Memo<Vec<Condition>>,
+    lists: Lists,
+    commit: impl Fn(Vec<Condition>) + Copy + 'static,
+    update: impl Fn(Condition) + Copy + 'static,
+    remove: impl Fn(String) + Copy + 'static,
+    add: impl Fn() + Copy + 'static,
+) -> View {
+    let has_rows = move || working.with(|w| !w.is_empty());
+    view()
         .gap_3()
+        .pt_3()
+        .border_t_1()
+        .border_color(move || theme().border)
         .child(
             view()
                 .flex_row()
@@ -173,27 +227,6 @@ pub fn filter_editor(props: FilterEditorProps) -> AnyElement {
                     .child(ui::btn_label("Add condition", BtnSize::Sm)),
             ),
         )
-        .child(buffered.then(|| {
-            view()
-                .flex_row()
-                .items_center()
-                .justify_end()
-                .gap_2()
-                .pt_2()
-                .border_t_1()
-                .border_color(move || theme().border)
-                .child(
-                    ui::btn(Variant::Ghost, BtnSize::Sm)
-                        .on_press(cancel)
-                        .child(ui::btn_label("Cancel", BtnSize::Sm)),
-                )
-                .child(
-                    ui::btn(Variant::Default, BtnSize::Sm)
-                        .on_press(apply)
-                        .child(ui::btn_label("Apply", BtnSize::Sm)),
-                )
-        }))
-        .into_element()
 }
 
 /// A compact select (`h-8 text-xs`) of `width` points, `None` filling the

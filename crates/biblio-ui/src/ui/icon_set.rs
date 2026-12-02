@@ -23,6 +23,7 @@ icons! {
     ArrowRight => "arrow-right",
     ArrowUp => "arrow-up",
     BookOpen => "book-open",
+    Bookmark => "bookmark",
     Bug => "bug",
     Check => "check",
     CheckCircle2 => "check-circle-2",
