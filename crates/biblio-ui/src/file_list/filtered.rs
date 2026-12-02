@@ -13,6 +13,7 @@ use crate::{
     transfers::transfers,
     ui::{self, Icon, icon_sized},
 };
+use biblio_core::commands::text_open::Entry;
 use biblio_core::commands::{Author, Tag, cache::cache_clear};
 use nsh_base::{button, theme};
 use nsh_core::prelude::*;
@@ -164,6 +165,7 @@ pub fn filtered_file_list(props: FilteredFileListProps) -> AnyElement {
     let back = props.on_back.clone();
     let back_label = props.back_label.clone();
 
+    let book = use_context::<crate::reader::ReaderNav>();
     let list_props = FileListProps {
         ids: reader(move || handle.ids()),
         total: reader(move || Some(handle.total())),
@@ -172,8 +174,11 @@ pub fn filtered_file_list(props: FilteredFileListProps) -> AnyElement {
         // The seeded key and the sort: the user's own conditions stay when
         // they change (see the port notes in the module's report).
         filter_key: Rc::new(list_key),
-        on_file_click: Some(Rc::new(|file: FileEntry| {
-            log::info!("File clicked: {}", file.display_name)
+        // As on the Library page: a TXT opens in the reader (or the
+        // external application chosen for TXT files).
+        on_file_click: Some(Rc::new(move |file: FileEntry| match book {
+            Some(book) => book.activate(file.id, file.display_name, Entry::Shelf),
+            None => log::info!("File clicked: {}", file.display_name),
         })),
         on_file_edit: props.on_file_edit.clone(),
         on_file_delete: props.on_file_delete.clone(),

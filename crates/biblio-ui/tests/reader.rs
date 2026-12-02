@@ -776,3 +776,56 @@ fn reading_keys_leave_an_open_dialog_alone() -> Result<(), String> {
     w.wait_for_gone("label:/^Passage 0000/", WAIT)?;
     Ok(())
 }
+
+#[test]
+fn draining_the_launchers_writer_saves_the_last_position_at_once() -> Result<(), String> {
+    let content = (0..600)
+        .map(|n| format!("Passage {n:04} with a sentence that can wrap across the window.\n"))
+        .collect::<String>();
+    let books = Books::new(&[("Book", content.as_bytes())]);
+    let (root, writes) = biblio_ui::root_with_reader_writes(&books.profile).unwrap();
+    let mut w = Headless::start(EngineConfig {
+        viewport: size(px(1100.), px(760.)),
+        ..EngineConfig::new(root)
+    })
+    .unwrap();
+    open(&mut w, "Book")?;
+    w.wait_for("label:/^Passage 0000/")?;
+    w.press("label:Book text")?;
+    for _ in 0..5 {
+        w.press_key("pagedown")?;
+    }
+    w.wait_for_gone("label:/^Passage 0000/", WAIT)?;
+    // As the launcher does once the event loop returns: no wait for the
+    // periodic save.
+    writes.drain()?;
+    drop(w);
+    let saved = books.saved(0).map(|a| a.paragraph).unwrap_or_default();
+    assert!(saved > 1000, "saved at {saved}");
+    Ok(())
+}
+
+#[test]
+fn a_tags_file_list_opens_its_txt_in_the_reader() -> Result<(), String> {
+    let books = Books::new(&[("Night Train", b"The train departed.")]);
+    let file = books.paths[0].0;
+    with_db(&books.profile, async |db| {
+        let tag = biblio_core::commands::tag::tag_create(db.clone(), "trains".into(), None)
+            .await
+            .unwrap();
+        biblio_core::commands::tag::tag_assign(db, file, vec![tag.id])
+            .await
+            .unwrap();
+    });
+    let mut w = books.window();
+    w.wait_for("label:View Night Train")?;
+    w.press("role:button[Tags]")?;
+    w.wait_for("label:Filter Library by trains")?;
+    w.press("label:Filter Library by trains")?;
+    w.wait_for("text:Tag: trains")?;
+    open(&mut w, "Night Train")?;
+    w.wait_for("id:reader-viewport >> label:The train departed.")?;
+    back(&mut w)?;
+    w.wait_for("text:Tag: trains")?;
+    Ok(())
+}
