@@ -61,21 +61,19 @@ pub fn edit_file_dialog(props: EditFileDialogProps) -> impl IntoElement {
 
     // Seeds the form when the file or the dialog changes, then fills it
     // with the details the list does not carry (metadata such as a comic's
-    // volume). A rerun drops the last fetch.
+    // volume). A rerun drops the last fetch. Edits made while the fetch was
+    // out stay: the details then only add the metadata.
     effect(move || {
         let (Some(file), true) = (file.get(), open.get()) else {
             return;
         };
-        values.set(seed(&file));
+        let seeded = seed(&file);
+        values.set(seeded.clone());
         let details = backend.call(move |lib| file_get(lib, file.id));
         spawn(async move {
             match details.await {
-                Ok(details) => values.set(MetadataFormValues {
-                    display_name: details.display_name,
-                    category_id: details.category_id,
-                    tag_ids: details.tags.iter().map(|t| t.id).collect(),
-                    author_ids: details.authors.iter().map(|a| a.id).collect(),
-                    metadata: details
+                Ok(details) => {
+                    let metadata: Vec<MetadataValue> = details
                         .metadata
                         .into_iter()
                         .map(|m| MetadataValue {
@@ -83,10 +81,25 @@ pub fn edit_file_dialog(props: EditFileDialogProps) -> impl IntoElement {
                             value: m.value,
                             data_type: m.data_type,
                         })
-                        .collect(),
-                    progress: Some(details.progress.unwrap_or_default()),
-                    ..MetadataFormValues::default()
-                }),
+                        .collect();
+                    if values.get_untracked() == seeded {
+                        values.set(MetadataFormValues {
+                            display_name: details.display_name,
+                            category_id: details.category_id,
+                            tag_ids: details.tags.iter().map(|t| t.id).collect(),
+                            author_ids: details.authors.iter().map(|a| a.id).collect(),
+                            metadata,
+                            progress: Some(details.progress.unwrap_or_default()),
+                            ..MetadataFormValues::default()
+                        });
+                    } else {
+                        values.update(|v| {
+                            if v.metadata.is_empty() {
+                                v.metadata = metadata;
+                            }
+                        });
+                    }
+                }
                 Err(error) => log::error!("Failed to load file details: {error}"),
             }
         });
