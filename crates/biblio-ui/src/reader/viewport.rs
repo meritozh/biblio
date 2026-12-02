@@ -622,7 +622,7 @@ pub fn viewport(session: ReaderSession, list: ElementRef) -> AnyElement {
                 KeyOptions {
                     when: nsh_core::keymap::When::NotEditing,
                     repeat: true,
-                    over_focused: true,
+                    over_focused: nsh_core::keymap::OverFocused::Always,
                     ..KeyOptions::default()
                 },
                 move |_| {
