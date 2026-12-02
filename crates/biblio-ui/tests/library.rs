@@ -1,0 +1,356 @@
+//! The Library page in the real window, on temp profiles seeded through
+//! `biblio_core`: the empty and storage notices, the listed files and
+//! their count, search, sort, the grouped view and its drill-down, the
+//! view_config seed, Lucky, the edit and delete dialogs, and a bulk
+//! upload reaching the transfer panel.
+
+use biblio_core::{
+    Library,
+    commands::{
+        author::author_create, category::category_create, file::create_replace::file_create,
+        settings::settings_set,
+    },
+};
+use nsh_engine::{EngineConfig, Points, Size};
+use nsh_testing::Headless;
+use std::{path::Path, time::Duration};
+
+/// What a profile holds.
+#[derive(Default)]
+struct Seed {
+    /// Sets `storage_path` to a fresh folder.
+    storage: bool,
+    /// Turns remote storage on (no account, so uploads fail).
+    remote: bool,
+    /// "Comics" with Alpha, Bravo (both by Kurosawa) and Charlie, then
+    /// "Novels", grouped by author and filtered to non-favorites by its
+    /// view_config, with Delta and Echo by Tolstoy.
+    categories: bool,
+}
+
+struct Profile {
+    profile: tempfile::TempDir,
+    storage: tempfile::TempDir,
+    _sources: tempfile::TempDir,
+}
+
+fn seed(seed: Seed) -> Profile {
+    let profile = tempfile::tempdir().unwrap();
+    let storage = tempfile::tempdir().unwrap();
+    let sources = tempfile::tempdir().unwrap();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let lib = Library::open(profile.path().to_owned(), |_, _| {})
+            .await
+            .unwrap();
+        // Files import into the storage folder, so it is set while seeding.
+        settings_set(
+            lib.clone(),
+            "storage_path".into(),
+            storage.path().to_str().unwrap().into(),
+        )
+        .await
+        .unwrap();
+        if seed.remote {
+            settings_set(lib.clone(), "remote_enabled".into(), "true".into())
+                .await
+                .unwrap();
+        }
+        if seed.categories {
+            seed_categories(&lib, sources.path()).await;
+        }
+        if !seed.storage {
+            settings_set(lib.clone(), "storage_path".into(), String::new())
+                .await
+                .unwrap();
+        }
+    });
+    // Dropping the runtime stops the workers and frees the profile.
+    drop(runtime);
+    Profile {
+        profile,
+        storage,
+        _sources: sources,
+    }
+}
+
+/// The two categories and their files of [`Seed::categories`].
+async fn seed_categories(lib: &Library, sources: &Path) {
+    let comics = category_create(lib.clone(), "Comics".into(), None, "comic".into(), None)
+        .await
+        .unwrap()
+        .id;
+    let novels = category_create(
+        lib.clone(),
+        "Novels".into(),
+        None,
+        "novel".into(),
+        Some(
+            r#"{"view_mode":"author","conditions":[{"id":"seed","field":"favorite","op":"is","value":false}]}"#
+                .into(),
+        ),
+    )
+    .await
+    .unwrap()
+    .id;
+    let kurosawa = author_create(lib.clone(), "Kurosawa".into())
+        .await
+        .unwrap()
+        .id;
+    let tolstoy = author_create(lib.clone(), "Tolstoy".into())
+        .await
+        .unwrap()
+        .id;
+    let files = [
+        ("Alpha", "cbz", comics, Some(kurosawa)),
+        ("Bravo", "cbz", comics, Some(kurosawa)),
+        ("Charlie", "cbz", comics, None),
+        ("Delta", "txt", novels, Some(tolstoy)),
+        ("Echo", "txt", novels, Some(tolstoy)),
+    ];
+    for (name, ext, category, author) in files {
+        let source = sources.join(format!("{name}.{ext}"));
+        std::fs::write(&source, b"PK").unwrap();
+        file_create(
+            lib.clone(),
+            source.to_str().unwrap().into(),
+            name.into(),
+            Some(category),
+            None,
+            author.map(|a| vec![a]),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    }
+}
+
+fn start(profile: &Path) -> Headless {
+    Headless::start(EngineConfig {
+        viewport: Size::new(Points(1280.0), Points(800.0)),
+        ..EngineConfig::new(biblio_ui::root(profile).unwrap())
+    })
+    .unwrap()
+}
+
+/// The app on a seeded profile, once the first category's files show.
+fn opened(s: Seed) -> Result<(Headless, Profile), String> {
+    let profile = seed(s);
+    let mut app = start(profile.profile.path());
+    app.wait_for_within("text:— 3 volumes", Duration::from_secs(30))?;
+    app.wait_for("label:View Alpha")?;
+    Ok((app, profile))
+}
+
+fn listed() -> Seed {
+    Seed {
+        storage: true,
+        categories: true,
+        ..Seed::default()
+    }
+}
+
+#[test]
+fn an_empty_library_points_to_the_categories_page() -> Result<(), String> {
+    let profile = seed(Seed {
+        storage: true,
+        ..Seed::default()
+    });
+    let mut app = start(profile.profile.path());
+    app.wait_for_within("text:No categories yet", Duration::from_secs(30))?;
+    app.wait_for("text:— 0 volumes")?;
+    assert!(!app.screen().enabled("role:button[Lucky]")?);
+    assert!(!app.screen().shows("Storage path not configured"));
+    app.press("role:button[Manage Categories]")?;
+    app.wait_for_gone("text:No categories yet", Duration::from_secs(5))?;
+    app.wait_for("role:header[Categories]")?;
+    Ok(())
+}
+
+#[test]
+fn lists_the_selected_categorys_files_with_their_count() -> Result<(), String> {
+    let (mut app, _profile) = opened(listed())?;
+    for name in ["Alpha", "Bravo", "Charlie"] {
+        app.wait_for(&format!("label:View {name}"))?;
+    }
+    assert!(!app.screen().matches("label:View Delta")?);
+    assert!(!app.screen().shows("Storage path not configured"));
+    assert!(!app.screen().shows("Storage path inaccessible"));
+    Ok(())
+}
+
+#[test]
+fn a_search_narrows_the_list_and_clearing_it_restores_it() -> Result<(), String> {
+    let (mut app, _profile) = opened(listed())?;
+    app.type_text("label:Search files", "Bravo")?;
+    app.wait_for_gone("label:View Alpha", Duration::from_secs(5))?;
+    app.wait_for("text:— 1 volume")?;
+    assert!(app.screen().matches("label:View Bravo")?);
+    app.press("label:Clear search")?;
+    app.wait_for("text:— 3 volumes")?;
+    app.wait_for("label:View Alpha")?;
+    Ok(())
+}
+
+#[test]
+fn sorting_reorders_and_the_view_mode_groups_into_collections() -> Result<(), String> {
+    let (mut app, _profile) = opened(listed())?;
+    let position =
+        |app: &mut Headless, name: &str| app.screen().texts().iter().position(|t| *t == name);
+    assert!(position(&mut app, "Alpha") < position(&mut app, "Charlie"));
+    app.press("label:Sort ascending")?;
+    app.wait_until("descending order", Duration::from_secs(10), |screen| {
+        let texts = screen.texts();
+        let at = |n: &str| texts.iter().position(|t| *t == n);
+        matches!((at("Charlie"), at("Alpha")), (Some(c), Some(a)) if c < a)
+    })?;
+
+    app.press("label:View")?;
+    app.press("text:By author")?;
+    app.wait_for_within("label:Open Kurosawa (2 items)", Duration::from_secs(10))?;
+    assert!(!app.screen().matches("label:View Charlie")?);
+    app.press("label:Open Kurosawa (2 items)")?;
+    app.wait_for("label:Back to collections")?;
+    app.wait_for("label:View Alpha")?;
+    app.wait_for("label:View Bravo")?;
+    assert!(!app.screen().matches("label:View Charlie")?);
+    app.press("label:Back to collections")?;
+    app.wait_for("label:Open Kurosawa (2 items)")?;
+    Ok(())
+}
+
+#[test]
+fn switching_categories_seeds_the_view_from_its_config() -> Result<(), String> {
+    let (mut app, _profile) = opened(listed())?;
+    app.press("text:Novels")?;
+    app.wait_for_within("label:Open Tolstoy (2 items)", Duration::from_secs(10))?;
+    app.wait_for("text:— 2 volumes")?;
+    app.press("label:Open Tolstoy (2 items)")?;
+    app.wait_for("label:View Delta")?;
+    // The seeded condition outlives the list's reset on the new filter key.
+    assert_eq!(app.screen().count("label:Remove condition")?, 1);
+    // Back to a category without a config: the flat view.
+    app.press("text:Comics")?;
+    app.wait_for_within("label:View Alpha", Duration::from_secs(10))?;
+    app.wait_for("text:— 3 volumes")?;
+    assert!(!app.screen().matches("label:Back to collections")?);
+    assert_eq!(app.screen().count("label:Remove condition")?, 0);
+    Ok(())
+}
+
+#[test]
+fn lucky_shows_three_picks_and_shuffles() -> Result<(), String> {
+    let (mut app, _profile) = opened(listed())?;
+    app.press("role:button[Lucky]")?;
+    app.wait_for("text:Three random picks from the current category and active filters.")?;
+    for name in ["Alpha", "Bravo", "Charlie"] {
+        app.wait_for(&format!("id:lucky-file-cards >> label:View {name}"))?;
+    }
+    app.press("role:button[Shuffle again]")?;
+    app.wait_for("role:button[Shuffle again]")?;
+    app.wait_until("shuffle done", Duration::from_secs(10), |screen| {
+        screen
+            .enabled("role:button[Shuffle again]")
+            .unwrap_or(false)
+    })?;
+    assert_eq!(
+        app.screen()
+            .count("id:lucky-file-cards >> label:View Alpha")?,
+        1
+    );
+    app.press("label:Close")?;
+    app.wait_for_gone("text:Shuffle again", Duration::from_secs(5))?;
+    Ok(())
+}
+
+#[test]
+fn the_storage_notice_opens_settings_and_rechecks_when_it_closes() -> Result<(), String> {
+    let profile = seed(Seed {
+        categories: true,
+        ..Seed::default()
+    });
+    let mut app = start(profile.profile.path());
+    app.wait_for_within("text:Storage path not configured", Duration::from_secs(30))?;
+    app.wait_for("text:Select a storage folder to start adding files.")?;
+    app.press("role:button[Configure]")?;
+    app.wait_for("text:Appearance")?;
+    app.press("label:Close")?;
+    app.wait_for_gone("text:Appearance", Duration::from_secs(5))?;
+    assert!(app.screen().shows("Storage path not configured"));
+    Ok(())
+}
+
+#[test]
+fn an_unreachable_storage_folder_asks_to_reconfigure() -> Result<(), String> {
+    let profile = seed(listed());
+    let folder = profile.storage.path().to_owned();
+    std::fs::remove_dir_all(&folder).unwrap();
+    let mut app = start(profile.profile.path());
+    app.wait_for_within("text:Storage path inaccessible", Duration::from_secs(30))?;
+    app.wait_for("text:The storage folder cannot be accessed.")?;
+    // The folder comes back while Settings is open; closing it rechecks.
+    app.press("role:button[Reconfigure]")?;
+    app.wait_for("text:Appearance")?;
+    std::fs::create_dir(&folder).unwrap();
+    app.press("label:Close")?;
+    app.wait_for_gone("text:Storage path inaccessible", Duration::from_secs(5))?;
+    Ok(())
+}
+
+#[test]
+fn editing_a_file_renames_its_card() -> Result<(), String> {
+    let (mut app, _profile) = opened(listed())?;
+    app.press("label:Actions for Alpha")?;
+    app.press("text:Edit")?;
+    app.wait_for("text:Edit File")?;
+    app.wait_for("label:Display Name")?;
+    // The form refills from `file_get` once; edit after that.
+    app.wait(Duration::from_millis(500))?;
+    app.clear("label:Display Name")?;
+    app.type_text("label:Display Name", "Alpha Prime")?;
+    app.press("role:button[Save]")?;
+    app.wait_for_gone("text:Edit File", Duration::from_secs(10))?;
+    app.wait_for("label:View Alpha Prime")?;
+    Ok(())
+}
+
+#[test]
+fn deleting_a_file_removes_its_card() -> Result<(), String> {
+    let (mut app, _profile) = opened(listed())?;
+    app.press("label:Actions for Bravo")?;
+    app.press("text:Delete")?;
+    app.wait_for("text:Delete file?")?;
+    app.press("role:button[Delete]")?;
+    app.wait_for_gone("text:Delete file?", Duration::from_secs(10))?;
+    app.wait_for_gone("label:View Bravo", Duration::from_secs(5))?;
+    app.wait_for("text:— 2 volumes")?;
+    assert!(app.screen().matches("label:View Alpha")?);
+    Ok(())
+}
+
+#[test]
+fn a_bulk_upload_shows_in_the_transfer_panel() -> Result<(), String> {
+    let (mut app, _profile) = opened(Seed {
+        remote: true,
+        ..listed()
+    })?;
+    app.press("role:button[Select]")?;
+    app.press("label:Select Alpha")?;
+    app.wait_for("text:1 file selected")?;
+    app.wait_until("upload enabled", Duration::from_secs(5), |screen| {
+        screen.enabled("role:button[Upload]").unwrap_or(false)
+    })?;
+    app.press("role:button[Upload]")?;
+    app.wait_for("text:Uploading to Baidu Pan")?;
+    // No Baidu account: the worker fails the row.
+    app.wait_for_within("text:Failed", Duration::from_secs(10))?;
+    Ok(())
+}
