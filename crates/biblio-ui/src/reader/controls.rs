@@ -407,6 +407,9 @@ impl Controls {
                 680.0,
                 move || manager.set(false),
                 move || {
+                    if let Some(session) = self.session {
+                        session.hold_keys();
+                    }
                     dialog_frame(
                         "Chapter rules",
                         move || manager.set(false),

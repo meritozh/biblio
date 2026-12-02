@@ -194,6 +194,8 @@ pub struct ReaderSession {
     pub(super) scanner: Stored<Scanner>,
     pub(super) outliner: Stored<super::contents::Outliner>,
     pub(super) reopen: Signal<Option<Arc<TextBook>>>,
+    /// Reader dialogs open over the book; they keep the keyboard.
+    pub(super) dialogs: Signal<u32>,
 }
 
 impl ReaderSession {
@@ -232,11 +234,18 @@ impl ReaderSession {
             outliner: stored(use_context::<super::contents::Outliner>().unwrap_or_default()),
             reopen,
             scan_status,
+            dialogs: signal(0),
         };
         let writes = nav.writes();
         cleanup(move || writes.finish_session());
         session.scan();
         session
+    }
+
+    /// Marks a dialog over the book until the current owner goes.
+    pub(super) fn hold_keys(self) {
+        self.dialogs.update(|n| *n += 1);
+        cleanup(move || self.dialogs.update(|n| *n = n.saturating_sub(1)));
     }
 
     /// Records the first visible paragraph and saves it as the position.
@@ -458,6 +467,7 @@ impl ReaderSession {
                 560.0,
                 move || open_encoding.set(false),
                 move || {
+                    self.hold_keys();
                     dialog_frame(
                         "Book encoding",
                         move || open_encoding.set(false),
@@ -541,6 +551,7 @@ impl ReaderSession {
                 440.0,
                 move || open_contents.set(false),
                 move || {
+                    self.hold_keys();
                     dialog_frame(
                         "Contents",
                         move || open_contents.set(false),
@@ -556,6 +567,7 @@ impl ReaderSession {
                 400.0,
                 move || open_settings.set(false),
                 move || {
+                    self.hold_keys();
                     dialog_frame(
                         "Reading settings",
                         move || open_settings.set(false),

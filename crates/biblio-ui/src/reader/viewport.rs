@@ -603,40 +603,45 @@ pub fn viewport(session: ReaderSession, list: ElementRef) -> AnyElement {
         },
     );
     // The reading keys act while no text field has the keyboard, ahead of
-    // a focused button's own Space.
-    for (key, dir, screen) in [
-        ("down", 1., false),
-        ("up", -1., false),
-        ("right", 1., false),
-        ("left", -1., false),
-        ("space", 1., true),
-        ("pagedown", 1., true),
-        ("pageup", -1., true),
-    ] {
-        on_key_with(
-            key,
-            KeyOptions {
-                when: nsh_core::keymap::When::NotEditing,
-                repeat: true,
-                over_focused: true,
-                ..KeyOptions::default()
-            },
-            move |_| {
-                let step = if screen {
-                    vp.height.with(|h| *h)
-                } else {
-                    session.state.get_untracked().typography.size
-                        * session.state.get_untracked().typography.leading
-                };
-                // A key press takes over from a resume or reflow still
-                // waiting for the target paragraph's native line metrics.
-                vp.positioning.replace(None);
-                session.destination.set(None);
-                vp.list
-                    .scroll_to_offset(px((vp.offset.with(|v| *v) + dir * step).max(0.)), false);
-            },
-        );
-    }
+    // a focused button's own Space, and not while a reader dialog is open.
+    effect(move || {
+        if session.dialogs.get() > 0 {
+            return;
+        }
+        for (key, dir, screen) in [
+            ("down", 1., false),
+            ("up", -1., false),
+            ("right", 1., false),
+            ("left", -1., false),
+            ("space", 1., true),
+            ("pagedown", 1., true),
+            ("pageup", -1., true),
+        ] {
+            on_key_with(
+                key,
+                KeyOptions {
+                    when: nsh_core::keymap::When::NotEditing,
+                    repeat: true,
+                    over_focused: true,
+                    ..KeyOptions::default()
+                },
+                move |_| {
+                    let step = if screen {
+                        vp.height.with(|h| *h)
+                    } else {
+                        session.state.get_untracked().typography.size
+                            * session.state.get_untracked().typography.leading
+                    };
+                    // A key press takes over from a resume or reflow still
+                    // waiting for the target paragraph's native line metrics.
+                    vp.positioning.replace(None);
+                    session.destination.set(None);
+                    vp.list
+                        .scroll_to_offset(px((vp.offset.with(|v| *v) + dir * step).max(0.)), false);
+                },
+            );
+        }
+    });
     let list = virtual_list(
         move || layout.with(|l| l.rows.len()),
         move |at| {

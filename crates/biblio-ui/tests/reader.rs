@@ -752,3 +752,27 @@ fn reads_scrolls_and_leaves_while_the_outline_of_50_mib_is_blocked() -> Result<(
     );
     Ok(())
 }
+
+#[test]
+fn reading_keys_leave_an_open_dialog_alone() -> Result<(), String> {
+    let content = (0..400)
+        .map(|n| format!("Passage {n:04} of the book.\n"))
+        .collect::<String>();
+    let books = Books::new(&[("Book", content.as_bytes())]);
+    let mut w = books.window();
+    open(&mut w, "Book")?;
+    w.wait_for("label:/^Passage 0000/")?;
+    rules_dialog(&mut w)?;
+    for _ in 0..5 {
+        w.press_key("pagedown")?;
+    }
+    pause(&mut w);
+    assert!(w.screen().matches("label:/^Passage 0000/")?);
+    click(&mut w, "Close chapter rules")?;
+    w.wait_for_gone("label:New rule", WAIT)?;
+    for _ in 0..5 {
+        w.press_key("pagedown")?;
+    }
+    w.wait_for_gone("label:/^Passage 0000/", WAIT)?;
+    Ok(())
+}

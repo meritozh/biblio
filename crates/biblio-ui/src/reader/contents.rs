@@ -198,12 +198,13 @@ pub(super) fn list(
     } else {
         0
     })
-    .empty(
-        view()
-            .px_4()
-            .py_3()
-            .child(note(move || SharedString::from(session.scan_status.get()))),
-    )
+    .empty(view().px_4().py_3().child(note(move || {
+        SharedString::from(if navigate.is_some() {
+            session.scan_status.get()
+        } else {
+            "No chapters".to_owned()
+        })
+    })))
     .label(if navigate.is_some() {
         "Table of contents"
     } else {

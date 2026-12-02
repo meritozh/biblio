@@ -32,6 +32,6 @@ mod writes;
 pub use contents::Outliner;
 pub use fonts::FontFamilies;
 pub use navigation::{OpenServices, ReaderNav, layer, provide_reader, reader_nav};
-pub use session::{ReaderSession, Scanner};
+pub use session::Scanner;
 
 pub(crate) use controls::settings_section;
