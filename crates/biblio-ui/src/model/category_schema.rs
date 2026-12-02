@@ -156,7 +156,8 @@ fn definition(
     }
 }
 
-/// `BUILTIN_FALLBACK`: the migration-v6 seeds (novel, comic, galgame).
+/// `BUILTIN_FALLBACK`: the migration-v6 seeds (novel, comic, galgame) with
+/// migration v7's galgame `vndb` step.
 pub fn builtin_fallback() -> &'static [SchemaDefinition] {
     static FALLBACK: OnceLock<Vec<SchemaDefinition>> = OnceLock::new();
     FALLBACK.get_or_init(|| {
@@ -212,7 +213,10 @@ pub fn builtin_fallback() -> &'static [SchemaDefinition] {
                     field(-12, "galgame", "authors", "Authors", true, 2),
                     field(-13, "galgame", "cover", "Cover", false, 3),
                 ],
-                vec![step(-6, "galgame", "filename", "Filename extraction", 0)],
+                vec![
+                    step(-6, "galgame", "filename", "Filename extraction", 0),
+                    step(-14, "galgame", "vndb", "VNDB metadata lookup", 1),
+                ],
             ),
         ]
     })
@@ -258,20 +262,36 @@ pub struct PromptStepEntry {
     pub label: String,
 }
 
-/// `promptStepsFor`: the schema's enabled steps in order; unknown slugs
-/// have none.
+/// `PROMPTABLE_STEPS`: the steps that consume an LLM prompt, as the core's
+/// `commands/prompts.rs` has them. Other steps (`vndb`, a deterministic API
+/// lookup) toggle in the schema editor but get no prompt slot.
+pub const PROMPTABLE_STEPS: &[&str] = &["filename", "content", "cover_pick", "filename_folder"];
+
+/// `promptStepsFor`: the schema's enabled promptable steps in order;
+/// unknown slugs have none.
 pub fn prompt_steps_for(schemas: &[SchemaDefinition], slug: Option<&str>) -> Vec<PromptStepEntry> {
     let Some(def) = schema_def_by_slug(schemas, slug) else {
         return Vec::new();
     };
     def.pipeline_steps
         .iter()
-        .filter(|s| s.enabled)
+        .filter(|s| s.enabled && PROMPTABLE_STEPS.contains(&s.step_key.as_str()))
         .map(|s| PromptStepEntry {
             step: s.step_key.clone(),
             label: s.label.clone(),
         })
         .collect()
+}
+
+/// `schemaStepEnabled`: whether the schema has `step` enabled. Drives what
+/// is not a backend node, such as the import review's VNDB panel. Unknown
+/// slugs and steps answer false.
+pub fn schema_step_enabled(schemas: &[SchemaDefinition], slug: Option<&str>, step: &str) -> bool {
+    schema_def_by_slug(schemas, slug).is_some_and(|def| {
+        def.pipeline_steps
+            .iter()
+            .any(|s| s.step_key == step && s.enabled)
+    })
 }
 
 /// `toCategorySchema`.
@@ -491,6 +511,33 @@ mod tests {
             ["filename", "cover_pick", "filename_folder"]
         );
         assert!(prompt_steps_for(none, Some("nope")).is_empty());
+    }
+
+    #[test]
+    fn vndb_is_a_toggleable_step_without_a_prompt() {
+        let none: &[SchemaDefinition] = &[];
+        // The fallback carries migration v7's galgame step.
+        assert!(schema_step_enabled(none, Some("galgame"), "vndb"));
+        assert!(!schema_step_enabled(none, Some("comic"), "vndb"));
+        assert!(!schema_step_enabled(none, Some("nope"), "vndb"));
+        assert!(!schema_step_enabled(none, None, "vndb"));
+        assert_eq!(
+            prompt_steps_for(none, Some("galgame"))
+                .iter()
+                .map(|s| s.step.as_str())
+                .collect::<Vec<_>>(),
+            ["filename"]
+        );
+
+        let mut galgame = builtin_fallback()[2].clone();
+        galgame
+            .pipeline_steps
+            .iter_mut()
+            .filter(|s| s.step_key == "vndb")
+            .for_each(|s| s.enabled = false);
+        let loaded = vec![galgame];
+        assert!(!schema_step_enabled(&loaded, Some("galgame"), "vndb"));
+        assert!(schema_step_enabled(&loaded, Some("galgame"), "filename"));
     }
 
     #[test]

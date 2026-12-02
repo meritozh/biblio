@@ -15,6 +15,7 @@ use super::{
 use crate::components::{MetadataFormProps, metadata_form, suggested_tag_chip};
 use crate::model::category_schema::{
     CategorySchema, default_schema, schema_by_slug, schema_for_category_id, schema_for_path,
+    schema_step_enabled,
 };
 use crate::ui::{self, BadgeVariant, BtnSize, Icon, Variant};
 use nsh_base::{button, tab, tabs, theme};
@@ -463,7 +464,8 @@ impl ImportController {
     }
 
     /// The expanded part of a row: the duplicate panel, the suggestions,
-    /// the VNDB panel for galgames, and the metadata form.
+    /// the VNDB panel where the schema's `vndb` step is on, and the
+    /// metadata form.
     fn expanded_panel(self, item: ReadSignal<FileItem>) -> View {
         let path = item.with_untracked(|i| i.path.clone());
         let schema = computed(move || item.with(|i| self.resolved_schema(i)));
@@ -532,8 +534,13 @@ impl ImportController {
                     i.suggested_tags.clone()
                 }),
             )
+            // VNDB enrichment is a pipeline step (migration v7 seeds it for
+            // galgame): disabling it in the schema editor hides the panel.
             .child(when(
-                move || slug.with(|s| s == "galgame"),
+                move || {
+                    let schemas = self.app.schemas.get();
+                    slug.with(|s| schema_step_enabled(&schemas, Some(s), "vndb"))
+                },
                 move || vndb_panel(self, vndb_path.clone(), item),
             ))
             .child(metadata_form(MetadataFormProps {

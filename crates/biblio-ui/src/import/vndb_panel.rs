@@ -1,4 +1,5 @@
-//! The galgame VNDB match panel of v0.10.0's `ProcessingPipelineParts`:
+//! The VNDB match panel of v0.10.1's `ProcessingPipelineParts`, shown for
+//! schemas whose `vndb` pipeline step is on (galgame's, by migration v7):
 //! searches VNDB with the file's name on mount, lets the user search
 //! again, and on a pick fills the title, the cover and the developer.
 

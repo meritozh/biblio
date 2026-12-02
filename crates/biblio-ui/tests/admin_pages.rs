@@ -504,3 +504,55 @@ fn removing_a_field_with_data_asks_first() -> Result<(), String> {
     assert!(def.1.unwrap().fields.iter().all(|f| f.field_key != "host"));
     Ok(())
 }
+
+#[test]
+fn prompts_offer_no_slot_for_the_vndb_step() -> Result<(), String> {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = open_page(dir.path(), "Prompts")?;
+    app.wait_for("text:/^Prompts are grouped by mime type/")?;
+    app.wait_for("label:Edit Comic Cover Detection")?;
+    app.press("role:button[Add Prompt]")?;
+    app.wait_for("text:Create Prompt")?;
+    // Galgame's enabled steps are filename and vndb; only filename takes
+    // a prompt.
+    app.wait_for("label:Galgame")?;
+    app.press("label:Galgame")?;
+    app.wait_until("the galgame step list", Duration::from_secs(5), |screen| {
+        screen
+            .selected("label:Filename extraction")
+            .unwrap_or(false)
+            && !screen.matches("label:Content analysis").unwrap_or(true)
+    })?;
+    assert!(!app.screen().matches("label:VNDB metadata lookup")?);
+    assert!(!app.screen().shows("VNDB metadata lookup"));
+    Ok(())
+}
+
+#[test]
+fn the_schema_editor_toggles_the_vndb_step() -> Result<(), String> {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = open_page(dir.path(), "Schemas")?;
+    app.wait_for("label:Edit Galgame")?;
+    app.press("label:Edit Galgame")?;
+    app.wait_for("text:Edit Galgame")?;
+    app.wait_for("label:Enable VNDB metadata lookup")?;
+    assert!(app.screen().matches("text:vndb")?);
+    app.press("label:Enable VNDB metadata lookup")?;
+    app.press("role:button[Save]")?;
+    app.wait_for_gone("text:Edit Galgame", Duration::from_secs(5))?;
+    app.wait_for("label:Edit Galgame")?;
+    drop(app);
+
+    let def = with_library(dir.path(), |lib| async move {
+        let all = commands::schemas::schema_list(lib).await?;
+        Ok(all.into_iter().find(|d| d.schema.id == "galgame"))
+    })
+    .expect("the galgame schema");
+    let steps: Vec<_> = def
+        .pipeline_steps
+        .iter()
+        .map(|s| (s.step_key.as_str(), s.enabled))
+        .collect();
+    assert_eq!(steps, [("filename", true), ("vndb", false)]);
+    Ok(())
+}
