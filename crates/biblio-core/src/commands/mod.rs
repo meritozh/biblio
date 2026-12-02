@@ -21,7 +21,7 @@ pub mod test_helpers;
 
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Serialize, Deserialize, sqlx::FromRow)]
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize, sqlx::FromRow)]
 pub struct Category {
     pub id: i64,
     pub name: String,
@@ -43,7 +43,7 @@ pub struct Category {
     pub created_at: String,
 }
 
-#[derive(Debug, Serialize, Deserialize, sqlx::FromRow)]
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize, sqlx::FromRow)]
 pub struct FileEntry {
     pub id: i64,
     pub path: String,
@@ -61,7 +61,7 @@ pub struct FileEntry {
     pub updated_at: String,
 }
 
-#[derive(Debug, Serialize, Deserialize, sqlx::FromRow)]
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize, sqlx::FromRow)]
 pub struct Tag {
     pub id: i64,
     pub name: String,
@@ -69,14 +69,14 @@ pub struct Tag {
     pub created_at: String,
 }
 
-#[derive(Debug, Serialize, Deserialize, sqlx::FromRow)]
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize, sqlx::FromRow)]
 pub struct Author {
     pub id: i64,
     pub name: String,
     pub created_at: String,
 }
 
-#[derive(Debug, Serialize, Deserialize, sqlx::FromRow)]
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize, sqlx::FromRow)]
 pub struct Metadata {
     pub id: i64,
     pub file_id: i64,
@@ -85,7 +85,7 @@ pub struct Metadata {
     pub data_type: String,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Clone, PartialEq, Debug, Serialize)]
 pub struct FileWithDetails {
     pub id: i64,
     pub path: String,
@@ -107,7 +107,7 @@ pub struct FileWithDetails {
     pub metadata: Vec<Metadata>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Clone, PartialEq, Debug, Serialize)]
 pub struct FileListItem {
     pub id: i64,
     pub path: String,
@@ -127,7 +127,7 @@ pub struct FileListItem {
     pub authors: Vec<Author>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, PartialEq, Debug, Deserialize)]
 pub struct MetadataInput {
     pub key: String,
     pub value: String,
@@ -140,7 +140,7 @@ pub struct MetadataInput {
 /// the IPC contract doesn't drift — removing it would error the
 /// frontend's `metadata_filters` payload at deserialization time.
 #[allow(dead_code)]
-#[derive(Debug, Deserialize)]
+#[derive(Clone, PartialEq, Debug, Deserialize)]
 pub struct MetadataFilter {
     pub key: String,
     pub value: String,

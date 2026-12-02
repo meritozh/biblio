@@ -42,7 +42,7 @@ impl From<std::io::Error> for BaiduError {
 
 /// Result of a successful `upload_file` call. Fields match what the
 /// frontend and command layer need to persist in the `files` row.
-#[derive(Debug, Clone, Serialize)]
+#[derive(PartialEq, Debug, Clone, Serialize)]
 pub struct UploadResult {
     pub fs_id: String,
     pub md5: String,
@@ -53,7 +53,7 @@ pub struct UploadResult {
 // ── Internal wire types ─────────────────────────────────────────────
 
 /// Response from `/xpan/file?method=precreate`.
-#[derive(Debug, Deserialize)]
+#[derive(Clone, PartialEq, Debug, Deserialize)]
 pub(super) struct PrecreateResponse {
     pub errno: i32,
     // Echoed by Baidu but not consumed: the rapid-upload path now falls
@@ -73,7 +73,7 @@ pub(super) struct PrecreateResponse {
 }
 
 /// Response from `/pcs/superfile2?method=upload`.
-#[derive(Debug, Deserialize)]
+#[derive(Clone, PartialEq, Debug, Deserialize)]
 pub(super) struct SliceUploadResponse {
     pub md5: Option<String>,
     /// The `errno` field only appears on failure; success returns just md5.
@@ -84,7 +84,7 @@ pub(super) struct SliceUploadResponse {
 }
 
 /// Response from `/xpan/file?method=create`.
-#[derive(Debug, Deserialize)]
+#[derive(Clone, PartialEq, Debug, Deserialize)]
 pub(super) struct CreateResponse {
     pub errno: i32,
     pub fs_id: Option<serde_json::Value>,
@@ -94,7 +94,7 @@ pub(super) struct CreateResponse {
 }
 
 /// Response from `/xpan/file?method=filemanager&opera=delete`.
-#[derive(Debug, Deserialize)]
+#[derive(Clone, PartialEq, Debug, Deserialize)]
 pub(super) struct FileManagerResponse {
     pub errno: i32,
     #[serde(default)]
@@ -104,12 +104,12 @@ pub(super) struct FileManagerResponse {
 
 /// Single entry in `/xpan/multimedia?method=filemetas` response. We only
 /// read `dlink`; `fs_id` and `size` are present too but unused here.
-#[derive(Debug, Deserialize)]
+#[derive(Clone, PartialEq, Debug, Deserialize)]
 pub(super) struct FilemetasEntry {
     pub dlink: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, PartialEq, Debug, Deserialize)]
 pub(super) struct FilemetasResponse {
     pub errno: i32,
     #[serde(default)]

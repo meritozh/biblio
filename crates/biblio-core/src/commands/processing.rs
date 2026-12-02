@@ -24,7 +24,7 @@ pub use crate::pipeline::{DuplicateInfo, ExtractedField};
 /// macOS WebContent process. The bytes now stay in `PreparedCoverCache` on
 /// the Rust side; `cover_mime_type` here is the "has a staged cover" signal
 /// and the frontend fetches the preview via `prepared_cover_get` on demand.
-#[derive(Debug, Clone, Serialize, serde::Deserialize)]
+#[derive(PartialEq, Debug, Clone, Serialize, serde::Deserialize)]
 pub struct FilePreparedImport {
     pub path: String,
     pub file_name: String,
@@ -100,7 +100,7 @@ impl PreparedCoverCache {
 /// — the form drops the result straight into a Blob URL and releases the
 /// base64 string immediately, so the heap never holds more than one cover
 /// at a time even when many rows are visible.
-#[derive(Debug, Serialize)]
+#[derive(Clone, PartialEq, Debug, Serialize)]
 pub struct PreparedCover {
     pub data: String,
     pub mime_type: String,

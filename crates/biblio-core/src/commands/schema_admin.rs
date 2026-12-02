@@ -47,7 +47,7 @@ pub const SEMANTICS: &[&str] = &[
     "file_path",
 ];
 
-#[derive(Debug, Deserialize, Serialize, Clone)]
+#[derive(PartialEq, Debug, Deserialize, Serialize, Clone)]
 pub struct SchemaFieldInput {
     pub field_key: String,
     pub semantic: Option<String>,
@@ -62,7 +62,7 @@ pub struct SchemaFieldInput {
     pub order_index: i64,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, PartialEq, Debug, Deserialize)]
 pub struct SchemaUpsertPayload {
     pub name: String,
     pub icon: Option<String>,
@@ -432,7 +432,7 @@ pub async fn schema_field_data_count(
     count_field_data(&pool, &schema_id, &field_key).await
 }
 
-#[derive(Debug, Deserialize, Serialize, Clone)]
+#[derive(PartialEq, Debug, Deserialize, Serialize, Clone)]
 pub struct SchemaStepInput {
     pub step_key: String,
     pub label: String,

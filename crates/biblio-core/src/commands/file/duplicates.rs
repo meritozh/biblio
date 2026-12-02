@@ -2,7 +2,7 @@ use super::*;
 const DEFAULT_MIN_PREFIX_CHARS: usize = 3;
 const DEFAULT_PREFIX_RATIO: f32 = 0.5;
 
-#[derive(Serialize)]
+#[derive(Clone, PartialEq, Serialize)]
 pub struct DuplicateGroup {
     /// The longest shared prefix across all files in this group, in the
     /// original case of the first file. Useful as a group label.

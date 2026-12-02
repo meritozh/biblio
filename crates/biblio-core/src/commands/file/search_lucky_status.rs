@@ -348,13 +348,13 @@ pub async fn file_check_status(
     Ok(FileCheckStatusResponse { updated })
 }
 
-#[derive(Serialize)]
+#[derive(Clone, PartialEq, Serialize)]
 pub struct FileStatusUpdate {
     pub id: i64,
     pub status: String,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, PartialEq, Serialize)]
 pub struct FileCheckStatusResponse {
     pub updated: Vec<FileStatusUpdate>,
 }

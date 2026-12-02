@@ -7,7 +7,7 @@ struct TagChangeEvent {
     id: i64,
 }
 
-#[derive(Serialize, sqlx::FromRow)]
+#[derive(Clone, PartialEq, Serialize, sqlx::FromRow)]
 pub struct TagWithUsage {
     pub id: i64,
     pub name: String,
@@ -100,7 +100,7 @@ pub async fn tag_list(
     Ok(TagListResponse { tags })
 }
 
-#[derive(Serialize)]
+#[derive(Clone, PartialEq, Serialize)]
 pub struct TagListResponse {
     pub tags: Vec<TagWithUsage>,
 }
@@ -164,7 +164,7 @@ pub async fn tag_create(
     })
 }
 
-#[derive(Serialize)]
+#[derive(Clone, PartialEq, Serialize)]
 pub struct TagCreateResponse {
     pub id: i64,
 }
@@ -202,7 +202,7 @@ pub async fn tag_update(
     Ok(TagUpdateResponse { success: true })
 }
 
-#[derive(Serialize)]
+#[derive(Clone, PartialEq, Serialize)]
 pub struct TagUpdateResponse {
     pub success: bool,
 }
@@ -239,7 +239,7 @@ pub async fn tag_delete(
     })
 }
 
-#[derive(Serialize)]
+#[derive(Clone, PartialEq, Serialize)]
 pub struct TagDeleteResponse {
     pub success: bool,
     pub affected_files: i64,
@@ -268,7 +268,7 @@ pub async fn tag_delete_unused(app: Library) -> Result<TagDeleteUnusedResponse, 
     Ok(TagDeleteUnusedResponse { deleted })
 }
 
-#[derive(Serialize)]
+#[derive(Clone, PartialEq, Serialize)]
 pub struct TagDeleteUnusedResponse {
     pub deleted: i64,
 }
@@ -292,7 +292,7 @@ pub async fn tag_assign(
     Ok(TagAssignResponse { success: true })
 }
 
-#[derive(Serialize)]
+#[derive(Clone, PartialEq, Serialize)]
 pub struct TagAssignResponse {
     pub success: bool,
 }
@@ -316,7 +316,7 @@ pub async fn tag_unassign(
     Ok(TagUnassignResponse { success: true })
 }
 
-#[derive(Serialize)]
+#[derive(Clone, PartialEq, Serialize)]
 pub struct TagUnassignResponse {
     pub success: bool,
 }

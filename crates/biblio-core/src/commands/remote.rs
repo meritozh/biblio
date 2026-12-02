@@ -12,7 +12,7 @@ use crate::providers::baidu_netdisk::{
     BaiduError, UploadResult, build_authorize_url, delete_file, upload_file,
 };
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(PartialEq, Debug, Clone, Serialize, Deserialize)]
 pub struct RemoteConfig {
     pub enabled: bool,
     pub app_key: String,

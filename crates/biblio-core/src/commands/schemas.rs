@@ -9,7 +9,7 @@
 use serde::Serialize;
 use sqlx::FromRow;
 
-#[derive(Debug, Serialize, FromRow, Clone)]
+#[derive(PartialEq, Debug, Serialize, FromRow, Clone)]
 pub struct SchemaRow {
     /// The slug — primary key, referenced by `categories.schema_slug`
     /// and `prompts.schema_slug`.
@@ -29,7 +29,7 @@ pub struct SchemaRow {
     pub updated_at: String,
 }
 
-#[derive(Debug, Serialize, FromRow, Clone)]
+#[derive(PartialEq, Debug, Serialize, FromRow, Clone)]
 pub struct SchemaFieldRow {
     pub id: i64,
     pub schema_id: String,
@@ -52,7 +52,7 @@ pub struct SchemaFieldRow {
     pub order_index: i64,
 }
 
-#[derive(Debug, Serialize, FromRow, Clone)]
+#[derive(PartialEq, Debug, Serialize, FromRow, Clone)]
 pub struct SchemaPipelineStepRow {
     pub id: i64,
     pub schema_id: String,
@@ -64,7 +64,7 @@ pub struct SchemaPipelineStepRow {
 
 /// Wire shape for `schema_list`: the schema row flattened, plus its
 /// ordered children.
-#[derive(Debug, Serialize)]
+#[derive(Clone, PartialEq, Debug, Serialize)]
 pub struct SchemaDefinition {
     #[serde(flatten)]
     pub schema: SchemaRow,

@@ -4,7 +4,7 @@ use std::path::PathBuf;
 /// Progress event emitted to the frontend at key points in a file's
 /// pipeline run (`gathering_signals`, `extracting_name`, `analyzing_content`,
 /// and the terminal `ready`/`partial`/`error`).
-#[derive(Debug, Clone, Serialize)]
+#[derive(PartialEq, Debug, Clone, Serialize)]
 pub struct ProcessingProgress {
     pub current: usize,
     pub total: usize,
@@ -15,14 +15,14 @@ pub struct ProcessingProgress {
 /// A single metadata field extracted from a file, surfaced to the frontend
 /// through `FilePreparedImport` and `FileAnalysisResult`. The serde shape
 /// must stay stable since the TypeScript side reads these fields directly.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(PartialEq, Debug, Clone, Serialize, Deserialize)]
 pub struct ExtractedField {
     pub key: String,
     pub value: String,
     pub data_type: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(PartialEq, Debug, Clone, Serialize, Deserialize)]
 pub enum DuplicateAction {
     Replace,
     /// Do not import; delete the new source file from disk.
@@ -30,7 +30,7 @@ pub enum DuplicateAction {
     ImportAnyway,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(PartialEq, Debug, Clone, Serialize, Deserialize)]
 pub struct DuplicateInfo {
     pub existing_file_id: i64,
     pub existing_display_name: String,

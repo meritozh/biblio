@@ -4,7 +4,7 @@ use rig::providers::openai;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(PartialEq, Debug, Clone, Serialize, Deserialize)]
 pub struct LlmConfig {
     pub enabled: bool,
     pub base_url: String,
@@ -26,7 +26,7 @@ impl Default for LlmConfig {
 }
 
 /// Schema for Call 1: extract metadata from filename only
-#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[derive(Clone, PartialEq, Debug, Deserialize, Serialize, JsonSchema)]
 pub struct LlmFilenameMetadata {
     /// Clean title extracted from filename
     #[serde(default, deserialize_with = "lenient_opt_string")]
@@ -40,7 +40,7 @@ pub struct LlmFilenameMetadata {
 }
 
 /// Schema for Call 2: analyze content samples for classification
-#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[derive(Clone, PartialEq, Debug, Deserialize, Serialize, JsonSchema)]
 pub struct LlmContentMetadata {
     /// Category from the available list
     #[serde(default, deserialize_with = "lenient_opt_string")]
@@ -52,7 +52,7 @@ pub struct LlmContentMetadata {
 
 /// Comic-path Call 1: LLM ranks up to 5 filenames most likely to be the
 /// cover image of an archive based on their names (no image data).
-#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[derive(Clone, PartialEq, Debug, Deserialize, Serialize, JsonSchema)]
 pub struct LlmCoverCandidates {
     /// Filenames chosen verbatim from the input, ranked best-first.
     #[serde(default, deserialize_with = "lenient_string_vec")]
@@ -383,7 +383,7 @@ pub async fn extract_cover_candidates(
 /// via the OpenAI provider — matching what every other LLM call here
 /// already does, and what most OpenAI-compatible endpoints (DashScope,
 /// Doubao, OpenRouter, vLLM, llama.cpp) accept.
-#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[derive(Clone, PartialEq, Debug, Deserialize, Serialize, JsonSchema)]
 pub struct LlmIsCover {
     /// True if the image looks like a book / comic cover (prominent title,
     /// main subject, no page or panel numbers).

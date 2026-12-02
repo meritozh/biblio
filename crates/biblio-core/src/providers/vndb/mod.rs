@@ -23,7 +23,7 @@ const VNDB_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs
 
 /// One candidate visual novel surfaced to the review UI. Serializes to the
 /// frontend so the user can pick the right match.
-#[derive(Debug, Clone, Serialize)]
+#[derive(PartialEq, Debug, Clone, Serialize)]
 pub struct VndbCandidate {
     /// vndbid (e.g. "v17"). Stable key for the picked match.
     pub id: String,

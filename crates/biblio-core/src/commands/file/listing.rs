@@ -134,7 +134,7 @@ pub async fn file_list(
     })
 }
 
-#[derive(Serialize)]
+#[derive(Clone, PartialEq, Serialize)]
 pub struct FileListResponse {
     pub files: Vec<FileListItem>,
     pub total: i64,

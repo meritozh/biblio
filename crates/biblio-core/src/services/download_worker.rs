@@ -22,7 +22,7 @@ pub struct DownloadJob {
     pub file_id: i64,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(PartialEq, Debug, Clone, Serialize)]
 pub struct RemoteDownloadProgressEvent {
     pub file_id: i64,
     pub file_name: String,

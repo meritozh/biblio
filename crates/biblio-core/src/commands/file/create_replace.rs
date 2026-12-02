@@ -498,7 +498,7 @@ pub async fn rename_file_to_match_metadata(
     }
 }
 
-#[derive(Serialize)]
+#[derive(Clone, PartialEq, Serialize)]
 pub struct FileCreateResponse {
     pub id: i64,
     #[serde(skip_serializing_if = "Option::is_none")]

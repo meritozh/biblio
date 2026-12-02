@@ -20,7 +20,7 @@ pub async fn metadata_get(
     Ok(MetadataGetResponse { metadata })
 }
 
-#[derive(Serialize)]
+#[derive(Clone, PartialEq, Serialize)]
 pub struct MetadataGetResponse {
     pub metadata: Vec<Metadata>,
 }
@@ -55,7 +55,7 @@ pub async fn metadata_set(
     })
 }
 
-#[derive(Serialize)]
+#[derive(Clone, PartialEq, Serialize)]
 pub struct MetadataSetResponse {
     pub id: i64,
 }
@@ -77,7 +77,7 @@ pub async fn metadata_delete(
     Ok(MetadataDeleteResponse { success: true })
 }
 
-#[derive(Serialize)]
+#[derive(Clone, PartialEq, Serialize)]
 pub struct MetadataDeleteResponse {
     pub success: bool,
 }

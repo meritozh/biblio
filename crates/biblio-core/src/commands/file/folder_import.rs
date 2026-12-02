@@ -124,7 +124,7 @@ pub async fn list_files_in_folder(
     scan_folder_root(root, &schema).map_err(|e| format!("Failed to scan folder: {e}"))
 }
 
-#[derive(Serialize)]
+#[derive(Clone, PartialEq, Serialize)]
 pub struct DropExpansion {
     /// Resolved file paths: standalone files passed through, plus the
     /// recursive contents of every dropped folder (with image-leaf

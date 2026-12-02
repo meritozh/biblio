@@ -3,7 +3,7 @@ use sqlx::FromRow;
 
 use crate::commands::schemas::schema_step_exists;
 
-#[derive(Debug, Serialize, Deserialize, FromRow, Clone)]
+#[derive(PartialEq, Debug, Serialize, Deserialize, FromRow, Clone)]
 pub struct Prompt {
     pub id: i64,
     pub name: String,
@@ -27,7 +27,7 @@ pub struct Prompt {
     pub updated_at: String,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
 pub struct PromptCreate {
     pub name: String,
     pub content: String,

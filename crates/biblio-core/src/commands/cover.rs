@@ -46,7 +46,7 @@ pub fn compress_cover_bytes(data: &[u8]) -> Result<Vec<u8>, String> {
     Ok(out.into_inner())
 }
 
-#[derive(Serialize)]
+#[derive(Clone, PartialEq, Serialize)]
 pub struct CoverGetResponse {
     pub data: String,
     pub mime_type: String,
@@ -79,7 +79,7 @@ pub async fn cover_set(
     Ok(CoverSetResponse { success: true })
 }
 
-#[derive(Serialize)]
+#[derive(Clone, PartialEq, Serialize)]
 pub struct CoverSetResponse {
     pub success: bool,
 }
@@ -125,7 +125,7 @@ pub async fn cover_delete(
     Ok(CoverDeleteResponse { success: true })
 }
 
-#[derive(Serialize)]
+#[derive(Clone, PartialEq, Serialize)]
 pub struct CoverDeleteResponse {
     pub success: bool,
 }

@@ -80,7 +80,7 @@ pub async fn file_delete(app: Library, id: i64) -> Result<FileDeleteResponse, St
     Ok(FileDeleteResponse { success: true })
 }
 
-#[derive(Serialize)]
+#[derive(Clone, PartialEq, Serialize)]
 pub struct FileDeleteResponse {
     pub success: bool,
 }
@@ -209,7 +209,7 @@ pub async fn file_move_category(
     })
 }
 
-#[derive(Serialize)]
+#[derive(Clone, PartialEq, Serialize)]
 pub struct FileMoveCategoryResponse {
     pub success: bool,
     pub new_path: String,

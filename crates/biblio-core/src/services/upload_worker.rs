@@ -113,7 +113,7 @@ pub struct UploadJob {
 
 /// Per-event payload mirrored from the previous batch-mode command. Frontend
 /// listeners (`onRemoteUploadProgress`) depend on this exact shape.
-#[derive(Debug, Clone, Serialize)]
+#[derive(PartialEq, Debug, Clone, Serialize)]
 pub struct RemoteUploadProgressEvent {
     pub file_id: i64,
     pub file_name: String,

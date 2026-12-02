@@ -5,7 +5,7 @@ use super::*;
 /// member sorts first by display_name — gives the card a stable preview.
 /// `schema_slug` tells the frontend which renderer to use for the cover
 /// preview (comic uses stored cover bytes; novel uses procedural NovelCover).
-#[derive(Serialize)]
+#[derive(Clone, PartialEq, Serialize)]
 pub struct Collection {
     pub mode: String,
     pub key: String,

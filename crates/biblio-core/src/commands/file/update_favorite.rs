@@ -103,7 +103,7 @@ pub async fn file_update(
     Ok(FileUpdateResponse { success: true })
 }
 
-#[derive(Serialize)]
+#[derive(Clone, PartialEq, Serialize)]
 pub struct FileUpdateResponse {
     pub success: bool,
 }

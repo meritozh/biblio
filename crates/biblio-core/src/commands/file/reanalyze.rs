@@ -1,12 +1,12 @@
 use super::*;
-#[derive(Serialize)]
+#[derive(Clone, PartialEq, Serialize)]
 pub struct ReanalyzeError {
     pub file_id: i64,
     pub display_name: String,
     pub message: String,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, PartialEq, Serialize)]
 pub struct ReanalyzeResponse {
     pub processed: i64,
     pub succeeded: i64,
@@ -311,7 +311,7 @@ pub async fn file_reanalyze_missing_tags(app: Library) -> Result<ReanalyzeRespon
 
 // ── Assign author to authorless files in a category ──────────────────────────
 
-#[derive(Serialize)]
+#[derive(Clone, PartialEq, Serialize)]
 pub struct AssignAuthorResponse {
     pub assigned: i64,
 }
@@ -379,7 +379,7 @@ pub async fn file_assign_author_to_authorless(
     Ok(AssignAuthorResponse { assigned })
 }
 
-#[derive(Serialize)]
+#[derive(Clone, PartialEq, Serialize)]
 pub struct RegenerateCoversResponse {
     pub processed: i64,
     pub regenerated: i64,

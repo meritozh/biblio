@@ -9,7 +9,7 @@
 use crate::Library;
 use serde::Serialize;
 
-#[derive(Serialize)]
+#[derive(Clone, PartialEq, Serialize)]
 pub struct CacheActionResponse {
     pub success: bool,
 }

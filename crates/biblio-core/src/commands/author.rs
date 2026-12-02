@@ -7,7 +7,7 @@ struct AuthorChangeEvent {
     id: i64,
 }
 
-#[derive(Serialize, sqlx::FromRow)]
+#[derive(Clone, PartialEq, Serialize, sqlx::FromRow)]
 pub struct AuthorWithUsage {
     pub id: i64,
     pub name: String,
@@ -97,7 +97,7 @@ pub async fn author_list(
     Ok(AuthorListResponse { authors })
 }
 
-#[derive(Serialize)]
+#[derive(Clone, PartialEq, Serialize)]
 pub struct AuthorListResponse {
     pub authors: Vec<AuthorWithUsage>,
 }
@@ -153,7 +153,7 @@ pub async fn author_create(
     })
 }
 
-#[derive(Serialize)]
+#[derive(Clone, PartialEq, Serialize)]
 pub struct AuthorCreateResponse {
     pub id: i64,
 }
@@ -191,7 +191,7 @@ pub async fn author_update(
     Ok(AuthorUpdateResponse { success: true })
 }
 
-#[derive(Serialize)]
+#[derive(Clone, PartialEq, Serialize)]
 pub struct AuthorUpdateResponse {
     pub success: bool,
 }
@@ -228,7 +228,7 @@ pub async fn author_delete(
     })
 }
 
-#[derive(Serialize)]
+#[derive(Clone, PartialEq, Serialize)]
 pub struct AuthorDeleteResponse {
     pub success: bool,
     pub affected_files: i64,
@@ -257,7 +257,7 @@ pub async fn author_delete_unused(
     Ok(AuthorDeleteUnusedResponse { deleted })
 }
 
-#[derive(Serialize)]
+#[derive(Clone, PartialEq, Serialize)]
 pub struct AuthorDeleteUnusedResponse {
     pub deleted: i64,
 }
@@ -283,7 +283,7 @@ pub async fn author_assign(
     Ok(AuthorAssignResponse { success: true })
 }
 
-#[derive(Serialize)]
+#[derive(Clone, PartialEq, Serialize)]
 pub struct AuthorAssignResponse {
     pub success: bool,
 }
@@ -309,7 +309,7 @@ pub async fn author_unassign(
     Ok(AuthorUnassignResponse { success: true })
 }
 
-#[derive(Serialize)]
+#[derive(Clone, PartialEq, Serialize)]
 pub struct AuthorUnassignResponse {
     pub success: bool,
 }
@@ -349,7 +349,7 @@ pub async fn author_set(
     Ok(AuthorSetResponse { success: true })
 }
 
-#[derive(Serialize)]
+#[derive(Clone, PartialEq, Serialize)]
 pub struct AuthorSetResponse {
     pub success: bool,
 }

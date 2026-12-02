@@ -22,7 +22,7 @@ pub struct DeleteJob {
     pub file_id: i64,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(PartialEq, Debug, Clone, Serialize)]
 pub struct RemoteDeleteProgressEvent {
     pub file_id: i64,
     pub file_name: String,
