@@ -1,8 +1,7 @@
 # Biblio
 
 A desktop app for organizing a local library of novels and comics into
-category-based folders with searchable metadata, tags, and authors. Built
-with Tauri 2 (Rust backend, React frontend).
+category-based folders with searchable metadata, tags, and authors.
 
 Biblio moves imported files into a `{storage_path}/{category}/` layout,
 records metadata in a local SQLite database, and can optionally use an
@@ -33,56 +32,30 @@ syncing files to and from Baidu Netdisk.
 
 ## Tech stack
 
-- **Frontend**: React 19, TypeScript 5, TanStack Router / Table / Form /
-  Store / Virtual, shadcn/ui (Radix primitives), Tailwind CSS 4, Vite.
-- **Backend**: Rust, Tauri 2, `tauri-plugin-sql` (sqlx + SQLite), `rig`
-  for LLM calls.
-- **Tests**: Vitest (unit), Playwright (e2e), `cargo test` (Rust).
+- **Backend**: Rust, sqlx + SQLite, `rig` for LLM calls, in
+  `crates/biblio-core`.
+- **Tests**: `cargo test`.
 
 ## Project structure
 
 ```text
-src/
-  components/   React components (ui/ holds shadcn primitives)
-  routes/       TanStack Router pages (library, categories, tags, authors,
-                cleanup, prompts)
-  lib/          utilities + Tauri API wrappers
-  stores/       TanStack Store state
-  types/        TypeScript type definitions
-src-tauri/
-  src/
-    commands/   Tauri command handlers
-    database/   schema.sql + migrations (mod.rs)
-    pipeline/   import pipeline (sampling, decoding, LLM nodes)
-    providers/  remote storage (baidu_netdisk)
-    services/   background workers (import, upload, download, delete)
+crates/biblio-core/src/
+  commands/   catalog operations (files, categories, tags, authors, schemas)
+  database/   schema.sql + migrations (mod.rs)
+  pipeline/   import pipeline (sampling, decoding, LLM nodes)
+  providers/  remote storage (baidu_netdisk) and VNDB
+  services/   background workers (import, upload, download, delete)
+assets/       source artwork
+packaging/    platform resources for the app bundle
 ```
 
 ## Development
 
-Prerequisites: Node.js with [pnpm](https://pnpm.io/), Rust 1.75+, and the
-[Tauri 2 system dependencies](https://tauri.app/start/prerequisites/).
+Prerequisites: Rust (edition 2024).
 
 ```bash
-pnpm install
-pnpm tauri:dev        # run the app in dev mode
-```
-
-Other useful commands:
-
-```bash
-pnpm typecheck        # tsc --noEmit
-pnpm lint             # ESLint (zero-warning gate)
-pnpm test:run         # Vitest unit tests
-pnpm test:e2e         # Playwright e2e
-pnpm tauri:build      # production bundle
-```
-
-Rust-side checks run from `src-tauri/`:
-
-```bash
-cargo check --manifest-path src-tauri/Cargo.toml
-cargo test  --manifest-path src-tauri/Cargo.toml
+cargo test --locked --workspace
+cargo check --locked --workspace --all-targets
 ```
 
 ## Configuration
@@ -95,13 +68,13 @@ app:
   steps.
 - **Baidu Netdisk** — authorize the app to enable remote upload/download.
 
-The dev database lives at
-`~/Library/Application Support/io.augite.biblio/biblio.db`.
+The library lives in a profile directory that holds `biblio.db` and the
+transfer work folder.
 
 ## Database
 
-The schema is migration-driven through `tauri-plugin-sql`. `schema.sql` is
+The schema is migration-driven through SQLx. `schema.sql` is
 the consolidated v1 baseline; evolve the schema by adding a new numbered
-entry in `src-tauri/src/database/mod.rs::get_migrations()` rather than
+entry in `crates/biblio-core/src/database/mod.rs::get_migrations()` rather than
 editing `schema.sql` (editing it changes v1's checksum and breaks existing
 databases).

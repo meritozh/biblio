@@ -1,0 +1,31 @@
+[workspace]
+members = ["crates/biblio-core"]
+resolver = "3"
+
+[workspace.package]
+version = "0.10.0"
+edition = "2024"
+
+# Optimize the per-byte crypto/hash hot loops even in debug builds. The
+# encrypted-container wrap (XChaCha20-Poly1305) and Baidu block_list (MD5) both
+# stream the whole file byte-by-byte; at the default debug `opt-level = 0` the
+# cipher runs ~20-100x slower (no SIMD/inlining, bounds checks everywhere).
+# Optimizing only these dependency crates keeps fast incremental compiles for
+# our own code while restoring near-release crypto throughput.
+[profile.dev.package.chacha20poly1305]
+opt-level = 3
+[profile.dev.package.chacha20]
+opt-level = 3
+[profile.dev.package.poly1305]
+opt-level = 3
+[profile.dev.package.md-5]
+opt-level = 3
+
+# Max-performance release build: cross-crate LTO and a single codegen unit
+# matter most for the byte-streaming crypto/hash hot loops. Keep unwinding so a
+# panic in a background job fails that job instead of aborting the app.
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+strip = "debuginfo"

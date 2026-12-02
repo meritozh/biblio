@@ -1,16 +1,6 @@
-# Dependencies
-node_modules/
-.pnpm-store/
-
-# Build outputs
-dist/
-build/
-*.tsbuildinfo
-
-# Rust/Tauri
-src-tauri/target/
+# Rust
+/target/
 *.rs.bk
-*.rlib
 
 # Environment files
 .env
@@ -29,24 +19,9 @@ Thumbs.db
 
 # Logs
 *.log
-npm-debug.log*
-yarn-debug.log*
-yarn-error.log*
-pnpm-debug.log*
 
-# Test coverage
-coverage/
-.nyc_output/
-
-# Tauri
-src-tauri/WixTools/
-src-tauri/target/
-
-# Tan Stack
-.tanstack/
-
-# Vite
-.vite/
+# Scratch space for tools that must write inside the repo
+.scratch/
 
 # Coding Agent
 .omc/
