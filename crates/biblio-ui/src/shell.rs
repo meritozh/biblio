@@ -49,6 +49,7 @@ pub fn shell() -> impl IntoElement {
                     resizable_panel().child(view().flex_1().overflow_hidden().child(dynamic(
                         move || {
                             let route = state.route.get();
+                            let _ = state.visit.get();
                             untracked(|| pages::page(route))
                         },
                     ))),

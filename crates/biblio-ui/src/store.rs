@@ -28,6 +28,9 @@ pub struct AppState {
     pub selected_category_id: Signal<Option<i64>>,
     pub settings_open: Signal<bool>,
     pub route: Signal<Route>,
+    /// Bumped by every sidebar navigation, so following a link to the
+    /// current page opens it afresh, as a router link did.
+    pub visit: Signal<u64>,
     pub schemas: Signal<Vec<SchemaDefinition>>,
     /// Whether `categories` has loaded once (the Library's "No categories
     /// yet" waits for it).
@@ -44,6 +47,7 @@ impl AppState {
             selected_category_id: signal(None),
             settings_open: signal(false),
             route: signal(Route::Library),
+            visit: signal(0),
             schemas: signal_with(Vec::new(), SignalEquals::Never),
             categories_loaded: signal(false),
             backend: backend(),
@@ -101,7 +105,10 @@ impl AppState {
 
     /// Opens a management page.
     pub fn navigate(self, route: Route) {
-        self.route.set(route);
+        batch(|| {
+            self.route.set(route);
+            self.visit.update(|n| *n += 1);
+        });
     }
 
     /// Opens or closes Settings.
