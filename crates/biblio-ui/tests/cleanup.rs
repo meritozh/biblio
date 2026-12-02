@@ -217,7 +217,19 @@ fn merges_one_author_into_another() -> Result<(), String> {
     // "J. Doe" credits Alpha Part 1 and Alpha Part 2; "Jane Doe" credits
     // Alpha Part 2 too.
     with_library(profile.path(), |lib| async move {
-        let files = file_list(lib.clone(), None, None, None, None, None, None, None, None).await?;
+        let files = file_list(
+            lib.clone(),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await?;
         let id = |name: &str| {
             files
                 .files
