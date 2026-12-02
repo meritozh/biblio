@@ -13,6 +13,8 @@ pub mod color_hash;
 pub mod file_store;
 pub mod filters;
 pub mod schema_draft;
+pub mod search_tokens;
+pub mod token_search;
 pub mod types;
 pub mod view_config;
 

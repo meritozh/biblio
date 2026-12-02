@@ -262,7 +262,13 @@ fn file_controls(c: Controller) -> impl IntoElement {
                 .child(ui::popover_body().p_3().child(filter_editor(editor))),
         )
         .child(each(
-            move || c.conditions(),
+            move || {
+                if c.read(|p| &p.show_condition_chips) {
+                    c.conditions()
+                } else {
+                    Vec::new()
+                }
+            },
             |cond: &Condition| cond.id.clone(),
             move |cond, _| {
                 let description = move || {

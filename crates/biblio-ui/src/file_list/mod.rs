@@ -17,6 +17,7 @@ mod controller;
 mod filtered;
 mod header;
 mod search_bar;
+mod token_search_bar;
 
 pub use cards::{
     CARD_HEIGHT, CARD_WIDTH, FileCardProps, card_status, collection_card, file_card,
@@ -27,6 +28,7 @@ pub use controller::{Visible, compare_files, visible_entries_from_inputs};
 pub use filtered::{FilteredFileListProps, derive_title, filtered_file_list};
 pub use header::{SORT_OPTIONS, VIEW_MODE_OPTIONS};
 pub use search_bar::search_bar;
+pub use token_search_bar::{TokenSearchBarProps, token_search_bar};
 
 use crate::model::{FileEntry, SortKey, ViewMode, filters::Condition};
 use biblio_core::commands::{Author, Tag, file::collections::Collection};
@@ -93,6 +95,9 @@ pub struct FileListProps {
     pub on_conditions_change: Option<Callback<Vec<Condition>>>,
     /// False when the caller feeds rows already filtered.
     pub apply_conditions_client_side: Reader<bool>,
+    /// The header shows a chip per condition (false where a token search
+    /// shows them instead).
+    pub show_condition_chips: Reader<bool>,
     pub view_mode: Reader<ViewMode>,
     pub on_view_mode_change: Option<Callback<ViewMode>>,
     /// Shows the View select (with `on_view_mode_change`).
@@ -131,6 +136,7 @@ impl Default for FileListProps {
             conditions: None,
             on_conditions_change: None,
             apply_conditions_client_side: reader(|| true),
+            show_condition_chips: reader(|| true),
             view_mode: reader(|| ViewMode::Flat),
             on_view_mode_change: None,
             view_mode_available: reader(|| false),

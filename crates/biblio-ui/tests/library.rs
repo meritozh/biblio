@@ -190,7 +190,7 @@ fn lists_the_selected_categorys_files_with_their_count() -> Result<(), String> {
 #[test]
 fn a_search_narrows_the_list_and_clearing_it_restores_it() -> Result<(), String> {
     let (mut app, _profile) = opened(listed())?;
-    app.type_text("label:Search files", "Bravo")?;
+    app.type_text("label:Search files and filters", "Bravo")?;
     app.wait_for_gone("label:View Alpha", Duration::from_secs(5))?;
     app.wait_for("text:— 1 volume")?;
     assert!(app.screen().matches("label:View Bravo")?);
@@ -235,14 +235,15 @@ fn switching_categories_seeds_the_view_from_its_config() -> Result<(), String> {
     app.wait_for("text:— 2 volumes")?;
     app.press("label:Open Tolstoy (2 items)")?;
     app.wait_for("label:View Delta")?;
-    // The seeded condition outlives the list's reset on the new filter key.
-    assert_eq!(app.screen().count("label:Remove condition")?, 1);
+    // The seeded condition outlives the list's reset on the new filter key;
+    // the token search shows it as a chip.
+    assert_eq!(app.screen().count("label:Remove Not favorited")?, 1);
     // Back to a category without a config: the flat view.
     app.press("text:Comics")?;
     app.wait_for_within("label:View Alpha", Duration::from_secs(10))?;
     app.wait_for("text:— 3 volumes")?;
     assert!(!app.screen().matches("label:Back to collections")?);
-    assert_eq!(app.screen().count("label:Remove condition")?, 0);
+    assert_eq!(app.screen().count("label:Remove Not favorited")?, 0);
     Ok(())
 }
 

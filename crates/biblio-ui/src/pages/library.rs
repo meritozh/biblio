@@ -16,7 +16,9 @@ mod lucky;
 
 use crate::{
     components::{FileActions, use_file_actions},
-    file_list::{Callback, FileListProps, callback, file_list, reader, search_bar},
+    file_list::{
+        Callback, FileListProps, TokenSearchBarProps, callback, file_list, reader, token_search_bar,
+    },
     import::{ImportController, ImportProps},
     model::{
         FileEntry, SortKey, ViewMode,
@@ -405,19 +407,27 @@ enum Body {
     List,
 }
 
-/// The search field, Lucky and the import button.
+/// The token search, Lucky and the import button.
 fn header_actions(home: Home, import: ImportController) -> View {
     let commit = home.debounced_query;
+    let actions = home.actions;
     view()
         .flex_row()
         .items_center()
         .gap_2()
-        .child(view().w_64().child(search_bar(
-            home.search_query,
-            Rc::new(move |query: String| commit.set(query.trim().to_owned())),
-            "Search title, path…",
-            "Search files",
-        )))
+        .child(
+            view()
+                .w(px(400.0))
+                .child(token_search_bar(TokenSearchBarProps {
+                    text: home.search_query,
+                    on_commit: Rc::new(move |query: String| commit.set(query.trim().to_owned())),
+                    conditions: reader(move || home.conditions.get()),
+                    on_conditions_change: Rc::new(move |next| home.conditions.set(next)),
+                    tags: reader(move || actions.tags.get()),
+                    authors: reader(move || actions.authors.get()),
+                    placeholder: "Search or filter: tag, author, cache…",
+                })),
+        )
         .child(
             ui::btn(Variant::Outline, BtnSize::Sm)
                 .h_9()
@@ -489,14 +499,15 @@ fn list_props(home: Home, handle: ViewHandle) -> FileListProps {
         }),
         loading_more: reader(move || home.loading_more.get()),
         on_load_more: Some(Rc::new(move || home.load_more(handle))),
+        // Unlike v0.10.0 the committed search is not part of it: a new
+        // search would clear the chips the token search just added.
         filter_key: reader(move || {
             format!(
-                "{}::{}::{}",
+                "{}::{}",
                 home.app
                     .selected_category_id
                     .get()
                     .map_or_else(|| "none".to_owned(), |id| id.to_string()),
-                home.debounced_query.get(),
                 home.view_mode.get().as_str(),
             )
         }),
@@ -522,6 +533,8 @@ fn list_props(home: Home, handle: ViewHandle) -> FileListProps {
         conditions: Some(reader(move || home.conditions.get())),
         on_conditions_change: callback(move |next| home.conditions.set(next)),
         apply_conditions_client_side: reader(drilled),
+        // The token search shows them.
+        show_condition_chips: reader(|| false),
         view_mode: reader(move || home.view_mode.get()),
         on_view_mode_change: callback(move |mode| home.view_mode.set(mode)),
         // Every schema's categories support the grouped views; an unknown
