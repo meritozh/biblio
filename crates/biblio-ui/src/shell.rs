@@ -1,8 +1,7 @@
 //! The window: v0.10.0's `__root.tsx` (`AppShell`) and `CategorySidebar`.
 
 use crate::{
-    pages,
-    settings,
+    pages, settings,
     store::{AppState, Route, app},
     ui::{self, Icon, icon, serif_italic},
 };
@@ -46,15 +45,12 @@ pub fn shell() -> impl IntoElement {
                         .child(sidebar()),
                 )
                 .child(
-                    resizable_panel().child(
-                        view()
-                            .flex_1()
-                            .overflow_hidden()
-                            .child(dynamic(move || {
-                                let route = state.route.get();
-                                untracked(|| pages::page(route))
-                            })),
-                    ),
+                    resizable_panel().child(view().flex_1().overflow_hidden().child(dynamic(
+                        move || {
+                            let route = state.route.get();
+                            untracked(|| pages::page(route))
+                        },
+                    ))),
                 ),
         )
         .child(settings::settings_dialog())
@@ -85,21 +81,21 @@ fn sidebar() -> impl IntoElement {
                         .text_color(move || theme().muted_foreground),
                 ),
         )
-        .child(
-            scroll().flex_1().child(
-                view().px_2().pb_2().child(each(
-                    move || state.categories.get(),
-                    |c: &biblio_core::commands::Category| c.id,
-                    move |category, _| category_row(state, category),
-                )),
-            ),
-        )
+        .child(scroll().flex_1().child(view().px_2().pb_2().child(each(
+            move || state.categories.get(),
+            |c: &biblio_core::commands::Category| c.id,
+            move |category, _| category_row(state, category),
+        ))))
         .child(
             view()
                 .child(ui::ornament().px_4().pt_3().pb_2())
-                .child(view().px_1().py_1().children(NAV_LINKS.into_iter().map(
-                    move |(route, label, glyph)| nav_link(state, route, label, glyph),
-                )))
+                .child(
+                    view().px_1().py_1().children(
+                        NAV_LINKS
+                            .into_iter()
+                            .map(move |(route, label, glyph)| nav_link(state, route, label, glyph)),
+                    ),
+                )
                 .child(view().h(px(1.0)).bg(move || theme().sidebar_border))
                 .child(
                     button()
@@ -128,7 +124,9 @@ fn category_row(
     let id = move || category.with(|c| c.id);
     // Only the Library highlights its category; management pages keep the
     // list visible with no row active.
-    let active = move || state.route.get() == Route::Library && state.selected_category_id.get() == Some(id());
+    let active = move || {
+        state.route.get() == Route::Library && state.selected_category_id.get() == Some(id())
+    };
     button()
         .flex_row()
         .items_center()
@@ -153,7 +151,9 @@ fn category_row(
                 .items_center()
                 .gap_2()
                 .min_w(px(0.0))
-                .child(text(move || category.with(|c| c.icon.clone().unwrap_or_default())).text_sm())
+                .child(
+                    text(move || category.with(|c| c.icon.clone().unwrap_or_default())).text_sm(),
+                )
                 .child(
                     text(move || category.with(|c| c.name.clone()))
                         .text_sm()

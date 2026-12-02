@@ -95,13 +95,11 @@ where
 }
 
 async fn read_setting(pool: &sqlx::SqlitePool, key: &str) -> Option<String> {
-    let result: Option<(String,)> = sqlx::query_as(
-        "SELECT value FROM app_settings WHERE key = ?",
-    )
-    .bind(key)
-    .fetch_optional(pool)
-    .await
-    .ok()?;
+    let result: Option<(String,)> = sqlx::query_as("SELECT value FROM app_settings WHERE key = ?")
+        .bind(key)
+        .fetch_optional(pool)
+        .await
+        .ok()?;
     result.map(|r| r.0)
 }
 
@@ -157,7 +155,12 @@ pub async fn llm_config_set(app: crate::Library, config: LlmConfig) -> Result<()
     write_setting(&pool, "llm_base_url", &config.base_url).await?;
     write_setting(&pool, "llm_api_key", &config.api_key).await?;
     write_setting(&pool, "llm_model", &config.model).await?;
-    write_setting(&pool, "llm_analyze_content", &config.analyze_content.to_string()).await?;
+    write_setting(
+        &pool,
+        "llm_analyze_content",
+        &config.analyze_content.to_string(),
+    )
+    .await?;
 
     Ok(())
 }
@@ -186,15 +189,16 @@ pub async fn llm_test_connection(app: crate::Library) -> Result<String, String> 
         .max_tokens(64)
         .build();
 
-    let response: String = match tokio::time::timeout(LLM_REQUEST_TIMEOUT, agent.prompt("Say OK")).await {
-        Ok(result) => result.map_err(|e| format!("LLM connection test failed: {e}"))?,
-        Err(_) => {
-            return Err(format!(
-                "LLM connection test timed out after {}s",
-                LLM_REQUEST_TIMEOUT.as_secs()
-            ));
-        }
-    };
+    let response: String =
+        match tokio::time::timeout(LLM_REQUEST_TIMEOUT, agent.prompt("Say OK")).await {
+            Ok(result) => result.map_err(|e| format!("LLM connection test failed: {e}"))?,
+            Err(_) => {
+                return Err(format!(
+                    "LLM connection test timed out after {}s",
+                    LLM_REQUEST_TIMEOUT.as_secs()
+                ));
+            }
+        };
 
     Ok(response)
 }

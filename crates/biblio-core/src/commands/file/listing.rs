@@ -21,10 +21,16 @@ pub async fn file_list(
         Some(s) if s.starts_with("field:") => {
             match custom_sort_clause(&pool, s, sort_desc, "").await {
                 Some((join, order)) => (join, order),
-                None => (String::new(), order_by_clause(sort_by.as_deref(), sort_desc, "")),
+                None => (
+                    String::new(),
+                    order_by_clause(sort_by.as_deref(), sort_desc, ""),
+                ),
             }
         }
-        _ => (String::new(), order_by_clause(sort_by.as_deref(), sort_desc, "")),
+        _ => (
+            String::new(),
+            order_by_clause(sort_by.as_deref(), sort_desc, ""),
+        ),
     };
     let (filter_sql, filter_binds) = build_filter_sql(conditions.as_deref().unwrap_or(&[]), "");
 

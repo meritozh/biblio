@@ -7,12 +7,10 @@ const FILEMANAGER_URL: &str = "https://pan.baidu.com/rest/2.0/xpan/file";
 /// failure here surfaces to the UI as "file still exists remotely" but
 /// the local row is already gone.
 pub async fn delete_file(access_token: &str, remote_path: &str) -> Result<(), BaiduError> {
-    let filelist =
-        serde_json::to_string(&[remote_path]).map_err(|e| BaiduError(format!("{e}")))?;
+    let filelist = serde_json::to_string(&[remote_path]).map_err(|e| BaiduError(format!("{e}")))?;
 
-    let url = format!(
-        "{FILEMANAGER_URL}?method=filemanager&opera=delete&access_token={access_token}"
-    );
+    let url =
+        format!("{FILEMANAGER_URL}?method=filemanager&opera=delete&access_token={access_token}");
 
     let resp: FileManagerResponse = super::http_client()?
         .post(&url)

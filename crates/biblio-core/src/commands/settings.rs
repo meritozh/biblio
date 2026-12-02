@@ -33,28 +33,19 @@ pub async fn load_path_roots(pool: &sqlx::SqlitePool) -> Result<PathRoots, Strin
     Ok(roots)
 }
 
-pub async fn settings_get(
-    app: Library,
-    key: String,
-) -> Result<Option<String>, String> {
+pub async fn settings_get(app: Library, key: String) -> Result<Option<String>, String> {
     let pool = app.pool.clone();
 
-    let result: Option<(String,)> = sqlx::query_as(
-        "SELECT value FROM app_settings WHERE key = ?"
-    )
-    .bind(&key)
-    .fetch_optional(&pool)
-    .await
-    .map_err(|e| e.to_string())?;
+    let result: Option<(String,)> = sqlx::query_as("SELECT value FROM app_settings WHERE key = ?")
+        .bind(&key)
+        .fetch_optional(&pool)
+        .await
+        .map_err(|e| e.to_string())?;
 
     Ok(result.map(|r| r.0))
 }
 
-pub async fn settings_set(
-    app: Library,
-    key: String,
-    value: String,
-) -> Result<(), String> {
+pub async fn settings_set(app: Library, key: String, value: String) -> Result<(), String> {
     let pool = app.pool.clone();
 
     // Special handling for storage_path: validate accessibility (the
@@ -104,14 +95,12 @@ pub async fn settings_set(
         }
     }
 
-    sqlx::query(
-        "INSERT OR REPLACE INTO app_settings (key, value) VALUES (?, ?)"
-    )
-    .bind(&key)
-    .bind(&value)
-    .execute(&pool)
-    .await
-    .map_err(|e| e.to_string())?;
+    sqlx::query("INSERT OR REPLACE INTO app_settings (key, value) VALUES (?, ?)")
+        .bind(&key)
+        .bind(&value)
+        .execute(&pool)
+        .await
+        .map_err(|e| e.to_string())?;
 
     Ok(())
 }
@@ -123,12 +112,11 @@ pub async fn storage_get_path(app: Library) -> Result<Option<String>, String> {
 pub async fn storage_check_access(app: Library) -> Result<bool, String> {
     let pool = app.pool.clone();
 
-    let result: Option<(String,)> = sqlx::query_as(
-        "SELECT value FROM app_settings WHERE key = 'storage_path'"
-    )
-    .fetch_optional(&pool)
-    .await
-    .map_err(|e| e.to_string())?;
+    let result: Option<(String,)> =
+        sqlx::query_as("SELECT value FROM app_settings WHERE key = 'storage_path'")
+            .fetch_optional(&pool)
+            .await
+            .map_err(|e| e.to_string())?;
 
     let path = match result {
         Some((p,)) if !p.is_empty() => p,

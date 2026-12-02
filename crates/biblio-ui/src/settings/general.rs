@@ -20,7 +20,11 @@ pub fn section() -> AnyElement {
         .gap_3()
         .child(
             view()
-                .child(text("Appearance").text_sm().font_weight(FontWeight::SEMIBOLD))
+                .child(
+                    text("Appearance")
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD),
+                )
                 .child(
                     text("Choose your preferred theme")
                         .text_xs()

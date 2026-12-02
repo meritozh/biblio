@@ -96,11 +96,7 @@ impl Phase2Node for LlmVisionCoverCheckNode {
         // never end up without thumbnails.
         if ctx.cover.is_none() {
             if let Some(first) = ctx.cover_candidates.first() {
-                if let Some(entry) = ctx
-                    .archive_entries
-                    .iter()
-                    .find(|e| &e.basename == first)
-                {
+                if let Some(entry) = ctx.archive_entries.iter().find(|e| &e.basename == first) {
                     if let Ok(bytes) = read_entry_bytes(&ctx.file_path, entry.archive_index) {
                         let mime = guess_image_mime(&entry.basename);
                         ctx.cover = Some(Cover {

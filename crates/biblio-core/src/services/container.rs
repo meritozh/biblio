@@ -32,7 +32,7 @@ use chacha20poly1305::{
     Key, KeyInit, XChaCha20Poly1305,
     aead::stream::{DecryptorBE32, EncryptorBE32},
 };
-use rand::{rngs::SysRng, TryRng};
+use rand::{TryRng, rngs::SysRng};
 
 /// Plaintext bytes per AEAD frame. Matches the Baidu uploader's slice size.
 const CHUNK: usize = 4 * 1024 * 1024;
@@ -427,7 +427,11 @@ mod tests {
             }
             out.flush().unwrap();
         }
-        assert_eq!(std::fs::read(&dec).unwrap(), data, "reassembly must be byte-exact");
+        assert_eq!(
+            std::fs::read(&dec).unwrap(),
+            data,
+            "reassembly must be byte-exact"
+        );
 
         let _ = std::fs::remove_file(&src);
         let _ = std::fs::remove_file(&dec);
@@ -440,7 +444,9 @@ mod tests {
     fn split_roundtrip_multi_part_reassembles_exactly() {
         // 2.5 frames of data, split at 1 MiB → parts cross frame boundaries and
         // the final part is partial; exercises encrypt_last on every part.
-        let data: Vec<u8> = (0..(2 * CHUNK + CHUNK / 2)).map(|i| (i * 31 % 251) as u8).collect();
+        let data: Vec<u8> = (0..(2 * CHUNK + CHUNK / 2))
+            .map(|i| (i * 31 % 251) as u8)
+            .collect();
         roundtrip_split(&data, 1024 * 1024);
     }
 

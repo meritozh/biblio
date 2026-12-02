@@ -3,7 +3,7 @@
 
 use super::{Icon, icon, token};
 use nsh_base::{
-    ButtonElement, CheckboxElement, ProgressElement, SelectEntry, SelectItem, SelectElement,
+    ButtonElement, CheckboxElement, ProgressElement, SelectElement, SelectEntry, SelectItem,
     SwitchElement, button, checkbox, input, progress, select, switch, theme,
 };
 use nsh_core::{element::Input, prelude::*};
@@ -80,7 +80,11 @@ pub fn btn_label(content: impl IntoReactive<SharedString>, size: BtnSize) -> Tex
     let label = text(content)
         .font_weight(FontWeight::MEDIUM)
         .whitespace_nowrap();
-    if size == BtnSize::Sm { label.text_xs() } else { label.text_sm() }
+    if size == BtnSize::Sm {
+        label.text_xs()
+    } else {
+        label.text_sm()
+    }
 }
 
 /// A button with an optional leading icon and a label.

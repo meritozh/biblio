@@ -35,8 +35,7 @@ pub struct PromptCreate {
     pub step: String,
 }
 
-const PROMPT_SELECT: &str =
-    "SELECT id, name, content, category, mime_group, schema_slug, step, is_default, created_at, updated_at FROM prompts";
+const PROMPT_SELECT: &str = "SELECT id, name, content, category, mime_group, schema_slug, step, is_default, created_at, updated_at FROM prompts";
 
 /// Validate that a (schema_slug, step) pair exists as an enabled
 /// pipeline step in the DB (seeded pairs: `(novel, filename)`,
@@ -46,11 +45,7 @@ const PROMPT_SELECT: &str =
 /// archive and image-folder ingestion at runtime, and the two need
 /// different filename-extraction rules (folder names already encode the
 /// author, archive names don't).
-async fn validate_slug_step(
-    pool: &sqlx::SqlitePool,
-    slug: &str,
-    step: &str,
-) -> Result<(), String> {
+async fn validate_slug_step(pool: &sqlx::SqlitePool, slug: &str, step: &str) -> Result<(), String> {
     if schema_step_exists(pool, slug, step).await? {
         Ok(())
     } else {
@@ -137,10 +132,7 @@ pub async fn prompt_list(
     Ok(prompts)
 }
 
-pub async fn prompt_create(
-    app: crate::Library,
-    payload: PromptCreate,
-) -> Result<Prompt, String> {
+pub async fn prompt_create(app: crate::Library, payload: PromptCreate) -> Result<Prompt, String> {
     let pool = app.pool.clone();
 
     validate_slug_step(&pool, &payload.schema_slug, &payload.step).await?;
@@ -162,13 +154,11 @@ pub async fn prompt_create(
     .map_err(|e| e.to_string())?
     .last_insert_rowid();
 
-    let prompt: Prompt = sqlx::query_as(
-        &format!("{PROMPT_SELECT} WHERE id = ?"),
-    )
-    .bind(id)
-    .fetch_one(&pool)
-    .await
-    .map_err(|e| e.to_string())?;
+    let prompt: Prompt = sqlx::query_as(&format!("{PROMPT_SELECT} WHERE id = ?"))
+        .bind(id)
+        .fetch_one(&pool)
+        .await
+        .map_err(|e| e.to_string())?;
 
     Ok(prompt)
 }
@@ -199,13 +189,11 @@ pub async fn prompt_update(
     .await
     .map_err(|e| e.to_string())?;
 
-    let prompt: Prompt = sqlx::query_as(
-        &format!("{PROMPT_SELECT} WHERE id = ?"),
-    )
-    .bind(id)
-    .fetch_one(&pool)
-    .await
-    .map_err(|e| e.to_string())?;
+    let prompt: Prompt = sqlx::query_as(&format!("{PROMPT_SELECT} WHERE id = ?"))
+        .bind(id)
+        .fetch_one(&pool)
+        .await
+        .map_err(|e| e.to_string())?;
 
     Ok(prompt)
 }
@@ -213,13 +201,11 @@ pub async fn prompt_update(
 pub async fn prompt_delete(app: crate::Library, id: i64) -> Result<(), String> {
     let pool = app.pool.clone();
 
-    let is_default: bool = sqlx::query_scalar(
-        "SELECT is_default FROM prompts WHERE id = ?",
-    )
-    .bind(id)
-    .fetch_one(&pool)
-    .await
-    .map_err(|e| e.to_string())?;
+    let is_default: bool = sqlx::query_scalar("SELECT is_default FROM prompts WHERE id = ?")
+        .bind(id)
+        .fetch_one(&pool)
+        .await
+        .map_err(|e| e.to_string())?;
 
     if is_default {
         return Err("Cannot delete the default prompt".to_string());
@@ -236,17 +222,13 @@ pub async fn prompt_delete(app: crate::Library, id: i64) -> Result<(), String> {
 
 /// Per-(schema_slug, step) default switching: clears the active flag on
 /// any sibling in the same slug + step, then marks `id` active.
-pub async fn set_default_impl(
-    pool: &sqlx::SqlitePool,
-    id: i64,
-) -> Result<Prompt, String> {
-    let target: Option<(Option<String>, String)> = sqlx::query_as(
-        "SELECT schema_slug, step FROM prompts WHERE id = ?",
-    )
-    .bind(id)
-    .fetch_optional(pool)
-    .await
-    .map_err(|e| e.to_string())?;
+pub async fn set_default_impl(pool: &sqlx::SqlitePool, id: i64) -> Result<Prompt, String> {
+    let target: Option<(Option<String>, String)> =
+        sqlx::query_as("SELECT schema_slug, step FROM prompts WHERE id = ?")
+            .bind(id)
+            .fetch_optional(pool)
+            .await
+            .map_err(|e| e.to_string())?;
 
     let (slug_opt, step) = target.ok_or_else(|| "PROMPT_NOT_FOUND".to_string())?;
     // Legacy rows written before schema_slug existed may have it NULL. Refuse
@@ -264,27 +246,20 @@ pub async fn set_default_impl(
     .await
     .map_err(|e| e.to_string())?;
 
-    sqlx::query(
-        "UPDATE prompts SET is_default = 1, updated_at = datetime('now') WHERE id = ?",
-    )
-    .bind(id)
-    .execute(pool)
-    .await
-    .map_err(|e| e.to_string())?;
+    sqlx::query("UPDATE prompts SET is_default = 1, updated_at = datetime('now') WHERE id = ?")
+        .bind(id)
+        .execute(pool)
+        .await
+        .map_err(|e| e.to_string())?;
 
-    sqlx::query_as(
-        &format!("{PROMPT_SELECT} WHERE id = ?"),
-    )
-    .bind(id)
-    .fetch_one(pool)
-    .await
-    .map_err(|e| e.to_string())
+    sqlx::query_as(&format!("{PROMPT_SELECT} WHERE id = ?"))
+        .bind(id)
+        .fetch_one(pool)
+        .await
+        .map_err(|e| e.to_string())
 }
 
-pub async fn prompt_set_default(
-    app: crate::Library,
-    id: i64,
-) -> Result<Prompt, String> {
+pub async fn prompt_set_default(app: crate::Library, id: i64) -> Result<Prompt, String> {
     let pool = app.pool.clone();
     set_default_impl(&pool, id).await
 }
@@ -325,7 +300,11 @@ mod tests {
         assert!(validate_slug_step(&pool, "novel", "filename").await.is_ok());
         assert!(validate_slug_step(&pool, "novel", "content").await.is_ok());
         assert!(validate_slug_step(&pool, "comic", "filename").await.is_ok());
-        assert!(validate_slug_step(&pool, "comic", "cover_pick").await.is_ok());
+        assert!(
+            validate_slug_step(&pool, "comic", "cover_pick")
+                .await
+                .is_ok()
+        );
         assert!(
             validate_slug_step(&pool, "comic", "filename_folder")
                 .await
@@ -374,7 +353,10 @@ mod tests {
     fn legacy_category_label_preserves_text_step_for_back_compat() {
         assert_eq!(legacy_category_label("novel", "filename"), "filename");
         assert_eq!(legacy_category_label("novel", "content"), "content");
-        assert_eq!(legacy_category_label("comic", "filename"), "archive_filename");
+        assert_eq!(
+            legacy_category_label("comic", "filename"),
+            "archive_filename"
+        );
         assert_eq!(
             legacy_category_label("comic", "filename_folder"),
             "image_folder_filename_folder"

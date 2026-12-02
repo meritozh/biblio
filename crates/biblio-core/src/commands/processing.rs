@@ -5,9 +5,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::RwLock;
 
-use crate::pipeline::{
-    self, FileContext, NodeError, Phase2Node, PipelineEnv, PipelineSettings,
-};
+use crate::pipeline::{self, FileContext, NodeError, Phase2Node, PipelineEnv, PipelineSettings};
 use crate::services::import_worker::ImportJob;
 
 // Re-export the pipeline types that appear in FilePreparedImport's serde
@@ -211,7 +209,10 @@ pub(crate) async fn process_import_path(
 
     let emit_error = |reason: &str| {
         eprintln!("import: {} for {}", reason, path.to_string_lossy());
-        let _ = app.emit("import-analysis-failed", serde_json::json!({"current_file":path,"status":reason}));
+        let _ = app.emit(
+            "import-analysis-failed",
+            serde_json::json!({"current_file":path,"status":reason}),
+        );
         let _ = app.emit(
             "processing-progress",
             &ProcessingProgressEvent {
@@ -274,8 +275,7 @@ pub(crate) async fn process_import_path(
         (detected, slug.to_string(), slug.to_string())
     };
 
-    let enabled_steps =
-        crate::commands::schemas::enabled_steps_for(&pool, &schema_slug).await?;
+    let enabled_steps = crate::commands::schemas::enabled_steps_for(&pool, &schema_slug).await?;
     let env = build_pipeline_env(
         app,
         generation,
@@ -417,10 +417,7 @@ fn derive_parent_authors(
             continue;
         }
         if let Some(root) = path_folder_roots.get(raw) {
-            comics_per_root
-                .entry(root.clone())
-                .or_default()
-                .push(path);
+            comics_per_root.entry(root.clone()).or_default().push(path);
         }
     }
 
@@ -463,10 +460,7 @@ fn derive_parent_authors(
 /// Build the event payload from the per-file context. The cover bytes are
 /// removed from `ctx` and stashed in `PreparedCoverCache`; the event itself
 /// only carries the mime type as the "has a staged cover" signal.
-fn drain_into_prepared(
-    ctx: &mut FileContext,
-    cache: &PreparedCoverCache,
-) -> FilePreparedImport {
+fn drain_into_prepared(ctx: &mut FileContext, cache: &PreparedCoverCache) -> FilePreparedImport {
     let path = ctx.file_path.to_string_lossy().to_string();
     let cover_mime_type = match ctx.cover.take() {
         Some(c) => {
@@ -553,7 +547,10 @@ mod tests {
     fn clean_folder_author_strips_outer_brackets() {
         assert_eq!(clean_folder_author_name("[SAVAN]"), "SAVAN");
         assert_eq!(clean_folder_author_name("[作者A]"), "作者A");
-        assert_eq!(clean_folder_author_name("[ハ\u{309a}ニックアメリカ]"), "ハ\u{309a}ニックアメリカ");
+        assert_eq!(
+            clean_folder_author_name("[ハ\u{309a}ニックアメリカ]"),
+            "ハ\u{309a}ニックアメリカ"
+        );
     }
 
     #[test]

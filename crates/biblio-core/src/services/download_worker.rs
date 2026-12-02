@@ -63,27 +63,46 @@ async fn process_one(app: &Services, job: DownloadJob) {
     // the file is actually remote. `path` for a remote row is the Baidu
     // path (e.g. `/apps/biblio/<base64>.cbz`); `original_path` is the
     // pre-upload local path, used to recover a friendly basename.
-    let row: Option<(String, String, Option<String>, Option<String>, String, Option<String>)> =
-        match sqlx::query_as(
-            "SELECT path, display_name, original_path, remote_fs_id, \
+    let row: Option<(
+        String,
+        String,
+        Option<String>,
+        Option<String>,
+        String,
+        Option<String>,
+    )> = match sqlx::query_as(
+        "SELECT path, display_name, original_path, remote_fs_id, \
                     COALESCE(storage_kind, 'local'), remote_container \
              FROM files WHERE id = ?",
-        )
-        .bind(file_id)
-        .fetch_optional(&pool)
-        .await
-        {
-            Ok(r) => r,
-            Err(e) => {
-                emit(app, file_id, "", "error", Some(e.to_string()), None);
-                return;
-            }
-        };
+    )
+    .bind(file_id)
+    .fetch_optional(&pool)
+    .await
+    {
+        Ok(r) => r,
+        Err(e) => {
+            emit(app, file_id, "", "error", Some(e.to_string()), None);
+            return;
+        }
+    };
 
-    let Some((remote_path, display_name, original_path, remote_fs_id, storage_kind, remote_container)) =
-        row
+    let Some((
+        remote_path,
+        display_name,
+        original_path,
+        remote_fs_id,
+        storage_kind,
+        remote_container,
+    )) = row
     else {
-        emit(app, file_id, "", "error", Some("File not found".into()), None);
+        emit(
+            app,
+            file_id,
+            "",
+            "error",
+            Some("File not found".into()),
+            None,
+        );
         return;
     };
 
@@ -211,8 +230,7 @@ async fn process_one(app: &Services, job: DownloadJob) {
     // rebuilds the full path at read time.
     let cache_path_str = cache_path.to_string_lossy().to_string();
     let storage_root_str = storage_root.to_string_lossy().to_string();
-    let stored_cache =
-        crate::path_resolve::to_relative_cache(&cache_path_str, &storage_root_str);
+    let stored_cache = crate::path_resolve::to_relative_cache(&cache_path_str, &storage_root_str);
     if let Err(e) = sqlx::query("UPDATE files SET local_cache_path = ? WHERE id = ?")
         .bind(&stored_cache)
         .bind(file_id)
@@ -299,7 +317,14 @@ async fn download_split(
     {
         Ok(r) => r,
         Err(e) => {
-            emit(app, file_id, display_name, "error", Some(e.to_string()), None);
+            emit(
+                app,
+                file_id,
+                display_name,
+                "error",
+                Some(e.to_string()),
+                None,
+            );
             return;
         }
     };
@@ -322,7 +347,14 @@ async fn download_split(
         {
             Ok(r) => r.and_then(|t| t.0),
             Err(e) => {
-                emit(app, file_id, display_name, "error", Some(e.to_string()), None);
+                emit(
+                    app,
+                    file_id,
+                    display_name,
+                    "error",
+                    Some(e.to_string()),
+                    None,
+                );
                 return;
             }
         };
@@ -429,7 +461,14 @@ async fn download_split(
                 return;
             }
             Err(e) => {
-                emit(app, file_id, display_name, "error", Some(e.to_string()), None);
+                emit(
+                    app,
+                    file_id,
+                    display_name,
+                    "error",
+                    Some(e.to_string()),
+                    None,
+                );
                 return;
             }
         }
@@ -498,7 +537,13 @@ fn derive_basename(remote_path: &str, original_path: Option<&str>, display_name:
         .and_then(|s| s.to_str());
     let cleaned = display_name
         .chars()
-        .map(|c| if matches!(c, '/' | '\\' | ':' | '\0') { '_' } else { c })
+        .map(|c| {
+            if matches!(c, '/' | '\\' | ':' | '\0') {
+                '_'
+            } else {
+                c
+            }
+        })
         .collect::<String>();
     let cleaned = if cleaned.trim().is_empty() {
         format!("file_{}", chrono::Utc::now().timestamp())

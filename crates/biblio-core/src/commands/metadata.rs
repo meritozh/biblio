@@ -1,21 +1,17 @@
 use crate::Library;
-use crate::commands::*;
 use crate::commands::validation::{validate_metadata_key, validate_metadata_value};
+use crate::commands::*;
 use serde::Serialize;
 
-pub async fn metadata_get(
-    app: Library,
-    file_id: i64,
-) -> Result<MetadataGetResponse, String> {
+pub async fn metadata_get(app: Library, file_id: i64) -> Result<MetadataGetResponse, String> {
     let pool = app.pool.clone();
 
-    let metadata: Vec<Metadata> = sqlx::query_as(
-        "SELECT id, file_id, key, value, data_type FROM metadata WHERE file_id = ?"
-    )
-    .bind(file_id)
-    .fetch_all(&pool)
-    .await
-    .map_err(|e| e.to_string())?;
+    let metadata: Vec<Metadata> =
+        sqlx::query_as("SELECT id, file_id, key, value, data_type FROM metadata WHERE file_id = ?")
+            .bind(file_id)
+            .fetch_all(&pool)
+            .await
+            .map_err(|e| e.to_string())?;
 
     Ok(MetadataGetResponse { metadata })
 }

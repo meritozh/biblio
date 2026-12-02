@@ -11,10 +11,7 @@ const FILEMETAS_URL: &str = "https://pan.baidu.com/rest/2.0/xpan/multimedia";
 /// Baidu requires a fresh dlink per download attempt — the URL it returns
 /// embeds an expiring signature, so callers should consume it immediately
 /// instead of caching across retries.
-pub async fn get_download_dlink(
-    access_token: &str,
-    fs_id: &str,
-) -> Result<String, BaiduError> {
+pub async fn get_download_dlink(access_token: &str, fs_id: &str) -> Result<String, BaiduError> {
     // The fsids parameter is a JSON-encoded array of integers. fs_id values
     // are stored as strings in our DB (Baidu returns them as 64-bit numbers
     // and serde_json's Value preserves precision through string round-trip),
@@ -56,11 +53,7 @@ pub async fn get_download_dlink(
 /// other UAs get a 403 even with a valid access_token. The dlink itself
 /// already encodes the user, so the access_token must still be appended as
 /// a query parameter.
-pub async fn download_to(
-    access_token: &str,
-    dlink: &str,
-    dest: &Path,
-) -> Result<u64, BaiduError> {
+pub async fn download_to(access_token: &str, dlink: &str, dest: &Path) -> Result<u64, BaiduError> {
     if let Some(parent) = dest.parent() {
         tokio::fs::create_dir_all(parent).await?;
     }

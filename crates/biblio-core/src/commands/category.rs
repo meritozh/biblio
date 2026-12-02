@@ -1,7 +1,7 @@
 use crate::Library;
-use crate::commands::*;
 use crate::commands::schemas::schema_exists;
 use crate::commands::validation::{sanitize_folder_name, validate_category_name};
+use crate::commands::*;
 
 pub async fn category_list(app: Library) -> Result<Vec<Category>, String> {
     let pool = app.pool.clone();
@@ -51,12 +51,11 @@ pub async fn category_create(
 
     // UNIQUE(name) is enforced by the table, but check up front for a clean
     // error instead of a raw constraint-violation string.
-    let existing: Option<(i64,)> =
-        sqlx::query_as("SELECT id FROM categories WHERE name = ?")
-            .bind(&validated_name)
-            .fetch_optional(&pool)
-            .await
-            .map_err(|e| e.to_string())?;
+    let existing: Option<(i64,)> = sqlx::query_as("SELECT id FROM categories WHERE name = ?")
+        .bind(&validated_name)
+        .fetch_optional(&pool)
+        .await
+        .map_err(|e| e.to_string())?;
     if existing.is_some() {
         return Err("CATEGORY_NAME_EXISTS".to_string());
     }
@@ -83,12 +82,11 @@ pub async fn category_create(
     // Eagerly create the storage subfolder when a path is configured. Mirrors
     // the on-demand creation in `file_create`; failure here is non-fatal (the
     // import path recreates it), so a permission hiccup doesn't block the row.
-    let storage_path: Option<(String,)> = sqlx::query_as(
-        "SELECT value FROM app_settings WHERE key = 'storage_path'",
-    )
-    .fetch_optional(&pool)
-    .await
-    .map_err(|e| e.to_string())?;
+    let storage_path: Option<(String,)> =
+        sqlx::query_as("SELECT value FROM app_settings WHERE key = 'storage_path'")
+            .fetch_optional(&pool)
+            .await
+            .map_err(|e| e.to_string())?;
     if let Some((storage,)) = storage_path {
         if !storage.is_empty() {
             let dir = std::path::PathBuf::from(&storage).join(&folder_name);
@@ -125,13 +123,12 @@ async fn get_unique_folder_name(pool: &sqlx::SqlitePool, base: &str) -> Result<S
         .replace('\\', "\\\\")
         .replace('%', "\\%")
         .replace('_', "\\_");
-    let existing: Vec<(String,)> = sqlx::query_as(
-        "SELECT folder_name FROM categories WHERE folder_name LIKE ? ESCAPE '\\'"
-    )
-    .bind(format!("{}%", escaped))
-    .fetch_all(pool)
-    .await
-    .map_err(|e| e.to_string())?;
+    let existing: Vec<(String,)> =
+        sqlx::query_as("SELECT folder_name FROM categories WHERE folder_name LIKE ? ESCAPE '\\'")
+            .bind(format!("{}%", escaped))
+            .fetch_all(pool)
+            .await
+            .map_err(|e| e.to_string())?;
 
     if !existing.iter().any(|(f,)| f == base) {
         return Ok(base.to_string());
@@ -163,22 +160,20 @@ pub async fn category_update(
         let validated_name = validate_category_name(&n)?;
 
         // Check if name is actually changing
-        let current: (String, Option<String>) = sqlx::query_as(
-            "SELECT name, folder_name FROM categories WHERE id = ?"
-        )
-        .bind(id)
-        .fetch_one(&pool)
-        .await
-        .map_err(|e| e.to_string())?;
+        let current: (String, Option<String>) =
+            sqlx::query_as("SELECT name, folder_name FROM categories WHERE id = ?")
+                .bind(id)
+                .fetch_one(&pool)
+                .await
+                .map_err(|e| e.to_string())?;
 
         if validated_name != current.0 {
             // Get storage path
-            let storage_path: Option<(String,)> = sqlx::query_as(
-                "SELECT value FROM app_settings WHERE key = 'storage_path'"
-            )
-            .fetch_optional(&pool)
-            .await
-            .map_err(|e| e.to_string())?;
+            let storage_path: Option<(String,)> =
+                sqlx::query_as("SELECT value FROM app_settings WHERE key = 'storage_path'")
+                    .fetch_optional(&pool)
+                    .await
+                    .map_err(|e| e.to_string())?;
 
             // Generate new folder name
             let base_folder = sanitize_folder_name(&validated_name);
@@ -216,8 +211,7 @@ pub async fn category_update(
                         // also relative, no need to join with storage.
                         let path = std::path::PathBuf::from(&old_path);
                         if let Some(filename) = path.file_name() {
-                            let new_rel_path = std::path::PathBuf::from(&new_folder)
-                                .join(filename);
+                            let new_rel_path = std::path::PathBuf::from(&new_folder).join(filename);
                             sqlx::query("UPDATE files SET path = ? WHERE id = ?")
                                 .bind(new_rel_path.to_string_lossy().to_string())
                                 .bind(file_id)

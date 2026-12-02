@@ -88,10 +88,7 @@ pub async fn schema_exists(pool: &sqlx::SqlitePool, slug: &str) -> Result<bool, 
 /// the novel template, mirroring the historical enum fallback so a
 /// stale `categories.schema_slug` keeps working instead of erroring
 /// the import.
-pub async fn pipeline_template_for(
-    pool: &sqlx::SqlitePool,
-    slug: &str,
-) -> Result<String, String> {
+pub async fn pipeline_template_for(pool: &sqlx::SqlitePool, slug: &str) -> Result<String, String> {
     let row: Option<(String,)> =
         sqlx::query_as("SELECT pipeline_template FROM schemas WHERE id = lower(?)")
             .bind(slug.trim())
@@ -260,15 +257,31 @@ mod tests {
     #[tokio::test]
     async fn schema_step_matches_seeded_pairs() {
         let pool = seeded_pool().await;
-        assert!(schema_step_exists(&pool, "novel", "filename").await.unwrap());
+        assert!(
+            schema_step_exists(&pool, "novel", "filename")
+                .await
+                .unwrap()
+        );
         assert!(schema_step_exists(&pool, "novel", "content").await.unwrap());
-        assert!(schema_step_exists(&pool, "comic", "cover_pick").await.unwrap());
+        assert!(
+            schema_step_exists(&pool, "comic", "cover_pick")
+                .await
+                .unwrap()
+        );
         assert!(
             schema_step_exists(&pool, "comic", "filename_folder")
                 .await
                 .unwrap()
         );
-        assert!(!schema_step_exists(&pool, "novel", "cover_pick").await.unwrap());
-        assert!(!schema_step_exists(&pool, "manga", "filename").await.unwrap());
+        assert!(
+            !schema_step_exists(&pool, "novel", "cover_pick")
+                .await
+                .unwrap()
+        );
+        assert!(
+            !schema_step_exists(&pool, "manga", "filename")
+                .await
+                .unwrap()
+        );
     }
 }

@@ -2,7 +2,7 @@
 //! a centered `bg-background p-6 rounded-xl shadow-lg` panel, and the
 //! browser's `alert()` / `confirm()` as the system's alert.
 
-use super::{Icon, BtnSize, Variant, btn, btn_label, icon};
+use super::{BtnSize, Icon, Variant, btn, btn_label, icon};
 use nsh_base::{alert_dialog, dialog, theme};
 use nsh_core::prelude::*;
 
@@ -148,7 +148,11 @@ pub fn confirm_dialog(
                     )
                     .child(
                         btn(
-                            if destructive { Variant::Destructive } else { Variant::Default },
+                            if destructive {
+                                Variant::Destructive
+                            } else {
+                                Variant::Default
+                            },
                             BtnSize::Default,
                         )
                         .on_press(move || {

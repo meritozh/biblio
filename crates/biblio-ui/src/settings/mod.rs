@@ -33,47 +33,52 @@ const SECTIONS: [(Section, &str, Icon); 4] = [
 pub fn settings_dialog() -> impl IntoElement {
     let state = app();
     let close = move || state.set_settings_open(false);
-    ui::modal(move || state.settings_open.get(), 768.0, close, move || {
-        let section = signal(Section::General);
-        view()
-            .flex_row()
-            .h(move || window().height * 0.85)
-            .overflow_hidden()
-            .rounded_xl()
-            .child(nav(section))
-            .child(
-                view()
-                    .flex_1()
-                    .min_h(px(0.0))
-                    .child(
-                        view().px_6().pt_5().pb_3().pr_14().child(ui::modal_title(move || {
-                            let current = section.get();
-                            SECTIONS
-                                .iter()
-                                .find(|(s, _, _)| *s == current)
-                                .map(|(_, label, _)| SharedString::from(*label))
-                                .unwrap_or_else(|| "Settings".into())
-                        })),
-                    )
-                    .child(scroll().flex_1().child(view().px_6().pb_6().gap_6().child(
-                        dynamic(move || match section.get() {
-                            Section::General => untracked(general::section),
-                            Section::Storage => untracked(|| {
-                                view()
-                                    .gap_6()
-                                    .child(storage_path::section())
-                                    .child(ui::separator())
-                                    .child(remote::section())
-                                    .into_element()
+    ui::modal(
+        move || state.settings_open.get(),
+        768.0,
+        close,
+        move || {
+            let section = signal(Section::General);
+            view()
+                .flex_row()
+                .h(move || window().height * 0.85)
+                .overflow_hidden()
+                .rounded_xl()
+                .child(nav(section))
+                .child(
+                    view()
+                        .flex_1()
+                        .min_h(px(0.0))
+                        .child(view().px_6().pt_5().pb_3().pr_14().child(ui::modal_title(
+                            move || {
+                                let current = section.get();
+                                SECTIONS
+                                    .iter()
+                                    .find(|(s, _, _)| *s == current)
+                                    .map(|(_, label, _)| SharedString::from(*label))
+                                    .unwrap_or_else(|| "Settings".into())
+                            },
+                        )))
+                        .child(scroll().flex_1().child(view().px_6().pb_6().gap_6().child(
+                            dynamic(move || match section.get() {
+                                Section::General => untracked(general::section),
+                                Section::Storage => untracked(|| {
+                                    view()
+                                        .gap_6()
+                                        .child(storage_path::section())
+                                        .child(ui::separator())
+                                        .child(remote::section())
+                                        .into_element()
+                                }),
+                                Section::Ai => untracked(ai::section),
+                                Section::Debug => untracked(debug::section),
                             }),
-                            Section::Ai => untracked(ai::section),
-                            Section::Debug => untracked(debug::section),
-                        }),
-                    ))),
-            )
-            .child(ui::modal_close(close))
-            .into_element()
-    })
+                        ))),
+                )
+                .child(ui::modal_close(close))
+                .into_element()
+        },
+    )
 }
 
 /// A setting's title (`h3 text-sm font-semibold`) over its `text-xs` hint.
@@ -129,7 +134,13 @@ fn secret_field(
                 .justify_center()
                 .child(
                     button()
-                        .accessibility_label(move || Some(SharedString::from(if shown.get() { hide_name } else { show_name })))
+                        .accessibility_label(move || {
+                            Some(SharedString::from(if shown.get() {
+                                hide_name
+                            } else {
+                                show_name
+                            }))
+                        })
                         .text_color(move || theme().muted_foreground)
                         .hover(|s| s.text_color(move || theme().foreground))
                         .disabled_style(|s| s.opacity(0.5))

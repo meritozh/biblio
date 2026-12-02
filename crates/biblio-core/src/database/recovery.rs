@@ -45,12 +45,17 @@ impl DatabaseRecovery {
 
     pub async fn create_backup(app: &Library) -> Result<PathBuf, String> {
         let backup_path = Self::get_backup_path(app).ok_or("Could not determine backup path")?;
-        let snapshot = tempfile::NamedTempFile::new_in(&app.config_dir).map_err(|e| e.to_string())?;
+        let snapshot =
+            tempfile::NamedTempFile::new_in(&app.config_dir).map_err(|e| e.to_string())?;
         // VACUUM INTO snapshots the live connection, including committed WAL pages.
         sqlx::query("VACUUM INTO ?")
             .bind(snapshot.path().to_str().ok_or("Invalid backup path")?)
-            .execute(&app.pool).await.map_err(|e| format!("Failed to create backup: {e}"))?;
-        snapshot.persist(&backup_path).map_err(|e| format!("Failed to install backup: {e}"))?;
+            .execute(&app.pool)
+            .await
+            .map_err(|e| format!("Failed to create backup: {e}"))?;
+        snapshot
+            .persist(&backup_path)
+            .map_err(|e| format!("Failed to install backup: {e}"))?;
         Ok(backup_path)
     }
 
@@ -70,8 +75,7 @@ impl DatabaseRecovery {
                 .map_err(|e| format!("Failed to rename corrupted database: {}", e))?;
         }
 
-        fs::copy(&backup_path, &db_path)
-            .map_err(|e| format!("Failed to restore backup: {}", e))?;
+        fs::copy(&backup_path, &db_path).map_err(|e| format!("Failed to restore backup: {}", e))?;
 
         Ok(())
     }
@@ -118,7 +122,10 @@ impl DatabaseRecovery {
             .filter(|path| {
                 path.file_name()
                     .and_then(|n| n.to_str())
-                    .map(|name| name.starts_with("biblio.db") && (name.ends_with(".backup") || name.ends_with(".corrupted")))
+                    .map(|name| {
+                        name.starts_with("biblio.db")
+                            && (name.ends_with(".backup") || name.ends_with(".corrupted"))
+                    })
                     .unwrap_or(false)
             })
             .collect();
@@ -156,9 +163,17 @@ pub async fn db_check_integrity(app: Library) -> Result<RecoveryResult, String> 
     let is_healthy = DatabaseRecovery::check_integrity(&pool).await?;
 
     Ok(RecoveryResult {
-        status: if is_healthy { RecoveryStatus::Healthy } else { RecoveryStatus::Corrupted },
+        status: if is_healthy {
+            RecoveryStatus::Healthy
+        } else {
+            RecoveryStatus::Corrupted
+        },
         backup_created: false,
-        message: if is_healthy { "Database is healthy".to_string() } else { "Database corruption detected".to_string() },
+        message: if is_healthy {
+            "Database is healthy".to_string()
+        } else {
+            "Database corruption detected".to_string()
+        },
     })
 }
 

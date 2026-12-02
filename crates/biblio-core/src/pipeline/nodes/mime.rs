@@ -75,4 +75,3 @@ pub(super) fn upsert_field(fields: &mut Vec<ExtractedField>, key: &str, value: &
         });
     }
 }
-

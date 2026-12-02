@@ -63,11 +63,7 @@ pub fn decode_to_utf8(bytes: &[u8]) -> Option<String> {
 /// Pick `num_samples` evenly-spaced chunks of `sample_size` characters from
 /// a string. Pure function — kept generic so future text formats can reuse
 /// the same shape.
-pub fn sample_from_text(
-    content: &str,
-    num_samples: usize,
-    sample_size: usize,
-) -> Option<String> {
+pub fn sample_from_text(content: &str, num_samples: usize, sample_size: usize) -> Option<String> {
     let total_chars: usize = content.chars().count();
     if total_chars == 0 {
         return None;
@@ -104,7 +100,11 @@ pub fn sample_from_text(
 /// for LLM content classification. Exposed so the cleanup page's
 /// "re-analyze novels with no tags" debug action can re-run the same
 /// sampling the import pipeline uses.
-pub fn sample_text_content(file_path: &Path, num_samples: usize, sample_size: usize) -> Option<String> {
+pub fn sample_text_content(
+    file_path: &Path,
+    num_samples: usize,
+    sample_size: usize,
+) -> Option<String> {
     let bytes = std::fs::read(file_path).ok()?;
     if bytes.is_empty() {
         return None;

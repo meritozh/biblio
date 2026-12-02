@@ -141,17 +141,17 @@ pub async fn search(query: &str) -> Result<Vec<VndbCandidate>, String> {
                 None => (None, None),
             };
             VndbCandidate {
-            id: r.id,
-            title: r.title.unwrap_or_default(),
-            alttitle: r.alttitle.filter(|s| !s.trim().is_empty()),
-            image_url,
-            thumbnail,
-            released: r.released.filter(|s| !s.trim().is_empty()),
-            developers: r
-                .developers
-                .into_iter()
-                .filter_map(|d| d.preferred_name())
-                .collect(),
+                id: r.id,
+                title: r.title.unwrap_or_default(),
+                alttitle: r.alttitle.filter(|s| !s.trim().is_empty()),
+                image_url,
+                thumbnail,
+                released: r.released.filter(|s| !s.trim().is_empty()),
+                developers: r
+                    .developers
+                    .into_iter()
+                    .filter_map(|d| d.preferred_name())
+                    .collect(),
             }
         })
         .collect())

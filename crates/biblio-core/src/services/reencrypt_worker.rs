@@ -144,8 +144,9 @@ async fn download_one(
         .await
         .map_err(|e| (display_name.clone(), e.0))?;
 
-    let raw_temp =
-        app.transfer_dir.join(format!("biblio-reenc-{}.raw", container::random_token()));
+    let raw_temp = app
+        .transfer_dir
+        .join(format!("biblio-reenc-{}.raw", container::random_token()));
     download_to(&access_token, &dlink, &raw_temp)
         .await
         .map_err(|e| (display_name.clone(), e.0))?;
@@ -184,15 +185,23 @@ async fn reencrypt_one(app: &Services, item: Downloaded) {
     //    on Baidu is untouched and the row stays legacy (re-runnable).
     // Re-encryption is a background backfill — no per-slice progress UI, so a
     // no-op progress sink.
-    let outcome =
-        match wrap_and_upload(&app.transfer_dir, &pool, &app_root, &raw_temp, file_id, |_, _, _| {}).await {
-            Ok(v) => v,
-            Err(e) => {
-                let _ = std::fs::remove_file(&raw_temp);
-                emit(app, file_id, &display_name, "error", Some(e));
-                return;
-            }
-        };
+    let outcome = match wrap_and_upload(
+        &app.transfer_dir,
+        &pool,
+        &app_root,
+        &raw_temp,
+        file_id,
+        |_, _, _| {},
+    )
+    .await
+    {
+        Ok(v) => v,
+        Err(e) => {
+            let _ = std::fs::remove_file(&raw_temp);
+            emit(app, file_id, &display_name, "error", Some(e));
+            return;
+        }
+    };
     let _ = std::fs::remove_file(&raw_temp);
 
     // 2. Flip the row onto the NEW encrypted object(s) BEFORE deleting the old
@@ -247,7 +256,9 @@ async fn reencrypt_one(app: &Services, item: Downloaded) {
             file_id,
             &display_name,
             "error",
-            Some(format!("DB update failed (raw original kept; will retry): {e}")),
+            Some(format!(
+                "DB update failed (raw original kept; will retry): {e}"
+            )),
         );
         return;
     }

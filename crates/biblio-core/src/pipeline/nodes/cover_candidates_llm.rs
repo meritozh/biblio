@@ -50,8 +50,11 @@ impl Phase2Node for LlmCoverCandidatesNode {
             Ok(mut candidates) => {
                 // Defensive: the LLM may hallucinate filenames. Keep only
                 // names that actually appear in archive_entries.
-                let valid: std::collections::HashSet<&str> =
-                    ctx.archive_entries.iter().map(|e| e.basename.as_str()).collect();
+                let valid: std::collections::HashSet<&str> = ctx
+                    .archive_entries
+                    .iter()
+                    .map(|e| e.basename.as_str())
+                    .collect();
                 candidates.retain(|c| valid.contains(c.as_str()));
                 ctx.cover_candidates = candidates;
                 Ok(())

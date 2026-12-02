@@ -1,19 +1,19 @@
-pub mod file;
-pub mod category;
-pub mod schemas;
-pub mod schema_admin;
-pub mod schema_transfer;
-pub mod tag;
-pub mod metadata;
-pub mod validation;
 pub mod author;
 pub mod cache;
+pub mod category;
 pub mod cover;
-pub mod settings;
-pub mod processing;
+pub mod file;
 pub mod llm;
+pub mod metadata;
+pub mod processing;
 pub mod prompts;
 pub mod remote;
+pub mod schema_admin;
+pub mod schema_transfer;
+pub mod schemas;
+pub mod settings;
+pub mod tag;
+pub mod validation;
 pub mod vndb;
 
 #[cfg(test)]

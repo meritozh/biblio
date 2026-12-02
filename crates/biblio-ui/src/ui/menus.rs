@@ -39,8 +39,14 @@ pub fn menu_row(leading: Option<Icon>, label: impl IntoReactive<SharedString>) -
         .px_2()
         .py_1p5()
         .rounded_xl()
-        .hover(|s| s.bg(move || theme().accent).text_color(move || theme().accent_foreground))
-        .focus(|s| s.bg(move || theme().accent).text_color(move || theme().accent_foreground))
+        .hover(|s| {
+            s.bg(move || theme().accent)
+                .text_color(move || theme().accent_foreground)
+        })
+        .focus(|s| {
+            s.bg(move || theme().accent)
+                .text_color(move || theme().accent_foreground)
+        })
         .disabled_style(|s| s.opacity(0.5))
         .child(leading.map(icon))
         .child(text(label).text_sm())
@@ -90,5 +96,9 @@ pub fn hint(content: impl IntoReactive<SharedString>) -> TooltipElement {
         .rounded_xl()
         .bg(move || theme().foreground)
         .shadow_md()
-        .child(text(content).text_xs().text_color(move || theme().background))
+        .child(
+            text(content)
+                .text_xs()
+                .text_color(move || theme().background),
+        )
 }

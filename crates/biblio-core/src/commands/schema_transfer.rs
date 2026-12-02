@@ -18,8 +18,8 @@ use serde::{Deserialize, Serialize};
 use std::path::Path;
 
 use super::schema_admin::{
-    validate_payload, validate_schema_id, SchemaFieldInput, SchemaStepInput, SchemaUpsertPayload,
-    PIPELINE_STEP_VOCAB,
+    PIPELINE_STEP_VOCAB, SchemaFieldInput, SchemaStepInput, SchemaUpsertPayload, validate_payload,
+    validate_schema_id,
 };
 use super::schemas::{SchemaDefinition, SchemaFieldRow, SchemaPipelineStepRow, SchemaRow};
 
@@ -201,8 +201,7 @@ pub async fn schema_export(app: crate::Library, id: String, path: String) -> Res
     let def = super::schema_admin::fetch_definition(&pool, &id).await?;
     let json = serde_json::to_string_pretty(&export_file_from(&def))
         .map_err(|e| format!("EXPORT_SERIALIZE_FAILED: {e}"))?;
-    std::fs::write(Path::new(&path), json)
-        .map_err(|e| format!("EXPORT_WRITE_FAILED: {e}"))
+    std::fs::write(Path::new(&path), json).map_err(|e| format!("EXPORT_WRITE_FAILED: {e}"))
 }
 
 /// Read and validate an exported schema file. Returns the definition

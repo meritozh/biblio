@@ -196,5 +196,4 @@ mod tests {
         let r = to_relative_local("/Users/x/Books2/x.txt", "/Users/x/Books");
         assert_eq!(r, "/Users/x/Books2/x.txt");
     }
-
 }

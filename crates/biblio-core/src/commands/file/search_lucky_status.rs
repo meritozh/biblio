@@ -104,10 +104,16 @@ pub async fn file_search(
         Some(s) if s.starts_with("field:") => {
             match custom_sort_clause(&pool, s, sort_desc, "f").await {
                 Some((join, order)) => (join, order),
-                None => (String::new(), order_by_clause(sort_by.as_deref(), sort_desc, "f")),
+                None => (
+                    String::new(),
+                    order_by_clause(sort_by.as_deref(), sort_desc, "f"),
+                ),
             }
         }
-        _ => (String::new(), order_by_clause(sort_by.as_deref(), sort_desc, "f")),
+        _ => (
+            String::new(),
+            order_by_clause(sort_by.as_deref(), sort_desc, "f"),
+        ),
     };
     let (filter_sql, filter_binds) = build_filter_sql(conditions.as_deref().unwrap_or(&[]), "f");
 
@@ -377,9 +383,20 @@ pub async fn file_replace(
     // Commit the new copy before retiring the old one. A validation, copy,
     // cover or database error must leave the curated library entry intact.
     let mut created = file_create(
-        app.clone(), path, display_name, category_id, tag_ids, author_ids,
-        metadata, progress, is_favorite, cover_data, cover_mime_type, staged_cover_path,
-    ).await?;
+        app.clone(),
+        path,
+        display_name,
+        category_id,
+        tag_ids,
+        author_ids,
+        metadata,
+        progress,
+        is_favorite,
+        cover_data,
+        cover_mime_type,
+        staged_cover_path,
+    )
+    .await?;
     if let Err(error) = super::delete_move::file_delete(app, existing_file_id).await {
         created.warning = Some(format!(
             "Imported replacement #{}; remove previous file #{} separately: {}",

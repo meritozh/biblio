@@ -58,13 +58,19 @@ impl Pipeline {
 
         tokio::spawn(async move {
             for (idx, path) in paths.into_iter().enumerate() {
-                if dispatch_env.cancel.is_cancelled(dispatch_env.cancel_generation) {
+                if dispatch_env
+                    .cancel
+                    .is_cancelled(dispatch_env.cancel_generation)
+                {
                     break;
                 }
                 let Ok(permit) = sem.clone().acquire_owned().await else {
                     break;
                 };
-                if dispatch_env.cancel.is_cancelled(dispatch_env.cancel_generation) {
+                if dispatch_env
+                    .cancel
+                    .is_cancelled(dispatch_env.cancel_generation)
+                {
                     break;
                 }
                 let tx = tx.clone();
@@ -76,14 +82,15 @@ impl Pipeline {
                     .unwrap_or_default();
                 tokio::task::spawn_blocking(move || {
                     let _permit = permit;
-                    let mut ctx = FileContext::new(
-                        path,
-                        idx,
-                        total,
-                        candidates_for_task,
-                    );
+                    let mut ctx = FileContext::new(path, idx, total, candidates_for_task);
 
-                    emit_progress(&env.app, idx + 1, total, &ctx.event_key(), "gathering_signals");
+                    emit_progress(
+                        &env.app,
+                        idx + 1,
+                        total,
+                        &ctx.event_key(),
+                        "gathering_signals",
+                    );
 
                     for node in phase1.iter() {
                         if !node.applies(&ctx, &env) {

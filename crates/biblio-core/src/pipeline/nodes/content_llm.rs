@@ -1,8 +1,8 @@
 use async_trait::async_trait;
 
 use super::content_sample::is_novel_file;
-use crate::pipeline::{FileContext, NodeError, Phase2Node, PipelineEnv};
 use crate::pipeline::runner::emit_progress;
+use crate::pipeline::{FileContext, NodeError, Phase2Node, PipelineEnv};
 
 /// LLM Call 2: classify the novel via content samples (category / tags).
 /// Runs only when the filename LLM applies *and* the user has opted in

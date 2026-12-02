@@ -1,5 +1,5 @@
 use crate::Library;
-use crate::commands::validation::{validate_tag_name, validate_color};
+use crate::commands::validation::{validate_color, validate_tag_name};
 use serde::Serialize;
 
 #[derive(serde::Serialize, Clone)]
@@ -207,10 +207,7 @@ pub struct TagUpdateResponse {
     pub success: bool,
 }
 
-pub async fn tag_delete(
-    app: Library,
-    id: i64,
-) -> Result<TagDeleteResponse, String> {
+pub async fn tag_delete(app: Library, id: i64) -> Result<TagDeleteResponse, String> {
     let pool = app.pool.clone();
 
     let affected: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM file_tags WHERE tag_id = ?")

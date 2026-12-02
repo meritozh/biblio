@@ -180,10 +180,7 @@ pub async fn file_create(
 
     let (folder_name, schema_slug) = match cat_result {
         Some((Some(folder), _, slug)) => (folder, slug.to_ascii_lowercase()),
-        Some((None, name, slug)) => (
-            sanitize_folder_name(&name),
-            slug.to_ascii_lowercase(),
-        ),
+        Some((None, name, slug)) => (sanitize_folder_name(&name), slug.to_ascii_lowercase()),
         None => return Err("CATEGORY_NOT_FOUND".to_string()),
     };
 
@@ -401,8 +398,13 @@ pub async fn file_create(
         }
     }
 
-    if let Some(path) = staged_cover_path { app.covers.take(&path); }
-    Ok(FileCreateResponse { id: file_id, warning: None })
+    if let Some(path) = staged_cover_path {
+        app.covers.take(&path);
+    }
+    Ok(FileCreateResponse {
+        id: file_id,
+        warning: None,
+    })
 }
 
 /// Rename a file on disk to match current metadata, updating DB atomically.

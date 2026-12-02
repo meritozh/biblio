@@ -80,7 +80,10 @@ async fn process_one(app: &Services, job: DeleteJob) {
         }
     };
     let path = crate::path_resolve::to_absolute(
-        &storage_kind, &stored_path, &roots.storage_path, &roots.app_root,
+        &storage_kind,
+        &stored_path,
+        &roots.storage_path,
+        &roots.app_root,
     )
     .to_string_lossy()
     .to_string();

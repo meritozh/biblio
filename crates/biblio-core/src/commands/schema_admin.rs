@@ -31,8 +31,7 @@ pub const CUSTOM_FIELD_TYPES: &[&str] = &["text", "number", "rating", "date", "e
 /// Pipeline steps the schema editor can toggle/reorder. The set a
 /// schema carries is copied from its pipeline template at creation;
 /// this vocab is the universe those steps come from.
-pub const PIPELINE_STEP_VOCAB: &[&str] =
-    &["filename", "content", "cover_pick", "filename_folder"];
+pub const PIPELINE_STEP_VOCAB: &[&str] = &["filename", "content", "cover_pick", "filename_folder"];
 
 /// Code-behavior markers a field can carry. Code keys off these, never
 /// off the field key itself; users cannot invent new ones.

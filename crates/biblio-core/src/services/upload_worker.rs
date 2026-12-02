@@ -245,16 +245,22 @@ async fn process_one(app: &Services, job: UploadJob) {
             emit_progress(&progress_app, file_id, &progress_name, phase, done, total);
         }
     };
-    let outcome =
-        match wrap_and_upload(&app.transfer_dir, &pool, &remote_cfg.app_root, &source_path, file_id, on_progress)
-            .await
-        {
-            Ok(v) => v,
-            Err(e) => {
-                emit(app, file_id, &display_name, "error", Some(e));
-                return;
-            }
-        };
+    let outcome = match wrap_and_upload(
+        &app.transfer_dir,
+        &pool,
+        &remote_cfg.app_root,
+        &source_path,
+        file_id,
+        on_progress,
+    )
+    .await
+    {
+        Ok(v) => v,
+        Err(e) => {
+            emit(app, file_id, &display_name, "error", Some(e));
+            return;
+        }
+    };
 
     if let Err(e) = commit_upload_outcome(&pool, file_id, &local_path, &outcome).await {
         // The encrypted object(s) are already uploaded but the row never flipped
@@ -415,8 +421,10 @@ pub(crate) async fn wrap_and_upload(
     let relative_path = unique_token(pool, exclude_file_id).await?;
     let remote_path = format!("{app_root}/{relative_path}");
 
-    let tmp = transfer_dir
-        .join(format!("{WRAP_TEMP_PREFIX}{}.bbx", container::random_token()));
+    let tmp = transfer_dir.join(format!(
+        "{WRAP_TEMP_PREFIX}{}.bbx",
+        container::random_token()
+    ));
     // A failed wrap can still leave a partial container behind; clean up the
     // temp before propagating so it isn't leaked on this early-return path.
     // `wrap_with_progress` is blocking + CPU-heavy; offload to the blocking
@@ -512,8 +520,10 @@ async fn wrap_and_upload_split(
         let len = PART_SIZE.min(total - offset);
         let object_name = container::random_token();
         let remote_path = format!("{app_root}/{object_name}");
-        let tmp = transfer_dir
-            .join(format!("{WRAP_TEMP_PREFIX}{}.bbx", container::random_token()));
+        let tmp = transfer_dir.join(format!(
+            "{WRAP_TEMP_PREFIX}{}.bbx",
+            container::random_token()
+        ));
 
         // Encrypt this range → tmp on the blocking pool. The bar holds at the
         // baseline; we drain the channel only to keep emitting the phase label.
@@ -705,9 +715,18 @@ mod tests {
         assert!(!dir.join("biblio-wrap-aaa.bbx").exists());
         assert!(!dir.join("biblio-wrap-bbb.bbx").exists());
         assert!(!dir.join("biblio-reenc-ddd.raw").exists());
-        assert!(dir.join("someone-elses.bbx").exists(), "unrelated .bbx must survive");
-        assert!(dir.join("someone-elses.raw").exists(), "unrelated .raw must survive");
-        assert!(dir.join("biblio-wrap-ccc.tmp").exists(), "non-.bbx must survive");
+        assert!(
+            dir.join("someone-elses.bbx").exists(),
+            "unrelated .bbx must survive"
+        );
+        assert!(
+            dir.join("someone-elses.raw").exists(),
+            "unrelated .raw must survive"
+        );
+        assert!(
+            dir.join("biblio-wrap-ccc.tmp").exists(),
+            "non-.bbx must survive"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

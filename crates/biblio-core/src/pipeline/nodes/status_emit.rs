@@ -24,10 +24,7 @@ impl Phase2Node for StatusEmitNode {
     }
 
     async fn run(&self, ctx: &mut FileContext, env: &PipelineEnv) -> Result<(), NodeError> {
-        let status = decide_status(
-            ctx.outcome_of("FilenameLlm"),
-            ctx.outcome_of("ContentLlm"),
-        );
+        let status = decide_status(ctx.outcome_of("FilenameLlm"), ctx.outcome_of("ContentLlm"));
 
         emit_progress(
             &env.app,

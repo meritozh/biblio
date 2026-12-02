@@ -1,4 +1,4 @@
-use crate::pipeline::archive::{list_image_entries, ArchiveImageEntry};
+use crate::pipeline::archive::{ArchiveImageEntry, list_image_entries};
 use crate::pipeline::{ArchiveEntry, FileContext, NodeError, Phase1Node, PipelineEnv};
 
 /// Enumerate image entries inside a comic archive (ZIP/CBZ or RAR/CBR)

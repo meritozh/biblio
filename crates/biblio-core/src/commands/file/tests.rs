@@ -255,7 +255,10 @@ mod custom_sort_tests {
             join,
             " LEFT JOIN metadata ms ON ms.file_id = id AND ms.key = 'rating'"
         );
-        assert_eq!(order, "ORDER BY ms.value IS NULL, CAST(ms.value AS REAL) DESC");
+        assert_eq!(
+            order,
+            "ORDER BY ms.value IS NULL, CAST(ms.value AS REAL) DESC"
+        );
     }
 
     #[tokio::test]
@@ -271,11 +274,23 @@ mod custom_sort_tests {
     async fn non_sortable_or_malformed_keys_fall_back() {
         let pool = pool_with_sortable_field().await;
         // Not marked sortable → no custom clause.
-        assert!(custom_sort_clause(&pool, "field:internal_note", true, "").await.is_none());
+        assert!(
+            custom_sort_clause(&pool, "field:internal_note", true, "")
+                .await
+                .is_none()
+        );
         // Identifier-shape violation (would be an injection sink) → none.
-        assert!(custom_sort_clause(&pool, "field:x'; DROP TABLE files;--", true, "").await.is_none());
+        assert!(
+            custom_sort_clause(&pool, "field:x'; DROP TABLE files;--", true, "")
+                .await
+                .is_none()
+        );
         // Unknown key → none.
-        assert!(custom_sort_clause(&pool, "field:missing", true, "").await.is_none());
+        assert!(
+            custom_sort_clause(&pool, "field:missing", true, "")
+                .await
+                .is_none()
+        );
         // Not a field sort at all → none.
         assert!(custom_sort_clause(&pool, "name", true, "").await.is_none());
     }

@@ -1,12 +1,12 @@
 //! One module per v0.10.0 route.
 
-mod library;
+mod authors;
 mod categories;
+mod cleanup;
+mod library;
+mod prompts;
 mod schemas;
 mod tags;
-mod authors;
-mod cleanup;
-mod prompts;
 
 use crate::store::Route;
 use nsh_core::prelude::*;

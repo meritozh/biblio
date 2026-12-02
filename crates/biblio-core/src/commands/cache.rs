@@ -63,11 +63,11 @@ pub async fn cache_open(app: Library, file_id: i64) -> Result<CacheActionRespons
                 .to_string_lossy()
                 .to_string()
         }
-        (_, "local") => crate::path_resolve::to_absolute(
-            "local", &path, &roots.storage_path, &roots.app_root,
-        )
-        .to_string_lossy()
-        .to_string(),
+        (_, "local") => {
+            crate::path_resolve::to_absolute("local", &path, &roots.storage_path, &roots.app_root)
+                .to_string_lossy()
+                .to_string()
+        }
         _ => return Err("CACHE_NOT_FOUND".to_string()),
     };
 
@@ -77,7 +77,7 @@ pub async fn cache_open(app: Library, file_id: i64) -> Result<CacheActionRespons
         Some(program) => open::with_detached(target, program),
         None => open::that_detached(target),
     }
-        .map_err(|e| format!("Failed to open: {e}"))?;
+    .map_err(|e| format!("Failed to open: {e}"))?;
 
     Ok(CacheActionResponse { success: true })
 }

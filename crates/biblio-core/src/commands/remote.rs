@@ -43,11 +43,7 @@ async fn read_setting(pool: &sqlx::SqlitePool, key: &str) -> Option<String> {
     row.map(|r| r.0)
 }
 
-async fn write_setting(
-    pool: &sqlx::SqlitePool,
-    key: &str,
-    value: &str,
-) -> Result<(), String> {
+async fn write_setting(pool: &sqlx::SqlitePool, key: &str, value: &str) -> Result<(), String> {
     sqlx::query("INSERT OR REPLACE INTO app_settings (key, value) VALUES (?, ?)")
         .bind(key)
         .bind(value)
@@ -194,12 +190,13 @@ pub async fn delete_on_remote_for_file(
     file_id: i64,
     single_remote_path: &str,
 ) -> Result<(), String> {
-    let parts: Vec<(String,)> =
-        sqlx::query_as("SELECT object_name FROM remote_parts WHERE file_id = ? ORDER BY part_index")
-            .bind(file_id)
-            .fetch_all(pool)
-            .await
-            .map_err(|e| e.to_string())?;
+    let parts: Vec<(String,)> = sqlx::query_as(
+        "SELECT object_name FROM remote_parts WHERE file_id = ? ORDER BY part_index",
+    )
+    .bind(file_id)
+    .fetch_all(pool)
+    .await
+    .map_err(|e| e.to_string())?;
 
     let access_token = ensure_access_token(pool).await?;
 
@@ -232,10 +229,7 @@ pub async fn delete_on_remote_for_file(
 /// `remote-upload-progress` events per state transition. The user can call
 /// this again while previous uploads are in flight; new IDs append to the
 /// queue.
-pub async fn file_upload_to_remote(
-    app: crate::Library,
-    file_ids: Vec<i64>,
-) -> Result<(), String> {
+pub async fn file_upload_to_remote(app: crate::Library, file_ids: Vec<i64>) -> Result<(), String> {
     use crate::services::upload_worker::UploadJob;
 
     let sender = &app.queues.upload;
@@ -269,10 +263,7 @@ pub async fn file_download_from_remote(
 /// Push a batch of file IDs into the delete worker queue. Strict mode
 /// for remote files (a failed cloud delete aborts the row's removal so the
 /// user can retry); fires `remote-delete-progress` events per file.
-pub async fn file_delete_via_worker(
-    app: crate::Library,
-    file_ids: Vec<i64>,
-) -> Result<(), String> {
+pub async fn file_delete_via_worker(app: crate::Library, file_ids: Vec<i64>) -> Result<(), String> {
     use crate::services::delete_worker::DeleteJob;
 
     let sender = &app.queues.delete;
@@ -311,10 +302,7 @@ pub async fn remote_legacy_count(app: crate::Library) -> Result<i64, String> {
 /// Enqueue specific file IDs for re-encryption (download → wrap → re-upload →
 /// delete raw). Ineligible rows are skipped by the worker, so passing a mixed
 /// list is safe. Progress arrives as `remote-reencrypt-progress` events.
-pub async fn file_reencrypt_remote(
-    app: crate::Library,
-    file_ids: Vec<i64>,
-) -> Result<(), String> {
+pub async fn file_reencrypt_remote(app: crate::Library, file_ids: Vec<i64>) -> Result<(), String> {
     use crate::services::reencrypt_worker::ReencryptJob;
 
     let sender = &app.queues.reencrypt;

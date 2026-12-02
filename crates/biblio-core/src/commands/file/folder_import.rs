@@ -69,10 +69,7 @@ fn folder_walk(dir: &std::path::Path, out: &mut Vec<String>) -> std::io::Result<
 /// collapsible set of leaves) — it returns `[root]` and never walks or
 /// image-leaf-tests, so `file_create` zips the whole directory on commit.
 /// Comic/novel keep the image-leaf collapse + recursive walk.
-fn scan_folder_root(
-    root: &std::path::Path,
-    schema: &str,
-) -> std::io::Result<Vec<String>> {
+fn scan_folder_root(root: &std::path::Path, schema: &str) -> std::io::Result<Vec<String>> {
     if schema == crate::schema::GALGAME {
         // The picked folder is the game. Don't descend — there's no
         // filesystem signal that would make walking it correct, and the

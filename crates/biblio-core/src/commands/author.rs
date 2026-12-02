@@ -39,60 +39,61 @@ pub async fn author_list(
         .filter(|s| !s.is_empty())
         .map(|s| format!("%{}%", s.to_lowercase()));
 
-    let authors: Vec<AuthorWithUsage> = match (include_usage.unwrap_or(false), like_pattern.as_deref()) {
-        (true, Some(pat)) => sqlx::query_as(
-            "SELECT a.id, a.name, a.created_at, COUNT(fa.file_id) as usage_count
+    let authors: Vec<AuthorWithUsage> =
+        match (include_usage.unwrap_or(false), like_pattern.as_deref()) {
+            (true, Some(pat)) => sqlx::query_as(
+                "SELECT a.id, a.name, a.created_at, COUNT(fa.file_id) as usage_count
              FROM authors a
              LEFT JOIN file_authors fa ON a.id = fa.author_id
              WHERE LOWER(a.name) LIKE ?
              GROUP BY a.id
              ORDER BY a.name
              LIMIT ? OFFSET ?",
-        )
-        .bind(pat)
-        .bind(limit_val)
-        .bind(offset_val)
-        .fetch_all(&pool)
-        .await
-        .map_err(|e| e.to_string())?,
-        (true, None) => sqlx::query_as(
-            "SELECT a.id, a.name, a.created_at, COUNT(fa.file_id) as usage_count
+            )
+            .bind(pat)
+            .bind(limit_val)
+            .bind(offset_val)
+            .fetch_all(&pool)
+            .await
+            .map_err(|e| e.to_string())?,
+            (true, None) => sqlx::query_as(
+                "SELECT a.id, a.name, a.created_at, COUNT(fa.file_id) as usage_count
              FROM authors a
              LEFT JOIN file_authors fa ON a.id = fa.author_id
              GROUP BY a.id
              ORDER BY a.name
              LIMIT ? OFFSET ?",
-        )
-        .bind(limit_val)
-        .bind(offset_val)
-        .fetch_all(&pool)
-        .await
-        .map_err(|e| e.to_string())?,
-        (false, Some(pat)) => sqlx::query_as(
-            "SELECT a.id, a.name, a.created_at, 0 as usage_count
+            )
+            .bind(limit_val)
+            .bind(offset_val)
+            .fetch_all(&pool)
+            .await
+            .map_err(|e| e.to_string())?,
+            (false, Some(pat)) => sqlx::query_as(
+                "SELECT a.id, a.name, a.created_at, 0 as usage_count
              FROM authors a
              WHERE LOWER(a.name) LIKE ?
              ORDER BY a.name
              LIMIT ? OFFSET ?",
-        )
-        .bind(pat)
-        .bind(limit_val)
-        .bind(offset_val)
-        .fetch_all(&pool)
-        .await
-        .map_err(|e| e.to_string())?,
-        (false, None) => sqlx::query_as(
-            "SELECT a.id, a.name, a.created_at, 0 as usage_count
+            )
+            .bind(pat)
+            .bind(limit_val)
+            .bind(offset_val)
+            .fetch_all(&pool)
+            .await
+            .map_err(|e| e.to_string())?,
+            (false, None) => sqlx::query_as(
+                "SELECT a.id, a.name, a.created_at, 0 as usage_count
              FROM authors a
              ORDER BY a.name
              LIMIT ? OFFSET ?",
-        )
-        .bind(limit_val)
-        .bind(offset_val)
-        .fetch_all(&pool)
-        .await
-        .map_err(|e| e.to_string())?,
-    };
+            )
+            .bind(limit_val)
+            .bind(offset_val)
+            .fetch_all(&pool)
+            .await
+            .map_err(|e| e.to_string())?,
+        };
 
     Ok(AuthorListResponse { authors })
 }
@@ -124,10 +125,7 @@ pub async fn author_count(app: Library, name_query: Option<String>) -> Result<i6
     Ok(total)
 }
 
-pub async fn author_create(
-    app: Library,
-    name: String,
-) -> Result<AuthorCreateResponse, String> {
+pub async fn author_create(app: Library, name: String) -> Result<AuthorCreateResponse, String> {
     let pool = app.pool.clone();
 
     let validated_name = validate_author_name(&name)?;
@@ -168,12 +166,13 @@ pub async fn author_update(
     let validated_name = validate_author_name(&name)?;
 
     // Check if another author with the same name exists
-    let existing: Option<(i64,)> = sqlx::query_as("SELECT id FROM authors WHERE name = ? AND id != ?")
-        .bind(&validated_name)
-        .bind(id)
-        .fetch_optional(&pool)
-        .await
-        .map_err(|e| e.to_string())?;
+    let existing: Option<(i64,)> =
+        sqlx::query_as("SELECT id FROM authors WHERE name = ? AND id != ?")
+            .bind(&validated_name)
+            .bind(id)
+            .fetch_optional(&pool)
+            .await
+            .map_err(|e| e.to_string())?;
 
     if existing.is_some() {
         return Err("AUTHOR_EXISTS".to_string());
@@ -196,10 +195,7 @@ pub struct AuthorUpdateResponse {
     pub success: bool,
 }
 
-pub async fn author_delete(
-    app: Library,
-    id: i64,
-) -> Result<AuthorDeleteResponse, String> {
+pub async fn author_delete(app: Library, id: i64) -> Result<AuthorDeleteResponse, String> {
     let pool = app.pool.clone();
 
     let affected: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM file_authors WHERE author_id = ?")
@@ -237,9 +233,7 @@ pub struct AuthorDeleteResponse {
 /// Bulk-delete authors with no `file_authors` row referencing them. Used
 /// by the `/cleanup` page. Emits one `author-deleted` event with `id: 0`
 /// as a bulk sentinel; see `tag_delete_unused` for the rationale.
-pub async fn author_delete_unused(
-    app: Library,
-) -> Result<AuthorDeleteUnusedResponse, String> {
+pub async fn author_delete_unused(app: Library) -> Result<AuthorDeleteUnusedResponse, String> {
     let pool = app.pool.clone();
 
     let result = sqlx::query(

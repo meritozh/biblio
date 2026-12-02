@@ -152,10 +152,7 @@ pub fn read_entry_bytes(path: &Path, archive_index: usize) -> Result<Vec<u8>, St
 /// relative to `root`, sorted lexicographically. Used by the ImageDir
 /// backend for both listing and indexed reads — keep both in sync.
 fn collect_dir_image_paths(root: &Path) -> Result<Vec<std::path::PathBuf>, String> {
-    fn walk(
-        dir: &Path,
-        out: &mut Vec<std::path::PathBuf>,
-    ) -> Result<(), String> {
+    fn walk(dir: &Path, out: &mut Vec<std::path::PathBuf>) -> Result<(), String> {
         let mut entries: Vec<_> = std::fs::read_dir(dir)
             .map_err(|e| format!("Failed to read directory {}: {e}", dir.display()))?
             .filter_map(|e| e.ok())
@@ -211,8 +208,8 @@ pub fn pick_first_cover(path: &Path) -> Result<Cover, String> {
 
 fn list_image_entries_zip(path: &Path) -> Result<Vec<ArchiveImageEntry>, String> {
     let file = std::fs::File::open(path).map_err(|e| format!("Failed to open archive: {e}"))?;
-    let mut archive = zip::ZipArchive::new(file)
-        .map_err(|e| format!("Failed to read ZIP archive: {e}"))?;
+    let mut archive =
+        zip::ZipArchive::new(file).map_err(|e| format!("Failed to read ZIP archive: {e}"))?;
 
     let mut entries: Vec<ArchiveImageEntry> = Vec::new();
     for i in 0..archive.len() {
@@ -354,7 +351,13 @@ mod tests {
 
     #[test]
     fn is_ignorable_metadata_keeps_real_pages() {
-        for name in ["001.jpg", "cover.png", "page 1.webp", "notes.txt", "info.db"] {
+        for name in [
+            "001.jpg",
+            "cover.png",
+            "page 1.webp",
+            "notes.txt",
+            "info.db",
+        ] {
             assert!(
                 !is_ignorable_metadata(name),
                 "{name} should not be ignorable"
@@ -364,35 +367,18 @@ mod tests {
 
     #[test]
     fn format_for_path_recognizes_zip_and_rar() {
-        assert_eq!(
-            format_for_path(Path::new("foo.zip")).unwrap(),
-            Format::Zip
-        );
-        assert_eq!(
-            format_for_path(Path::new("foo.cbz")).unwrap(),
-            Format::Zip
-        );
-        assert_eq!(
-            format_for_path(Path::new("foo.rar")).unwrap(),
-            Format::Rar
-        );
-        assert_eq!(
-            format_for_path(Path::new("foo.cbr")).unwrap(),
-            Format::Rar
-        );
-        assert_eq!(
-            format_for_path(Path::new("FOO.RAR")).unwrap(),
-            Format::Rar
-        );
+        assert_eq!(format_for_path(Path::new("foo.zip")).unwrap(), Format::Zip);
+        assert_eq!(format_for_path(Path::new("foo.cbz")).unwrap(), Format::Zip);
+        assert_eq!(format_for_path(Path::new("foo.rar")).unwrap(), Format::Rar);
+        assert_eq!(format_for_path(Path::new("foo.cbr")).unwrap(), Format::Rar);
+        assert_eq!(format_for_path(Path::new("FOO.RAR")).unwrap(), Format::Rar);
         assert!(format_for_path(Path::new("foo.txt")).is_err());
     }
 
     #[test]
     fn format_for_path_recognizes_directory() {
-        let tmp = std::env::temp_dir().join(format!(
-            "biblio_archive_dirfmt_{}",
-            std::process::id()
-        ));
+        let tmp =
+            std::env::temp_dir().join(format!("biblio_archive_dirfmt_{}", std::process::id()));
         std::fs::create_dir_all(&tmp).unwrap();
         assert_eq!(format_for_path(&tmp).unwrap(), Format::ImageDir);
         std::fs::remove_dir_all(&tmp).ok();
@@ -400,10 +386,7 @@ mod tests {
 
     #[test]
     fn imagedir_backend_lists_and_reads_in_sorted_order() {
-        let tmp = std::env::temp_dir().join(format!(
-            "biblio_archive_dir_{}",
-            std::process::id()
-        ));
+        let tmp = std::env::temp_dir().join(format!("biblio_archive_dir_{}", std::process::id()));
         let nested = tmp.join("chapter-2");
         std::fs::create_dir_all(&nested).unwrap();
         std::fs::write(tmp.join("002.jpg"), b"002bytes").unwrap();
@@ -413,7 +396,10 @@ mod tests {
 
         let entries = list_image_entries(&tmp).unwrap();
         assert_eq!(
-            entries.iter().map(|e| e.basename.as_str()).collect::<Vec<_>>(),
+            entries
+                .iter()
+                .map(|e| e.basename.as_str())
+                .collect::<Vec<_>>(),
             vec!["001.png", "002.jpg", "003.webp"]
         );
 

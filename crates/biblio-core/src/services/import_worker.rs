@@ -46,9 +46,7 @@ async fn run(app: Services, mut rx: UnboundedReceiver<ImportJob>) {
         // Honor cancel by draining without processing — but only for the
         // generation that was actually cancelled. A batch enqueued after a
         // cancel claims a higher generation and runs normally.
-        let cancelled = app
-            .cancel
-            .is_cancelled(job.generation);
+        let cancelled = app.cancel.is_cancelled(job.generation);
         if cancelled {
             continue;
         }
@@ -62,7 +60,10 @@ async fn run(app: Services, mut rx: UnboundedReceiver<ImportJob>) {
         )
         .await
         {
-            let _ = app.emit("import-analysis-failed", serde_json::json!({"current_file":job.path,"status":e}));
+            let _ = app.emit(
+                "import-analysis-failed",
+                serde_json::json!({"current_file":job.path,"status":e}),
+            );
             eprintln!("import worker: process_import_path failed: {e}");
         }
     }

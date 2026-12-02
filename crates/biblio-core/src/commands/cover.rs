@@ -1,5 +1,5 @@
 use crate::Library;
-use base64::{engine::general_purpose::STANDARD, Engine};
+use base64::{Engine, engine::general_purpose::STANDARD};
 use image::ImageReader;
 use serde::Serialize;
 use std::io::Cursor;
@@ -32,7 +32,11 @@ pub fn compress_cover_bytes(data: &[u8]) -> Result<Vec<u8>, String> {
     let resized = if img.width() > COVER_MAX_WIDTH {
         let ratio = COVER_MAX_WIDTH as f32 / img.width() as f32;
         let new_h = (img.height() as f32 * ratio).round() as u32;
-        img.resize(COVER_MAX_WIDTH, new_h, image::imageops::FilterType::Lanczos3)
+        img.resize(
+            COVER_MAX_WIDTH,
+            new_h,
+            image::imageops::FilterType::Lanczos3,
+        )
     } else {
         img
     };
@@ -66,15 +70,13 @@ pub async fn cover_set(
 
     let compressed = compress_cover_bytes(&data)?;
 
-    sqlx::query(
-        "INSERT OR REPLACE INTO covers (file_id, data, mime_type) VALUES (?, ?, ?)"
-    )
-    .bind(file_id)
-    .bind(&compressed)
-    .bind("image/jpeg")
-    .execute(&pool)
-    .await
-    .map_err(|e| e.to_string())?;
+    sqlx::query("INSERT OR REPLACE INTO covers (file_id, data, mime_type) VALUES (?, ?, ?)")
+        .bind(file_id)
+        .bind(&compressed)
+        .bind("image/jpeg")
+        .execute(&pool)
+        .await
+        .map_err(|e| e.to_string())?;
 
     Ok(CoverSetResponse { success: true })
 }
@@ -84,19 +86,15 @@ pub struct CoverSetResponse {
     pub success: bool,
 }
 
-pub async fn cover_get(
-    app: Library,
-    file_id: i64,
-) -> Result<CoverGetResponse, String> {
+pub async fn cover_get(app: Library, file_id: i64) -> Result<CoverGetResponse, String> {
     let pool = app.pool.clone();
 
-    let result: Option<(Vec<u8>, String)> = sqlx::query_as(
-        "SELECT data, mime_type FROM covers WHERE file_id = ?"
-    )
-    .bind(file_id)
-    .fetch_optional(&pool)
-    .await
-    .map_err(|e| e.to_string())?;
+    let result: Option<(Vec<u8>, String)> =
+        sqlx::query_as("SELECT data, mime_type FROM covers WHERE file_id = ?")
+            .bind(file_id)
+            .fetch_optional(&pool)
+            .await
+            .map_err(|e| e.to_string())?;
 
     match result {
         Some((data, mime_type)) => {
@@ -110,10 +108,7 @@ pub async fn cover_get(
     }
 }
 
-pub async fn cover_delete(
-    app: Library,
-    file_id: i64,
-) -> Result<CoverDeleteResponse, String> {
+pub async fn cover_delete(app: Library, file_id: i64) -> Result<CoverDeleteResponse, String> {
     let pool = app.pool.clone();
 
     sqlx::query("DELETE FROM covers WHERE file_id = ?")
