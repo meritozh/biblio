@@ -13,6 +13,7 @@ pub mod schema_transfer;
 pub mod schemas;
 pub mod settings;
 pub mod tag;
+pub mod text_open;
 pub mod validation;
 pub mod vndb;
 
