@@ -338,11 +338,16 @@ dependencies = [
  "nsh-core",
  "nsh-engine",
  "nsh-testing",
+ "objc2-core-foundation",
+ "objc2-core-text",
+ "pango",
+ "pangocairo",
  "serde",
  "serde_json",
  "tempfile",
  "tokio",
  "unicode-normalization",
+ "windows",
 ]
 
 [[package]]

@@ -1,7 +1,8 @@
-//! The window: v0.10.0's `__root.tsx` (`AppShell`) and `CategorySidebar`.
+//! The window: v0.10.0's `__root.tsx` (`AppShell`) and `CategorySidebar`,
+//! with the Text Reader over both when a book is open.
 
 use crate::{
-    pages, settings,
+    pages, reader, settings,
     store::{AppState, Route, app},
     ui::{self, Icon, icon, serif_italic},
 };
@@ -29,6 +30,7 @@ pub fn shell() -> impl IntoElement {
     provide_context(state);
     crate::model::file_store::provide_file_store();
     crate::transfers::provide_transfers();
+    let book = reader::provide_reader();
     state.load_schemas();
     state.load_categories();
     view()
@@ -38,6 +40,9 @@ pub fn shell() -> impl IntoElement {
         .child(
             h_resizable()
                 .flex_1()
+                // An open book covers the window; the library stays mounted
+                // beneath it, so returning finds it where it was.
+                .style_when(move || book.is_open(), |s| s.hidden())
                 .handle_class("w-1 hover:bg-primary/10 active:bg-primary/20")
                 .child(
                     resizable_panel()
@@ -55,6 +60,7 @@ pub fn shell() -> impl IntoElement {
                     ))),
                 ),
         )
+        .child(reader::layer())
         .child(settings::settings_dialog())
 }
 

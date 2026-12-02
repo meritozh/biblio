@@ -41,6 +41,7 @@ use biblio_core::commands::{
     file::{collections::Collection, collections::collection_list, listing::file_list_by_ids},
     remote::remote_config_get,
     settings::{storage_check_access, storage_get_path},
+    text_open::Entry,
 };
 use lucky::{Lucky, LuckyDialogProps, lucky_dialog};
 use nsh_base::theme;
@@ -81,6 +82,7 @@ struct Home {
     collections: Signal<Option<Vec<Collection>>>,
     expanded: Signal<Option<Collection>>,
     lucky: Lucky,
+    book: crate::reader::ReaderNav,
 }
 
 impl Home {
@@ -104,6 +106,7 @@ impl Home {
             collections: signal(None),
             expanded: signal(None),
             lucky: Lucky::new(),
+            book: crate::reader::reader_nav(),
         }
     }
 
@@ -291,9 +294,13 @@ impl Home {
     }
 }
 
-/// `handleFileClick`.
-fn file_clicked(file: FileEntry) {
-    log::info!("File clicked: {} ({})", file.display_name, file.id);
+impl Home {
+    /// `handleFileClick`: a TXT opens in the reader (or the external
+    /// application chosen for TXT files); anything else is logged, as
+    /// v0.10.0 did.
+    fn open_file(self, file: FileEntry) {
+        self.book.activate(file.id, file.display_name, Entry::Shelf);
+    }
 }
 
 /// The page.
@@ -511,7 +518,7 @@ fn list_props(home: Home, handle: ViewHandle) -> FileListProps {
                 home.view_mode.get().as_str(),
             )
         }),
-        on_file_click: callback(file_clicked),
+        on_file_click: callback(move |file| home.open_file(file)),
         on_file_edit: callback(move |file| actions.edit_file(file)),
         on_file_delete: callback(move |file| actions.delete_file(file)),
         on_bulk_upload: home.bulk(queues.uploads),
@@ -566,7 +573,10 @@ fn overlays(home: Home) -> View {
             lucky: home.lucky,
             can_shuffle: reader(move || home.app.selected_category_id.get().is_some()),
             on_shuffle: Rc::new(move || home.lucky()),
-            on_file_click: Rc::new(file_clicked),
+            on_file_click: Rc::new(move |file| {
+                home.lucky.open.set(false);
+                home.open_file(file);
+            }),
             on_file_edit: callback(move |file| actions.edit_file(file)),
             on_file_delete: callback(move |file| actions.delete_file(file)),
             remote_enabled: reader(move || home.remote_enabled.get()),

@@ -10,6 +10,7 @@ use crate::{
 use biblio_core::commands::{
     cache::{cache_clear, cache_open},
     file::update_favorite::file_set_favorite,
+    text_open::Entry,
 };
 use nsh_core::prelude::*;
 use std::collections::HashMap;
@@ -27,6 +28,7 @@ pub fn file_context_menu(
 ) -> impl IntoElement {
     let files = file_store();
     let backend = backend();
+    let book = use_context::<crate::reader::ReaderNav>();
     let queues = transfers();
     let file = computed(move || file());
     let remote_enabled = computed(move || remote_enabled());
@@ -40,6 +42,9 @@ pub fn file_context_menu(
         f.storage_kind.as_deref() != Some("remote")
             || f.local_cache_path.as_deref().is_some_and(|p| !p.is_empty())
     }));
+    // The reader downloads a remote TXT itself.
+    let can_open =
+        computed(move || has_local_copy.get() || file.with(|f| f.as_ref().is_some_and(named_txt)));
     let is_favorite = computed(flag(|f| f.is_favorite));
     let can_upload =
         computed(move || !file.with(|f| f.as_ref().is_some_and(is_remote)) && remote_enabled.get());
@@ -59,6 +64,10 @@ pub fn file_context_menu(
 
     let open = move || {
         let Some(f) = current() else { return };
+        if let Some(book) = book {
+            book.activate(f.id, f.display_name, Entry::DetailOpen);
+            return;
+        }
         backend.run(
             move |lib| cache_open(lib, f.id),
             |_| {},
@@ -158,7 +167,7 @@ pub fn file_context_menu(
 
     ui::dropdown(trigger)
         .align(Align::End)
-        .child(when(has_local_copy, move || {
+        .child(when(can_open, move || {
             ui::menu_row(Some(Icon::Play), "Open").on_select(open)
         }))
         .child(ui::menu_row(Some(Icon::Pencil), "Edit").on_select(edit))
@@ -205,4 +214,15 @@ pub fn file_context_menu(
         .child(when(can_clear_cache, move || {
             ui::menu_row(Some(Icon::XCircle), "Clear cache").on_select(clear_cache)
         }))
+}
+
+/// Whether the recorded filename is a TXT (the reader's own check is
+/// `text_open::target`; this only decides whether to offer Open).
+fn named_txt(f: &FileEntry) -> bool {
+    f.original_path
+        .as_deref()
+        .filter(|p| !p.trim().is_empty())
+        .unwrap_or(&f.path)
+        .rsplit_once('.')
+        .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("txt"))
 }

@@ -18,13 +18,15 @@ use nsh_core::prelude::*;
 enum Section {
     General,
     Storage,
+    Reader,
     Ai,
     Debug,
 }
 
-const SECTIONS: [(Section, &str, Icon); 4] = [
+const SECTIONS: [(Section, &str, Icon); 5] = [
     (Section::General, "General", Icon::Palette),
     (Section::Storage, "Storage", Icon::FolderCog),
+    (Section::Reader, "Reader", Icon::BookOpen),
     (Section::Ai, "AI", Icon::Sparkles),
     (Section::Debug, "Debug", Icon::Bug),
 ];
@@ -70,6 +72,7 @@ pub fn settings_dialog() -> impl IntoElement {
                                         .child(remote::section())
                                         .into_element()
                                 }),
+                                Section::Reader => untracked(crate::reader::settings_section),
                                 Section::Ai => untracked(ai::section),
                                 Section::Debug => untracked(debug::section),
                             }),
