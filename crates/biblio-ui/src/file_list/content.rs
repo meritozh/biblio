@@ -39,27 +39,17 @@ pub(crate) fn content(c: Controller) -> impl IntoElement {
                 width.set(bounds.size.width.0)
             }
         })
-        .child(dynamic(move || {
-            let columns = columns.get();
-            untracked(|| {
-                file_grid(c, columns)
-                    .style_when(show_collections, |s| s.hidden())
-                    .key(format!("files-{columns}"))
-                    .into_element()
-            })
-        }))
-        .child(dynamic(move || {
-            let columns = columns.get();
-            untracked(|| {
-                collection_grid(c, collections, columns)
-                    .style_when(move || !show_collections.get(), |s| s.hidden())
-                    .key(format!("collections-{columns}"))
-                    .into_element()
-            })
-        }))
+        // The columns change in place: the list keeps its cells and the
+        // first visible card, where a list rebuilt per column count showed
+        // its new, unmeasured cells piled up through a live resize.
+        .child(file_grid(c, columns).style_when(show_collections, |s| s.hidden()))
+        .child(
+            collection_grid(c, collections, columns)
+                .style_when(move || !show_collections.get(), |s| s.hidden()),
+        )
 }
 
-fn grid_layout(list: VirtualList, columns: u32) -> VirtualList {
+fn grid_layout(list: VirtualList, columns: Memo<u32>) -> VirtualList {
     list.columns(columns)
         .estimated_item_size(px(CARD_HEIGHT))
         .content_padding(px(GRID_PAD))
@@ -76,7 +66,7 @@ fn empty_message(message: impl Fn() -> &'static str + 'static) -> View {
     )
 }
 
-fn file_grid(c: Controller, columns: u32) -> VirtualList {
+fn file_grid(c: Controller, columns: Memo<u32>) -> VirtualList {
     let has_more = move || {
         let loaded = c.read(|p| &p.ids).len() as i64;
         loaded < c.read(|p| &p.total).unwrap_or(0)
@@ -146,7 +136,11 @@ fn file_grid(c: Controller, columns: u32) -> VirtualList {
     grid_layout(list, columns)
 }
 
-fn collection_grid(c: Controller, collections: Memo<Vec<Collection>>, columns: u32) -> VirtualList {
+fn collection_grid(
+    c: Controller,
+    collections: Memo<Vec<Collection>>,
+    columns: Memo<u32>,
+) -> VirtualList {
     let on_open = c.prop(|p| p.on_open_collection.clone());
     let list = virtual_list(
         move || collections.with(Vec::len),
