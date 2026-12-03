@@ -106,9 +106,12 @@ impl ImportController {
                     )
                     .child(when(analyzing, move || self.analyzing_row()))
                     .child(self.tab_row())
+                    // Sized by its rows and shrunk to the panel's 90% cap: a
+                    // zero flex basis (`flex_1`) would collapse the list, as
+                    // the panel's height comes from its content.
                     .child(
                         view()
-                            .flex_1()
+                            .flex_shrink(1.0)
                             .min_h(px(0.0))
                             .child(self.tab_panel(TabKey::Review, || "No files need review."))
                             .child(self.tab_panel(TabKey::Ready, move || {
@@ -315,7 +318,7 @@ impl ImportController {
                 && selected_count() == rows.with(Vec::len)
         };
         view()
-            .flex_1()
+            .flex_shrink(1.0)
             .min_h(px(0.0))
             .style_when(move || active.get() != key, |s| s.hidden())
             .child(when(
@@ -366,7 +369,7 @@ impl ImportController {
                 )
                 .otherwise(move || {
                     scroll()
-                        .flex_1()
+                        .flex_shrink(1.0)
                         .min_h(px(0.0))
                         .child(view().gap_2().child(each(
                             rows,
