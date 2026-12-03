@@ -1,6 +1,7 @@
 //! The file list and the transfer panels on the real engine, against a
 //! temp profile seeded through `biblio_core`: the grid's cards, sort,
-//! selection and bulk actions, the card menu, favorites, collections,
+//! selection and bulk actions, columns through a resize, the card menu,
+//! favorites, collections,
 //! paging, and the upload panel following worker events.
 
 use biblio_core::{
@@ -51,13 +52,14 @@ fn seed(count: usize) -> (tempfile::TempDir, tempfile::TempDir) {
         let category = category_create(lib.clone(), "Comics".into(), None, "comic".into(), None)
             .await
             .unwrap();
-        for name in &NAMES[..count] {
+        for name in (0..count).map(name_of) {
+            let name = &name;
             let source = sources.path().join(format!("{name}.cbz"));
             std::fs::write(&source, b"PK").unwrap();
             file_create(
                 lib.clone(),
                 source.to_str().unwrap().into(),
-                (*name).into(),
+                name.as_str().into(),
                 Some(category.id),
                 None,
                 None,
@@ -75,6 +77,14 @@ fn seed(count: usize) -> (tempfile::TempDir, tempfile::TempDir) {
     // Dropping the runtime stops the workers and frees the profile lock.
     drop(runtime);
     (profile, storage)
+}
+
+/// The name of the `n`th seeded file: [`NAMES`], then `Book nnn`.
+fn name_of(n: usize) -> String {
+    NAMES
+        .get(n)
+        .map(|n| (*n).to_owned())
+        .unwrap_or_else(|| format!("Book {n:03}"))
 }
 
 #[derive(Clone, PartialEq, Props)]
@@ -314,6 +324,47 @@ fn shows_cards_and_reorders_on_a_sort_change() -> Result<(), String> {
 
     app.press("label:View Bravo")?;
     app.wait_for("text:log: click Bravo")?;
+    Ok(())
+}
+
+#[test]
+fn the_grid_keeps_its_cards_apart_while_the_window_resizes() -> Result<(), String> {
+    const COUNT: usize = 60;
+    let (mut app, _dirs) = opened(COUNT, 200, 1280.0)?;
+    app.wait_for("label:View Book 010")?;
+    // Partway down, so the cells the list recycles show other rows.
+    app.scroll("label:View Alpha", px(700.0))?;
+    let overlaps = |app: &Headless| -> Result<Vec<String>, String> {
+        let screen = app.screen();
+        let mut boxes = Vec::new();
+        for name in (0..COUNT).map(name_of) {
+            if let Some(l) = screen.layout(&format!("label:View {name}"))?
+                && !l.hidden
+            {
+                boxes.push((name, l.bounds));
+            }
+        }
+        let mut found = Vec::new();
+        for (i, (a, ab)) in boxes.iter().enumerate() {
+            for (b, bb) in &boxes[i + 1..] {
+                let apart = ab.origin.x.0 + ab.size.width.0 <= bb.origin.x.0 + 0.5
+                    || bb.origin.x.0 + bb.size.width.0 <= ab.origin.x.0 + 0.5
+                    || ab.origin.y.0 + ab.size.height.0 <= bb.origin.y.0 + 0.5
+                    || bb.origin.y.0 + bb.size.height.0 <= ab.origin.y.0 + 0.5;
+                if !apart {
+                    found.push(format!("{a} {ab:?} / {b} {bb:?}"));
+                }
+            }
+        }
+        Ok(found)
+    };
+    // A live resize: one frame per step, the width crossing column counts.
+    let widths = (0..40).map(|n| 1280.0 - n as f32 * 25.0);
+    for width in widths.clone().chain(widths.rev()) {
+        app.set_viewport(Size::new(Points(width), Points(800.0)))?;
+        let found = overlaps(&app)?;
+        assert!(found.is_empty(), "at {width}pt: {found:#?}");
+    }
     Ok(())
 }
 

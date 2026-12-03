@@ -1,7 +1,8 @@
 //! The import flow on the real engine against a temp profile: files
 //! picked through the Add menu are analyzed (the LLM is off) and land in
 //! the catalog; a duplicate waits for a decision and Replace swaps the
-//! row; Cancel, minimize and expand; the unsupported-file alert; OS file
+//! row; the review list scrolling inside the dialog; Cancel, minimize
+//! and expand; the unsupported-file alert; OS file
 //! drops, including an empty folder; and the review's VNDB panel following
 //! the galgame schema's `vndb` step.
 
@@ -376,6 +377,37 @@ fn cancel_closes_the_dialog_without_importing() -> Result<(), String> {
     wait_shows(&mut app, "Import 1")?;
     assert!(app.shows("- 1 file"));
     assert!(!app.shows("Dune.txt"));
+    Ok(())
+}
+
+#[test]
+fn the_review_list_shows_its_rows_and_scrolls_inside_the_dialog() -> Result<(), String> {
+    let (mut app, dir) = start(false);
+    app.wait_for_within("text:catalog: []", Duration::from_secs(30))?;
+    let sources = dir.path().join("s");
+    let paths = (0..30)
+        .map(|n| source(&sources, &format!("Book {n:02}.txt")))
+        .collect();
+    pick_files(&mut app, paths)?;
+    wait_shows(&mut app, "Import 30")?;
+
+    let screen = app.screen();
+    let dialog = screen.layout("role:dialog")?.ok_or("no dialog")?.bounds;
+    let first = screen
+        .layout("label:Include Book 00.txt")?
+        .ok_or("no first row")?;
+    assert!(
+        first.bounds.size.height.0 > 0.0 && !first.clipped,
+        "the first row shows: {first:?}"
+    );
+    let last = screen
+        .layout("label:Include Book 29.txt")?
+        .ok_or("no last row")?;
+    assert!(last.clipped, "the last row waits below the fold: {last:?}");
+    // The list is capped at 90% of the window and the footer stays in it.
+    assert!(dialog.size.height.0 <= 900.0 * 0.9 + 0.5, "{dialog:?}");
+    let footer = screen.layout("text:Import 30")?.ok_or("no footer")?;
+    assert!(!footer.clipped, "the footer stays visible: {footer:?}");
     Ok(())
 }
 
