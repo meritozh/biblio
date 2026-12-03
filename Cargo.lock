@@ -281,7 +281,7 @@ checksum = "2af50177e190e07a26ab74f8b1efbfe2ef87da2116221318cb1c2e82baf7de06"
 
 [[package]]
 name = "biblio-core"
-version = "0.10.0"
+version = "1.2.0"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -317,7 +317,7 @@ dependencies = [
 
 [[package]]
 name = "biblio-desktop"
-version = "0.10.0"
+version = "1.2.0"
 dependencies = [
  "biblio-ui",
  "env_logger",
@@ -329,7 +329,7 @@ dependencies = [
 
 [[package]]
 name = "biblio-ui"
-version = "0.10.0"
+version = "1.2.0"
 dependencies = [
  "base64 0.23.1",
  "biblio-core",
