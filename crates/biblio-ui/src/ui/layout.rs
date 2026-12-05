@@ -1,13 +1,14 @@
 //! Page structure shared by every route: `PageHeader`, `EmptyState`,
 //! `LoadingState`, the ornament, and banners.
 
-use super::{Icon, icon, icon_sized, serif_italic, serif_text};
+use super::{Icon, icon, icon_sized, mono_label, serif_italic, serif_text};
 use nsh_base::theme;
 use nsh_core::prelude::*;
 
-/// v0.10.0's `PageHeader`: an icon and a serif title with an italic hint,
-/// controls at the right, `px-8 pt-14 pb-5 border-b`. The band drags the
-/// window, as the Tauri overlay title bar did.
+/// v0.10.0's `PageHeader`: an icon and a serif headline (`headline-lg`:
+/// 28px/36px -0.25px) with a monospace hint, controls at the right,
+/// `px-8 pt-12 pb-5 border-b`. The band drags the window, as the Tauri
+/// overlay title bar did.
 pub fn page_header(
     glyph: Icon,
     title: impl IntoReactive<SharedString>,
@@ -19,7 +20,7 @@ pub fn page_header(
         .items_end()
         .justify_between()
         .px_8()
-        .pt_14()
+        .pt_12()
         .pb_5()
         .border_b_1()
         .border_color(move || theme().border)
@@ -34,18 +35,18 @@ pub fn page_header(
                         .flex_row()
                         .items_center()
                         .gap_3()
-                        .child(icon_sized(glyph, 24.0).text_color(move || theme().muted_foreground))
+                        .child(icon_sized(glyph, 22.0).text_color(move || theme().muted_foreground))
                         .child(
                             serif_text(title)
-                                .text_3xl()
+                                .text_size(px(28.0))
+                                .line_height(px(36.0))
+                                .letter_spacing(px(-0.25))
                                 .text_color(move || theme().foreground)
                                 .role(AccessibilityRole::Header),
                         ),
                 )
                 .child(subtitle.map(|hint| {
-                    serif_italic(move || hint())
-                        .text_sm()
-                        .text_color(move || theme().muted_foreground)
+                    mono_label(move || hint()).text_color(move || theme().muted_foreground)
                 })),
         )
         .child(actions.map(|actions| {
@@ -113,12 +114,20 @@ pub fn notice(
         .gap_3()
         .p_4()
         .mb_6()
-        .rounded_md()
+        .rounded_xl()
+        .border_1()
+        .border_color(move || {
+            if destructive {
+                theme().destructive.opacity(0.3)
+            } else {
+                theme().border
+            }
+        })
         .bg(move || {
             if destructive {
-                theme().destructive.opacity(0.05)
+                theme().destructive.opacity(0.06)
             } else {
-                theme().secondary.opacity(0.5)
+                theme().card
             }
         })
         .child(icon(Icon::AlertCircle).text_color(move || {

@@ -17,7 +17,7 @@ use nsh_base::theme;
 use nsh_core::prelude::*;
 use std::rc::Rc;
 
-const GRID_GAP: f32 = 16.0;
+const GRID_GAP: f32 = 24.0;
 const GRID_PAD: f32 = 4.0;
 
 /// `colCount`: how many cards fit across `width`, at least one.
@@ -181,9 +181,10 @@ mod tests {
     #[test]
     fn fits_cards_across_the_width() {
         assert_eq!(column_count(0.0), 1);
-        assert_eq!(column_count(380.0), 1);
-        // 2 × 180 + 16 + 2 × 4 = 384.
-        assert_eq!(column_count(384.0), 2);
-        assert_eq!(column_count(1000.0), 5);
+        assert_eq!(column_count(390.0), 1);
+        // 2 × 180 + 24 + 2 × 4 = 392.
+        assert_eq!(column_count(392.0), 2);
+        // 5 × 180 + 4 × 24 + 2 × 4 = 1004.
+        assert_eq!(column_count(1004.0), 5);
     }
 }

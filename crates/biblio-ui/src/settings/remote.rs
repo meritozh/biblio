@@ -388,14 +388,16 @@ fn labelled_mono(label: &'static str, value: impl Fn() -> String + 'static) -> V
 
 /// Text in the theme's monospaced font.
 fn mono(content: impl IntoReactive<SharedString>) -> Text {
-    text(content).font_family(move || theme().font_mono.clone().unwrap_or_else(|| "Menlo".into()))
+    ui::mono(content)
 }
 
 /// Inline `<code>`: mono on the secondary background.
 fn code(content: &'static str) -> View {
     view()
-        .px_1()
-        .rounded_sm()
+        .px_1p5()
+        .rounded_md()
+        .border_1()
+        .border_color(move || theme().border)
         .bg(move || theme().secondary)
         .child(mono(content).text_xs())
 }
@@ -517,15 +519,17 @@ fn collapsible_help() -> View {
                 .items_center()
                 .gap(px(6.0))
                 .w_full()
-                .p_2()
+                .p_2p5()
                 .transition_colors()
-                .duration(200.0)
-                .hover(|s| s.bg(move || theme().secondary.opacity(0.5)))
+                .duration(120.0)
+                .ease_out()
+                .hover(|s| s.bg(move || theme().secondary))
                 .on_press(move || open.update(|o| *o = !*o))
                 .child(
                     icon_sized(Icon::ChevronRight, 12.0)
                         .transition_transform()
-                        .duration(200.0)
+                        .duration(120.0)
+                        .ease_out()
                         .rotate(move || {
                             Radians(if open.get() {
                                 std::f32::consts::FRAC_PI_2
@@ -780,9 +784,11 @@ fn encryption_tools() -> View {
                     move || {
                         view()
                             .rounded_lg()
+                            .border_1()
+                            .border_color(move || theme().border)
                             .bg(move || theme().secondary)
-                            .px_2()
-                            .py(px(6.0))
+                            .px_2p5()
+                            .py_1p5()
                             .child(
                                 mono(move || recovery_key.get().unwrap_or_default())
                                     .text_size(px(11.0))

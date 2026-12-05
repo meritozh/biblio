@@ -59,7 +59,99 @@ pub struct FileCardProps {
 /// comics, the procedural `NovelCover` for novel-schema categories), its
 /// storage badge, title and the schema's card fields; a favorite toggle
 /// and the actions menu on hover; a checkbox in selection mode.
+///
+/// When Privacy Mode is enabled in Settings, renders [`file_card_placeholder`]
+/// instead of any real item data.
 pub fn file_card(props: FileCardProps) -> View {
+    let state = app();
+    view()
+        .w(px(CARD_WIDTH))
+        .h(px(CARD_HEIGHT))
+        .child(
+            when(move || state.privacy_mode.get(), file_card_placeholder)
+                .otherwise(move || file_card_content(props.clone())),
+        )
+}
+
+/// Placeholder card shown for a file grid item when Privacy Mode is enabled.
+pub fn file_card_placeholder() -> View {
+    card_placeholder(false)
+}
+
+/// Placeholder card shown for a collection grid item when Privacy Mode is enabled.
+pub fn collection_card_placeholder() -> View {
+    card_placeholder(true)
+}
+
+fn card_placeholder(stacked: bool) -> View {
+    let cover = view()
+        .rounded_xl()
+        .overflow_hidden()
+        .border_1()
+        .border_color(move || theme().border)
+        .bg(move || theme().card)
+        .items_center()
+        .justify_center()
+        .child(
+            icon_sized(Icon::EyeOff, 28.0)
+                .text_color(move || theme().muted_foreground.opacity(0.35)),
+        );
+    let cover_area = if stacked {
+        view()
+            .relative()
+            .w_full()
+            .aspect_ratio(2.0 / 3.0)
+            .child(collection_sheet(6.0, 0.35))
+            .child(collection_sheet(2.0, 0.55))
+            .child(cover.absolute().top_0().bottom_0().left_0().right_0())
+    } else {
+        cover.relative().w_full().aspect_ratio(2.0 / 3.0)
+    };
+    view()
+        .relative()
+        .w(px(CARD_WIDTH))
+        .h(px(CARD_HEIGHT))
+        .gap_2()
+        .p_2()
+        .rounded_xl()
+        .test_id(if stacked {
+            "collection-card-placeholder"
+        } else {
+            "file-card-placeholder"
+        })
+        .label(if stacked {
+            "Hidden collection"
+        } else {
+            "Hidden item"
+        })
+        .child(cover_area)
+        .child(
+            view()
+                .flex_shrink_0()
+                .gap(px(6.0))
+                .min_w(px(0.0))
+                .px(px(2.0))
+                .pt(px(2.0))
+                .child(
+                    view()
+                        .flex_shrink_0()
+                        .h(px(12.0))
+                        .w(px(124.0))
+                        .rounded_md()
+                        .bg(move || theme().muted_foreground.opacity(0.2)),
+                )
+                .child(
+                    view()
+                        .flex_shrink_0()
+                        .h(px(10.0))
+                        .w(px(76.0))
+                        .rounded_md()
+                        .bg(move || theme().muted_foreground.opacity(0.12)),
+                ),
+        )
+}
+
+fn file_card_content(props: FileCardProps) -> View {
     let files = file_store();
     let state = app();
     let backend = backend();
@@ -87,10 +179,11 @@ pub fn file_card(props: FileCardProps) -> View {
                 .unwrap_or_default()
         })
     };
-    let is_novel = computed(move || {
+    let slug = computed(move || {
         let category_id = file.with(|f| f.as_ref().and_then(|f| f.category_id));
-        schema_slug(state, category_id) == "novel"
+        schema_slug(state, category_id)
     });
+    let is_novel = computed(move || slug.with(|s| s == "novel"));
     let card_fields = computed(move || {
         let category_id = file.with(|f| f.as_ref().and_then(|f| f.category_id));
         state.schemas.with(|schemas| {
@@ -106,14 +199,16 @@ pub fn file_card(props: FileCardProps) -> View {
         .h_full()
         .gap_2()
         .p_2()
-        .rounded_lg()
+        .rounded_xl()
         .transition_colors()
-        .hover(|s| s.bg(move || theme().muted.opacity(0.5)))
+        .duration(120.0)
+        .ease_out()
+        .hover(|s| s.bg(move || theme().secondary.opacity(0.6)))
         .focus_visible(|s| s.outline(px(2.0)).outline_color(move || theme().ring))
         .style_when(is_selected, |s| {
-            s.bg(move || theme().primary.opacity(0.1))
+            s.bg(move || ui::token("primary-container"))
                 .outline(px(1.0))
-                .outline_color(move || theme().primary.opacity(0.4))
+                .outline_color(move || theme().primary)
         })
         .accessibility_label(move || -> Option<SharedString> {
             let name = name();
@@ -134,11 +229,11 @@ pub fn file_card(props: FileCardProps) -> View {
                 .relative()
                 .w_full()
                 .aspect_ratio(2.0 / 3.0)
-                .rounded_md()
+                .rounded_xl()
                 .overflow_hidden()
                 .border_1()
                 .border_color(move || theme().border)
-                .bg(move || theme().secondary.opacity(0.4))
+                .bg(move || theme().card)
                 .items_center()
                 .justify_center()
                 .child(
@@ -161,7 +256,27 @@ pub fn file_card(props: FileCardProps) -> View {
                                 })
                             },
                         )),
-                ),
+                )
+                .child(when(
+                    move || slug.with(|s| !s.is_empty()),
+                    move || {
+                        view()
+                            .absolute()
+                            .bottom(px(6.0))
+                            .right(px(6.0))
+                            .px(px(6.0))
+                            .py(px(2.0))
+                            .rounded_md()
+                            .border_1()
+                            .border_color(move || theme().border)
+                            .bg(move || theme().background.opacity(0.9))
+                            .child(
+                                ui::mono_label(move || slug.with(|s| s.to_ascii_uppercase()))
+                                    .text_size(px(10.0))
+                                    .text_color(move || slug.with(|s| ui::schema_color(s))),
+                            )
+                    },
+                )),
         )
         .child(
             view()
@@ -223,8 +338,11 @@ pub fn file_card(props: FileCardProps) -> View {
                 .justify_center()
                 .rounded_md()
                 .border_1()
-                .border_color(move || theme().border.opacity(0.4))
+                .border_color(move || theme().border.opacity(0.6))
                 .bg(move || theme().background.opacity(0.9))
+                .transition_colors()
+                .duration(120.0)
+                .ease_out()
                 .shadow_sm()
                 .child(
                     ui::check_box(move || !blocked.get() && is_selected.get())
@@ -293,25 +411,23 @@ fn card_field(field: CardFieldKey, file: Memo<Option<FileEntry>>) -> AnyElement 
             }
         })
     };
-    let size = if field == CardFieldKey::Authors {
-        12.0
-    } else {
-        11.0
-    };
-    let faded = field == CardFieldKey::Progress;
+    let is_authors = field == CardFieldKey::Authors;
     when(
         move || !value().is_empty(),
         move || {
-            text(value)
-                .text_size(px(size))
-                .number_of_lines(1u32)
-                .text_color(move || {
-                    if faded {
-                        theme().muted_foreground.opacity(0.8)
-                    } else {
-                        theme().muted_foreground
-                    }
-                })
+            if is_authors {
+                text(value)
+                    .text_size(px(12.0))
+                    .number_of_lines(1u32)
+                    .text_color(move || ui::token("on-surface-variant"))
+                    .into_element()
+            } else {
+                ui::mono(value)
+                    .text_size(px(11.0))
+                    .number_of_lines(1u32)
+                    .text_color(move || theme().muted_foreground)
+                    .into_element()
+            }
         },
     )
     .into_element()
@@ -428,8 +544,11 @@ fn favorite_toggle(
                 .justify_center()
                 .rounded_md()
                 .border_1()
-                .border_color(move || theme().border.opacity(0.4))
+                .border_color(move || theme().border.opacity(0.6))
                 .bg(move || theme().background.opacity(0.9))
+                .transition_colors()
+                .duration(120.0)
+                .ease_out()
                 .shadow_sm()
                 .hover(|s| s.bg(move || theme().background))
                 .focus_visible(|s| s.outline(px(2.0)).outline_color(move || theme().ring))
@@ -618,52 +737,81 @@ fn comic_cover(backend: Backend, file_id: impl Fn() -> Option<i64> + 'static) ->
             .h_full()
             .object_fit(ResizeMode::Cover)
             .label("Cover")
+            .transition_transform()
+            .duration(250.0)
+            .ease_bezier(0.2, 0.0, 0.0, 1.0)
+            .group_hover(|s| s.scale(1.05))
     })
     .otherwise(book_placeholder)
     .into_element()
 }
 
+fn collection_sheet(offset: f32, opacity: f32) -> View {
+    view()
+        .absolute()
+        .top(px(offset))
+        .left(px(offset))
+        .right(px(-offset))
+        .bottom(px(-offset))
+        .rounded_xl()
+        .border_1()
+        .border_color(move || theme().border)
+        .bg(move || theme().secondary.opacity(opacity))
+}
+
 /// `CollectionCard`: a stack of two offset sheets behind the preview
 /// cover, the title and the volume count; pressing it opens the
 /// collection.
+///
+/// When Privacy Mode is enabled in Settings, renders
+/// [`collection_card_placeholder`] instead of any real item data.
 pub fn collection_card(
     collection: impl Fn() -> Option<Collection> + 'static,
     on_open: Callback<Collection>,
 ) -> View {
+    let state = app();
+    let collection: Reader<Option<Collection>> = std::rc::Rc::new(collection);
+    view()
+        .w(px(CARD_WIDTH))
+        .h(px(CARD_HEIGHT))
+        .child(
+            when(
+                move || state.privacy_mode.get(),
+                collection_card_placeholder,
+            )
+            .otherwise(move || collection_card_content(collection.clone(), on_open.clone())),
+        )
+}
+
+fn collection_card_content(
+    collection: Reader<Option<Collection>>,
+    on_open: Callback<Collection>,
+) -> View {
     let files = file_store();
     let backend = backend();
-    let collection = computed(collection);
+    let collection = computed(move || collection());
     let title =
         move || collection.with(|c| c.as_ref().map(|c| c.title.clone()).unwrap_or_default());
     let count = move || collection.with(|c| c.as_ref().map_or(0, |c| c.file_ids.len()));
     let cover_id = computed(move || collection.with(|c| c.as_ref().and_then(|c| c.cover_file_id)));
     let is_novel =
         computed(move || collection.with(|c| c.as_ref().is_some_and(|c| c.schema_slug == "novel")));
-    let sheet = |offset: f32, opacity: f32| {
-        view()
-            .absolute()
-            .top(px(offset))
-            .left(px(offset))
-            .right(px(-offset))
-            .bottom(px(-offset))
-            .rounded_md()
-            .border_1()
-            .border_color(move || theme().border.opacity(0.6))
-            .bg(move || theme().secondary.opacity(opacity))
-    };
     view()
         .relative()
         .w(px(CARD_WIDTH))
         .h(px(CARD_HEIGHT))
+        .group()
         .child(
             button()
                 .w_full()
                 .h_full()
                 .gap_2()
                 .p_2()
-                .rounded_lg()
+                .rounded_xl()
                 .transition_colors()
-                .hover(|s| s.bg(move || theme().muted.opacity(0.5)))
+                .duration(120.0)
+                .ease_out()
+                .hover(|s| s.bg(move || theme().secondary.opacity(0.6)))
                 .focus_visible(|s| s.outline(px(2.0)).outline_color(move || theme().ring))
                 .accessibility_label(move || -> Option<SharedString> {
                     Some(format!("Open {} ({} items)", title(), count()).into())
@@ -678,8 +826,8 @@ pub fn collection_card(
                         .relative()
                         .w_full()
                         .aspect_ratio(2.0 / 3.0)
-                        .child(sheet(6.0, 0.4))
-                        .child(sheet(2.0, 0.6))
+                        .child(collection_sheet(6.0, 0.4))
+                        .child(collection_sheet(2.0, 0.6))
                         .child(
                             view()
                                 .absolute()
@@ -687,11 +835,11 @@ pub fn collection_card(
                                 .bottom_0()
                                 .left_0()
                                 .right_0()
-                                .rounded_md()
+                                .rounded_xl()
                                 .overflow_hidden()
                                 .border_1()
                                 .border_color(move || theme().border)
-                                .bg(move || theme().secondary.opacity(0.4))
+                                .bg(move || theme().card)
                                 .items_center()
                                 .justify_center()
                                 .child(
@@ -725,11 +873,11 @@ pub fn collection_card(
                                 .font_weight(FontWeight::MEDIUM),
                         )
                         .child(
-                            text(move || {
+                            ui::mono(move || {
                                 let n = count();
                                 format!("{n} {}", if n == 1 { "volume" } else { "volumes" })
                             })
-                            .text_xs()
+                            .text_size(px(11.0))
                             .text_color(move || theme().muted_foreground),
                         ),
                 ),

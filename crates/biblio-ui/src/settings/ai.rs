@@ -137,15 +137,14 @@ pub fn section() -> AnyElement {
                                 .items_center()
                                 .gap_2()
                                 .child(
-                                    text(move || {
+                                    ui::mono_label(move || {
                                         if config.with(|c| c.enabled) {
                                             "Enabled"
                                         } else {
                                             "Disabled"
                                         }
                                     })
-                                    .text_xs()
-                                    .font_weight(FontWeight::MEDIUM),
+                                    .text_color(move || ui::token("on-surface-variant")),
                                 )
                                 .child(
                                     ui::toggle_switch(move || config.with(|c| c.enabled))

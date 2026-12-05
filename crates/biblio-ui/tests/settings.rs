@@ -367,3 +367,82 @@ fn shows_a_stored_session_as_connected() -> Result<(), String> {
     assert!(!app.screen().matches("label:AppKey")?);
     Ok(())
 }
+
+#[test]
+fn toggles_privacy_mode_in_general() -> Result<(), String> {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = open_settings(dir.path(), "General")?;
+    app.wait_for("text:Privacy Mode")?;
+    app.wait_for("text:Disabled")?;
+
+    app.press("label:Privacy Mode")?;
+    app.wait_for("text:Enabled")?;
+
+    // Switching away and back keeps the setting.
+    app.press("role:button[Debug]")?;
+    app.wait_for("text:Import Behavior")?;
+    app.press("role:button[General]")?;
+    app.wait_for("text:Privacy Mode")?;
+    app.wait_for("text:Enabled")?;
+
+    app.press("label:Close")?;
+    app.wait_for_gone("text:Privacy Mode", Duration::from_secs(5))?;
+    drop(app);
+
+    let saved = with_library(dir.path(), |lib| {
+        commands::settings::settings_get(lib, "privacy_mode".into())
+    });
+    assert_eq!(saved.as_deref(), Some("true"));
+
+    // Restarting loads the saved setting, and toggling it off persists false.
+    let mut app = open_settings(dir.path(), "General")?;
+    app.wait_for("text:Privacy Mode")?;
+    app.wait_for("text:Enabled")?;
+    app.press("label:Privacy Mode")?;
+    app.wait_for("text:Disabled")?;
+    app.press("label:Close")?;
+    app.wait_for_gone("text:Privacy Mode", Duration::from_secs(5))?;
+    drop(app);
+
+    let saved = with_library(dir.path(), |lib| {
+        commands::settings::settings_get(lib, "privacy_mode".into())
+    });
+    assert_eq!(saved.as_deref(), Some("false"));
+    Ok(())
+}
+
+#[test]
+fn rapid_privacy_mode_toggles_persist_latest_choice() -> Result<(), String> {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = open_settings(dir.path(), "General")?;
+    app.wait_for("text:Privacy Mode")?;
+    app.wait_for("text:Disabled")?;
+
+    // Three rapid toggles leave Privacy Mode enabled (`false -> true -> false -> true`).
+    app.press("label:Privacy Mode")?;
+    app.press("label:Privacy Mode")?;
+    app.press("label:Privacy Mode")?;
+    app.wait_for("text:Enabled")?;
+    drop(app);
+
+    let saved = with_library(dir.path(), |lib| {
+        commands::settings::settings_get(lib, "privacy_mode".into())
+    });
+    assert_eq!(saved.as_deref(), Some("true"));
+
+    // Three rapid toggles from enabled leave Privacy Mode disabled (`true -> false -> true -> false`).
+    let mut app = open_settings(dir.path(), "General")?;
+    app.wait_for("text:Privacy Mode")?;
+    app.wait_for("text:Enabled")?;
+    app.press("label:Privacy Mode")?;
+    app.press("label:Privacy Mode")?;
+    app.press("label:Privacy Mode")?;
+    app.wait_for("text:Disabled")?;
+    drop(app);
+
+    let saved = with_library(dir.path(), |lib| {
+        commands::settings::settings_get(lib, "privacy_mode".into())
+    });
+    assert_eq!(saved.as_deref(), Some("false"));
+    Ok(())
+}

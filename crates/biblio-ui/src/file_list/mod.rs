@@ -20,8 +20,8 @@ mod search_bar;
 mod token_search_bar;
 
 pub use cards::{
-    CARD_HEIGHT, CARD_WIDTH, FileCardProps, card_status, collection_card, file_card,
-    middle_ellipsis, novel_cover,
+    CARD_HEIGHT, CARD_WIDTH, FileCardProps, card_status, collection_card,
+    collection_card_placeholder, file_card, file_card_placeholder, middle_ellipsis, novel_cover,
 };
 pub use context_menu::file_context_menu;
 pub use controller::{Visible, compare_files, visible_entries_from_inputs};

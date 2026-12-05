@@ -34,7 +34,9 @@ pub fn modal(
                     .max_h(percentage(0.9))
                     .bg(move || theme().background)
                     .text_color(move || theme().foreground)
-                    .rounded_xl()
+                    .rounded_2xl()
+                    .border_1()
+                    .border_color(move || theme().border)
                     .shadow_lg()
                     .on_press(|| {})
                     .child(untracked(|| content())),
@@ -44,21 +46,21 @@ pub fn modal(
 
 /// The close button at a dialog's top-right corner (`DialogContent`'s X).
 pub fn modal_close(on_close: impl Fn() + 'static) -> impl IntoElement {
-    btn(Variant::Ghost, BtnSize::Icon)
-        .size_7()
+    btn(Variant::Outline, BtnSize::Icon)
+        .size_8()
         .absolute()
         .top_4()
         .right_4()
         .accessibility_label("Close")
         .on_press(on_close)
-        .child(icon(Icon::X).opacity(0.7))
+        .child(icon(Icon::X))
 }
 
-/// `DialogTitle`: `text-lg font-semibold leading-none tracking-tight`.
+/// `DialogTitle`: editorial serif headline (`headline-md`: 20px/28px medium).
 pub fn modal_title(content: impl IntoReactive<SharedString>) -> Text {
-    text(content)
-        .text_lg()
-        .font_weight(FontWeight::SEMIBOLD)
+    super::serif_text(content)
+        .text_size(px(20.0))
+        .line_height(px(28.0))
         .role(AccessibilityRole::Header)
 }
 

@@ -391,15 +391,16 @@ fn prompt_card(page: Page, prompt: ReadSignal<Prompt>) -> View {
         .bg(move || theme().card)
         .text_color(move || theme().card_foreground)
         .p_4()
-        .hover(|s| s.shadow_sm())
+        .transition_colors()
+        .duration(120.0)
+        .ease_out()
         .border_color(move || {
             if is_default() {
-                theme().primary.opacity(0.3)
+                theme().primary
             } else {
                 theme().border
             }
         })
-        .style_when(is_default, |s| s.bg(move || theme().primary.opacity(0.02)))
         .child(
             view()
                 .flex_row()

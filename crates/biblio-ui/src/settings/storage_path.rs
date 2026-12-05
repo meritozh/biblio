@@ -112,7 +112,8 @@ pub fn section() -> AnyElement {
                                     .label("Storage path")
                                     .value(move || storage_path.get().unwrap_or_default())
                                     .readonly(true)
-                                    .bg(move || theme().muted),
+                                    .font_family(ui::mono_family)
+                                    .bg(move || theme().secondary),
                             )
                             .child(when(success, || {
                                 icon(Icon::Check).text_color(move || token("success"))

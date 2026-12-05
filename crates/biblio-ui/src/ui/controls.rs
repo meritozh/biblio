@@ -37,10 +37,11 @@ pub fn btn(variant: Variant, size: BtnSize) -> ButtonElement {
         .items_center()
         .justify_center()
         .gap_2()
-        .rounded_xl()
+        .rounded_lg()
         .flex_shrink_0()
         .transition_colors()
-        .duration(200.0)
+        .duration(120.0)
+        .ease_out()
         .focus_visible(|s| s.outline(px(2.0)).outline_color(move || theme().ring))
         .disabled_style(|s| s.opacity(0.4))
         .cursor_pointer();
@@ -54,36 +55,43 @@ pub fn btn(variant: Variant, size: BtnSize) -> ButtonElement {
         Variant::Default => base
             .bg(move || theme().primary)
             .text_color(move || theme().primary_foreground)
-            .hover(|s| s.bg(move || theme().primary.opacity(0.9))),
+            .hover(|s| s.opacity(0.9)),
         Variant::Destructive => base
             .bg(move || theme().destructive)
             .text_color(move || token("destructive-foreground"))
-            .hover(|s| s.bg(move || theme().destructive.opacity(0.9))),
+            .hover(|s| s.opacity(0.9)),
         Variant::Outline => base
+            .bg(move || theme().card)
             .border_1()
-            .border_color(move || theme().input)
-            .text_color(move || theme().foreground)
-            .hover(|s| s.bg(move || theme().secondary)),
+            .border_color(move || theme().border)
+            .text_color(move || token("on-surface-variant"))
+            .hover(|s| {
+                s.bg(move || theme().secondary)
+                    .text_color(move || theme().foreground)
+            }),
         Variant::Secondary => base
             .bg(move || theme().secondary)
             .text_color(move || theme().secondary_foreground)
-            .hover(|s| s.bg(move || theme().secondary.opacity(0.8))),
+            .hover(|s| s.bg(move || token("surface-hover"))),
         Variant::Ghost => base
-            .text_color(move || theme().foreground)
-            .hover(|s| s.bg(move || theme().secondary)),
+            .text_color(move || token("on-surface-variant"))
+            .hover(|s| {
+                s.bg(move || theme().secondary)
+                    .text_color(move || theme().foreground)
+            }),
         Variant::Link => base.text_color(move || theme().primary),
     }
 }
 
-/// The label of a button: `text-sm font-medium` (`text-xs` for `sm`).
+/// The label of a button: `13px font-semibold` (`text-xs` for `sm`).
 pub fn btn_label(content: impl IntoReactive<SharedString>, size: BtnSize) -> Text {
     let label = text(content)
-        .font_weight(FontWeight::MEDIUM)
+        .font_weight(FontWeight::SEMIBOLD)
         .whitespace_nowrap();
     if size == BtnSize::Sm {
         label.text_xs()
     } else {
-        label.text_sm()
+        label.text_size(px(13.0))
     }
 }
 
@@ -129,30 +137,33 @@ pub fn badge_box(variant: BadgeVariant) -> View {
         .flex_row()
         .items_center()
         .gap_1()
-        .rounded_xl()
-        .px(px(10.0))
-        .py_1();
+        .rounded_md()
+        .px_2()
+        .py(px(2.0));
     let tinted = |bg: &'static str, fg: &'static str| (bg, fg);
     let (bg, fg) = match variant {
         BadgeVariant::Default => {
             return base
-                .bg(move || theme().primary.opacity(0.1))
-                .text_color(move || theme().primary);
+                .bg(move || token("primary-container"))
+                .text_color(move || token("on-primary-container"));
         }
         BadgeVariant::Secondary => {
             return base
+                .border_1()
+                .border_color(move || theme().border)
                 .bg(move || theme().secondary)
                 .text_color(move || theme().secondary_foreground);
         }
         BadgeVariant::Destructive => {
             return base
-                .bg(move || theme().destructive.opacity(0.1))
+                .bg(move || theme().destructive.opacity(0.12))
                 .text_color(move || theme().destructive);
         }
         BadgeVariant::Outline => {
             return base
                 .border_1()
-                .border_color(move || theme().input)
+                .border_color(move || theme().border)
+                .bg(move || theme().card)
                 .text_color(move || theme().foreground);
         }
         BadgeVariant::Blue => tinted("notion-blue-muted", "notion-blue"),
@@ -195,13 +206,17 @@ pub fn field_style(field: Input) -> Input {
         .w_full()
         .px_3()
         .text_sm()
-        .rounded_xl()
+        .rounded_lg()
         .border_1()
-        .border_color(move || theme().input)
+        .border_color(move || theme().border)
+        .bg(move || theme().card)
         .text_color(move || theme().foreground)
         .placeholder_color(|| color(theme().muted_foreground))
         .caret_color(|| color(theme().primary))
         .selection_color(|| color(token("selection")))
+        .transition_colors()
+        .duration(120.0)
+        .ease_out()
         .focus(|s| s.border_color(move || theme().ring))
         .disabled_style(|s| s.opacity(0.5))
 }
@@ -239,15 +254,15 @@ pub fn separator_vertical() -> View {
         .bg(move || theme().border)
 }
 
-/// `Switch`: a 36×20 track, primary when checked, with a sliding thumb.
+/// `Switch`: a 44×24 track, primary when checked, with a sliding thumb.
 pub fn toggle_switch(checked: impl Fn() -> bool + 'static) -> SwitchElement {
     switch()
         .checked(checked)
         .flex_row()
         .items_center()
         .gap_2()
-        .track_class("h-5 w-9 rounded-full bg-input p-0.5 transition-colors checked:bg-primary")
-        .thumb_class("size-4 rounded-full bg-background shadow-sm transition-transform checked:translate-x-4")
+        .track_class("h-6 w-11 rounded-full bg-input p-0.5 transition-colors checked:bg-primary")
+        .thumb_class("size-5 rounded-full bg-card shadow-sm transition-transform checked:translate-x-5")
 }
 
 /// A checkbox in the shadcn look.
@@ -341,7 +356,7 @@ pub fn select_field(
                 .bg(move || theme().popover)
                 .shadow_md()
         })
-        .item_class("rounded-xl px-2 py-1.5 text-sm focus:bg-secondary selected:font-medium disabled:opacity-50")
+        .item_class("rounded-lg px-2 py-1.5 text-sm focus:bg-secondary selected:font-medium disabled:opacity-50")
         .render_item(|item: &SelectEntry| {
             view()
                 .flex_row()
@@ -357,9 +372,13 @@ pub fn select_field(
                 .items_center()
                 .justify_between()
                 .gap_2()
-                .rounded_xl()
+                .rounded_lg()
                 .border_1()
-                .border_color(move || theme().input)
+                .border_color(move || theme().border)
+                .bg(move || theme().card)
+                .transition_colors()
+                .duration(120.0)
+                .ease_out()
                 .child(
                     text(move || shown().unwrap_or_else(|| placeholder.into()))
                         .text_sm()
@@ -377,10 +396,12 @@ pub fn select_field(
         )
 }
 
-/// `Card`: `rounded-xl bg-card text-card-foreground`, a shadow on hover.
+/// `Card`: `rounded-xl border bg-card text-card-foreground`, a subtle shadow on hover.
 pub fn card() -> View {
     view()
         .rounded_xl()
+        .border_1()
+        .border_color(move || theme().border)
         .bg(move || theme().card)
         .text_color(move || theme().card_foreground)
         .hover(|s| s.shadow_sm())

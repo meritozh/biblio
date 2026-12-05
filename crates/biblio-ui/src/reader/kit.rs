@@ -55,14 +55,15 @@ pub(super) fn ghost(
     action(Variant::Ghost, label, on_press)
 }
 
-/// A ghost icon button named `name`.
+/// An outline icon button named `name`.
 pub(super) fn tool(
     name: impl Into<SharedString>,
     glyph: Icon,
     on_press: impl Fn() + 'static,
 ) -> ButtonElement {
-    btn(Variant::Ghost, BtnSize::Icon)
+    btn(Variant::Outline, BtnSize::Icon)
         .size_8()
+        .rounded_lg()
         .accessibility_label(name.into())
         .on_press(on_press)
         .child(icon(glyph))
@@ -78,8 +79,9 @@ pub(super) fn toggle_tool(
     tool(name, glyph, on_press)
         .selected(on)
         .style_when(on, |s| {
-            s.bg(move || theme().secondary)
-                .text_color(move || theme().foreground)
+            s.bg(move || theme().primary)
+                .border_color(move || theme().primary)
+                .text_color(move || theme().primary_foreground)
         })
 }
 

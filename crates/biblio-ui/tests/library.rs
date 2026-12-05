@@ -391,3 +391,108 @@ fn files_picked_with_add_import_into_the_selected_category() -> Result<(), Strin
     app.wait_for("label:View Foxtrot.txt")?;
     Ok(())
 }
+
+#[test]
+fn privacy_mode_replaces_grid_items_with_placeholders() -> Result<(), String> {
+    let (mut app, profile) = opened(listed())?;
+    app.wait_for("text:Alpha")?;
+    assert!(app.screen().matches("label:View Alpha")?);
+    app.wait_for("text:Kurosawa")?;
+
+    // Enter selection mode, then enable Privacy Mode in Settings.
+    app.press("role:button[Select]")?;
+    app.wait_for("text:Select files")?;
+    app.press("label:Settings")?;
+    app.wait_for("text:Privacy Mode")?;
+    app.press("label:Privacy Mode")?;
+    app.wait_for("text:Enabled")?;
+    app.press("label:Close")?;
+    app.wait_for_gone("text:Privacy Mode", Duration::from_secs(5))?;
+
+    // Selection mode exits, Select is disabled, and only placeholder cards show.
+    app.wait_for("role:button[Select]")?;
+    assert!(!app.screen().enabled("role:button[Select]")?);
+    app.wait_until("3 file placeholders", Duration::from_secs(5), |screen| {
+        screen.count("id:file-card-placeholder").unwrap_or(0) == 3
+    })?;
+    for hidden_text in ["Alpha", "Bravo", "Charlie", "Kurosawa"] {
+        assert!(!app.screen().shows(hidden_text), "still shows {hidden_text}");
+    }
+    for hidden_label in [
+        "label:View Alpha",
+        "label:Actions for Alpha",
+        "label:Local only",
+    ] {
+        assert!(
+            !app.screen().matches(hidden_label)?,
+            "still matches {hidden_label}"
+        );
+    }
+
+    // Grouped collection view also shows collection placeholders with no real data.
+    app.press("text:Novels")?;
+    app.wait_for("text:— 2 volumes")?;
+    app.wait_until(
+        "1 collection placeholder",
+        Duration::from_secs(10),
+        |screen| screen.count("id:collection-card-placeholder").unwrap_or(0) == 1,
+    )?;
+    for hidden_text in ["Tolstoy", "2 volumes"] {
+        assert!(!app.screen().shows(hidden_text), "still shows {hidden_text}");
+    }
+    assert!(!app.screen().matches("label:Open Tolstoy (2 items)")?);
+    drop(app);
+
+    // Restarting on the same profile opens directly into placeholder cards without real data.
+    let mut app = start(profile.profile.path());
+    app.wait_for_within("text:— 3 volumes", Duration::from_secs(30))?;
+    app.wait_until(
+        "3 file placeholders on restart",
+        Duration::from_secs(10),
+        |screen| screen.count("id:file-card-placeholder").unwrap_or(0) == 3,
+    )?;
+    for hidden_text in ["Alpha", "Bravo", "Charlie", "Kurosawa"] {
+        assert!(!app.screen().shows(hidden_text), "still shows {hidden_text}");
+    }
+
+    // Disabling Privacy Mode restores the real cards immediately.
+    app.press("label:Settings")?;
+    app.wait_for("text:Privacy Mode")?;
+    app.press("label:Privacy Mode")?;
+    app.wait_for("text:Disabled")?;
+    app.press("label:Close")?;
+    app.wait_for_gone("text:Privacy Mode", Duration::from_secs(5))?;
+
+    app.wait_for("label:View Alpha")?;
+    assert_eq!(app.screen().count("id:file-card-placeholder")?, 0);
+    assert!(app.screen().enabled("role:button[Select]")?);
+    Ok(())
+}
+
+#[test]
+fn library_toolbar_privacy_toggle_syncs_with_settings() -> Result<(), String> {
+    let (mut app, _profile) = opened(listed())?;
+    app.wait_for("label:View Alpha")?;
+    app.wait_for("text:Privacy: Off")?;
+
+    app.press("label:Toggle privacy mode")?;
+    app.wait_for("text:Privacy: On")?;
+    app.wait_until("3 file placeholders", Duration::from_secs(5), |screen| {
+        screen.count("id:file-card-placeholder").unwrap_or(0) == 3
+    })?;
+    assert!(!app.screen().matches("label:View Alpha")?);
+    assert!(!app.screen().enabled("role:button[Select]")?);
+
+    app.press("label:Settings")?;
+    app.wait_for("text:Privacy Mode")?;
+    app.wait_for("text:Enabled")?;
+    app.press("label:Close")?;
+    app.wait_for_gone("text:Privacy Mode", Duration::from_secs(5))?;
+
+    app.press("label:Toggle privacy mode")?;
+    app.wait_for("text:Privacy: Off")?;
+    app.wait_for("label:View Alpha")?;
+    assert_eq!(app.screen().count("id:file-card-placeholder")?, 0);
+    assert!(app.screen().enabled("role:button[Select]")?);
+    Ok(())
+}

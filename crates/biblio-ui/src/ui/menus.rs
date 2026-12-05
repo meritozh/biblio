@@ -38,14 +38,17 @@ pub fn menu_row(leading: Option<Icon>, label: impl IntoReactive<SharedString>) -
         .gap_2()
         .px_2()
         .py_1p5()
-        .rounded_xl()
+        .rounded_lg()
+        .transition_colors()
+        .duration(120.0)
+        .ease_out()
         .hover(|s| {
-            s.bg(move || theme().accent)
-                .text_color(move || theme().accent_foreground)
+            s.bg(move || theme().secondary)
+                .text_color(move || theme().foreground)
         })
         .focus(|s| {
-            s.bg(move || theme().accent)
-                .text_color(move || theme().accent_foreground)
+            s.bg(move || theme().secondary)
+                .text_color(move || theme().foreground)
         })
         .disabled_style(|s| s.opacity(0.5))
         .child(leading.map(icon))
@@ -79,7 +82,7 @@ pub fn popover_panel(trigger: impl IntoElement) -> PopoverElement {
 pub fn popover_body() -> View {
     view()
         .p_4()
-        .rounded_xl()
+        .rounded_2xl()
         .border_1()
         .border_color(move || theme().border)
         .bg(move || theme().popover)
@@ -87,13 +90,13 @@ pub fn popover_body() -> View {
         .shadow_md()
 }
 
-/// A hint on hover, for `.tooltip(..)` on the anchor: `rounded-xl
+/// A hint on hover, for `.tooltip(..)` on the anchor: `rounded-lg
 /// bg-foreground px-3 py-1.5 text-xs text-background`.
 pub fn hint(content: impl IntoReactive<SharedString>) -> TooltipElement {
     tooltip()
         .px_3()
         .py_1p5()
-        .rounded_xl()
+        .rounded_lg()
         .bg(move || theme().foreground)
         .shadow_md()
         .child(

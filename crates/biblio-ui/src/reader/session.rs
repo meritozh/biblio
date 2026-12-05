@@ -132,6 +132,7 @@ fn load_document(
                                 resume,
                                 reopen,
                                 toolbar.status,
+                                toolbar.progress,
                             )
                         })))
                     },
@@ -190,6 +191,7 @@ pub struct ReaderSession {
     pub(super) contents: Signal<Option<Rc<Contents>>>,
     pub(super) survey: Signal<Option<Rc<RuleSurvey>>>,
     pub(super) scan_status: Signal<String>,
+    pub(super) progress: Signal<f32>,
     pub(super) scanning_rules: Lane,
     pub(super) scanner: Stored<Scanner>,
     pub(super) outliner: Stored<super::contents::Outliner>,
@@ -209,7 +211,10 @@ impl ReaderSession {
         resume: Option<TextPoint>,
         reopen: Signal<Option<Arc<TextBook>>>,
         scan_status: Signal<String>,
+        progress: Signal<f32>,
     ) -> Self {
+        let book_len = book.source().len.max(1) as f32;
+        progress.set(resume.map_or(0.0, |p| (p.restart.paragraph as f32 / book_len).clamp(0.0, 1.0)));
         let session = Self {
             nav,
             id,
@@ -234,6 +239,7 @@ impl ReaderSession {
             outliner: stored(use_context::<super::contents::Outliner>().unwrap_or_default()),
             reopen,
             scan_status,
+            progress,
             dialogs: signal(0),
         };
         let writes = nav.writes();
@@ -252,6 +258,11 @@ impl ReaderSession {
     pub(super) fn visible(self, at: ReadingPosition) {
         if self.anchor.get_untracked() != Some(at) {
             self.anchor.set(Some(at));
+            let ratio = self.book.with(|b| {
+                let len = b.source().len.max(1) as f32;
+                (at.paragraph as f32 / len).clamp(0.0, 1.0)
+            });
+            self.progress.set(ratio);
             let checkpoint = self.book.with(|b| b.checkpoint(at));
             self.nav
                 .writes()
@@ -521,7 +532,7 @@ impl ReaderSession {
                             side_panel(
                                 "Contents",
                                 open_contents,
-                                280.0,
+                                288.0,
                                 contents().flex_1().min_h(px(0.0)),
                             )
                             .border_r_1()

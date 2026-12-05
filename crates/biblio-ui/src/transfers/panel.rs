@@ -171,6 +171,9 @@ fn header_button(glyph: Icon) -> nsh_base::ButtonElement {
     button()
         .p_1()
         .rounded_md()
+        .transition_colors()
+        .duration(120.0)
+        .ease_out()
         .text_color(move || theme().muted_foreground)
         .hover(|s| s.text_color(move || theme().foreground))
         .disabled_style(|s| s.opacity(0.3))
@@ -187,7 +190,7 @@ fn expanded(queue: TransferQueue) -> impl IntoElement {
         .rounded_xl()
         .border_1()
         .border_color(move || theme().border)
-        .bg(move || theme().background)
+        .bg(move || theme().card)
         .shadow_lg()
         .child(
             view()
@@ -198,7 +201,7 @@ fn expanded(queue: TransferQueue) -> impl IntoElement {
                 .py_2()
                 .border_b_1()
                 .border_color(move || theme().border)
-                .child(text(copy.title).text_sm().font_weight(FontWeight::MEDIUM))
+                .child(text(copy.title).text_sm().font_weight(FontWeight::SEMIBOLD))
                 .child(
                     view()
                         .flex_row()
@@ -254,7 +257,7 @@ fn expanded(queue: TransferQueue) -> impl IntoElement {
                     view()
                         .flex_row()
                         .child(
-                            text(move || {
+                            crate::ui::mono(move || {
                                 let c = counts();
                                 format!("{}/{} done", c.done, c.total)
                             })
@@ -263,7 +266,7 @@ fn expanded(queue: TransferQueue) -> impl IntoElement {
                         .child(when(
                             move || counts().failed > 0,
                             move || {
-                                text(move || format!("· {} failed", counts().failed))
+                                crate::ui::mono(move || format!("· {} failed", counts().failed))
                                     .text_xs()
                                     .ml(px(6.0))
                                     .text_color(move || theme().destructive)
@@ -272,9 +275,11 @@ fn expanded(queue: TransferQueue) -> impl IntoElement {
                         .child(when(
                             move || counts().in_flight() > 0,
                             move || {
-                                text(move || format!("· {} in flight", counts().in_flight()))
-                                    .text_xs()
-                                    .ml(px(6.0))
+                                crate::ui::mono(move || {
+                                    format!("· {} in flight", counts().in_flight())
+                                })
+                                .text_xs()
+                                .ml(px(6.0))
                             },
                         )),
                 )
@@ -363,7 +368,7 @@ fn rows(queue: TransferQueue, row_height: f32) -> impl IntoElement {
                                     ),
                             )
                             .child(
-                                text(move || {
+                                crate::ui::mono(move || {
                                     let bps = row
                                         .with(|r| r.as_ref().map_or(0.0, |r| r.bytes_per_second));
                                     let speed = if bps > 0.0 {
@@ -380,9 +385,11 @@ fn rows(queue: TransferQueue, row_height: f32) -> impl IntoElement {
                     })),
             )
             .child(
-                text(move || row.with(|r| r.as_ref().map(|r| status_label(kind, r)).unwrap_or("")))
-                    .text_size(px(10.0))
-                    .text_color(move || theme().muted_foreground),
+                crate::ui::mono(move || {
+                    row.with(|r| r.as_ref().map(|r| status_label(kind, r)).unwrap_or(""))
+                })
+                .text_size(px(10.0))
+                .text_color(move || theme().muted_foreground),
             )
     })
     .keys(move || queue.with(|s| s.rows.iter().map(|r| r.file_id).collect::<Vec<_>>()))

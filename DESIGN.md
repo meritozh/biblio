@@ -1,0 +1,170 @@
+# Biblio Design System (`Obsidian Archive`)
+
+This document is the canonical visual and interaction specification for Biblio's native Rust UI ([crates/biblio-ui](crates/biblio-ui)). All new screens, components, and refinements must follow these tokens, proportions, and guardrails to prevent visual drift across updates.
+
+Biblio pairs a dual-mode palette — **Obsidian Archive** (Dark Mode) and **Obsidian Archive (Day Mode)** (Light Mode) — with clean `1px` hairlines, restrained surface elevation, editorial serif headings, and tabular monospace metadata.
+
+> **Brand & Language**: Keep **Biblio** (`MEDIA VAULT`) as the application brand and **English** for all UI copy and accessible labels unless localized systematically.
+
+---
+
+## 1. Color Tokens & Surface Hierarchy
+
+All colors live in [crates/biblio-ui/resources/theme.json](crates/biblio-ui/resources/theme.json). **Never hardcode hex/RGBA colors in `.rs` views or components**; always resolve colors reactively via `nsh_base::theme()`, `crate::ui::token(name)`, or `crate::ui::schema_color(slug)` ([ui/mod.rs](crates/biblio-ui/src/ui/mod.rs)).
+
+### Core Palette
+
+| Role | Light (`Day Mode`) | Dark (`Obsidian Archive`) | Rust Accessor | Usage |
+| --- | --- | --- | --- | --- |
+| Canvas / App Background | `#F9F9F9` | `#0D0F12` | `theme().background` | Main window background, modal content backdrop |
+| Raised Surface / Card | `#FFFFFF` | `#15181E` | `theme().card` | Media cards, inputs, Settings rail, Reader side panels, Transfer panel |
+| Floating Surface / Popover | `#FFFFFF` | `#1C2028` | `theme().popover` | Dropdowns, select menus, autocomplete lists |
+| Secondary / Sub-surface | `#F2F2F2` | `#1C2028` | `theme().secondary` | Segmented/tab tracks, secondary buttons, subtle hover fills |
+| Hover Tint (Secondary) | `#E8E8E8` | `#232833` | `ui::token("surface-hover")` | Secondary button hover background |
+| Hairline Border / Divider | `#DFDFDF` | `#272C37` | `theme().border` / `.input` | `1px` structural borders, dividers, focusless inputs |
+| Sidebar Background | `#FFFFFF` | `#15181E` | `theme().sidebar` | Left vault rail background |
+| Sidebar Hairline | `#DFDFDF` | `#272C37` | `theme().sidebar_border` | Left rail right border & footer divider |
+| Primary Accent | `#1E1E1E` | `#E2A856` | `theme().primary` | Primary CTAs, active toggles, active borders, reader progress bar |
+| On Primary | `#F9F9F9` | `#14110B` | `theme().primary_foreground` | Text/icons on `primary` fills |
+| Primary Container | `#EBEBEB` | `#2B2316` | `ui::token("primary-container")` | Active Privacy toggle, selected card tint, Settings active nav item |
+| On Primary Container | `#1E1E1E` | `#FFDDB4` | `ui::token("on-primary-container")` | Text/icons on `primary-container` |
+| Text Primary | `#1E1E1E` | `#F1EFEA` | `theme().foreground` | Primary headings, body copy, titles |
+| Text Secondary / Variant | `#4A4A4A` | `#A3AAB7` | `ui::token("on-surface-variant")` | Card authors, Setting hints, Ghost/Outline button labels, TOC text |
+| Text Muted / Tertiary | `#5E5E5E` | `#8A92A0` | `theme().muted_foreground` | Captions, mono metadata, placeholders, shortcut badges |
+| Focus Ring | `#1E1E1E` | `#E2A856` | `theme().ring` | `2px` `focus_visible` outline, focused input borders |
+| Text Selection | `rgba(30, 30, 30, 0.14)` | `rgba(226, 168, 86, 0.28)` | `ui::token("selection")` | Input text selection highlight |
+
+### Category Schema & Semantic Tokens
+
+| Token Group | Keys | Light | Dark | Helper / Notes |
+| --- | --- | --- | --- | --- |
+| **Schema Accents** | `comic` / `galgame` / `novel` | `#1D5FA7` / `#A12E5B` / `#8C5A14` | `#68A8E8` / `#D97B9D` / `#E2A856` | `ui::schema_color(slug)` (falls back to `on-surface-variant`) |
+| **Destructive** | `destructive` / `-foreground` | `#BA1A1A` / `#FFFFFF` | `#FF897D` / `#410002` | Delete actions, error banners, duplicate emphasis |
+| **Success** | `success` / `-muted` | `#2E6F40` / `#E6F1E9` | `#6EC48B` / `rgba(110,196,139,0.16)` | Cached indicator, verified states |
+| **Warning** | `warning` / `-muted` | `#8C5A14` / `#F7EFE2` | `#E2A856` / `rgba(226,168,86,0.16)` | Partial extraction, upload warnings |
+| **Info** | `info` / `-muted` | `#1D5FA7` / `#E5EEF8` | `#68A8E8` / `rgba(104,168,232,0.16)` | Informational notices |
+| **Tag Palette** | `notion-{blue,purple,pink,red,orange,yellow,green,gray}` & `*-muted` | Muted pastel tints + deep ink | Saturated pastel inks + `~16–18%` alpha fills | Always pair `notion-<color>` text with `notion-<color>-muted` surface |
+
+---
+
+## 2. Typography & Type Scale
+
+### Font Stacks (`theme.json`)
+
+Keep font stacks configured cleanly in `theme.json` without adding extra `.ttf` binaries to `assets/` unless explicitly approved:
+
+- **UI Sans (`font-sans`)**: `Plus Jakarta Sans, Nunito Sans, Noto Sans SC, system-ui`
+- **Editorial Serif (`font-serif` / `ui::serif()`)**: `Newsreader, Cormorant Garamond, Noto Serif SC, serif`
+- **Technical Monospace (`font-mono` / `ui::mono_family()`)**: `JetBrains Mono, Menlo, monospace`
+
+### Scale & Usage Rules
+
+| Role | Size / Line Height | Tracking & Weight | Helper | Where Used |
+| --- | --- | --- | --- | --- |
+| **Page Headline** (`headline-lg`) | `28px` / `36px` | `-0.25px`, `MEDIUM` | `ui::serif_text(...)` | Library stage heading, Filtered heading, `ui::page_header` |
+| **Modal / Dialog Title** (`headline-md`) | `20px` / `28px` | default, `MEDIUM` | `ui::modal_title(...)` | Settings rail title & section header, Import & Confirm modals |
+| **Compact Serif Title** | `16px` / `18–22px` | `MEDIUM` | `ui::serif_text(...)` | Left rail `Biblio` masthead (`18px` lh), Reader bar title (`22px` lh) |
+| **Strong Control / Heading** | `13px` | `SEMIBOLD` | `ui::btn_label` (default/lg) / `text` | Buttons, segmented controls, Settings row headings |
+| **Body / List Row** | `14px` (`text_sm`) | `NORMAL` or `MEDIUM` | `text(...)` | Inputs, card titles (`MEDIUM`), sidebar/menu items, TOC chapters (`MEDIUM` for volumes) |
+| **Small Control / Author** | `12px` (`text_xs`) | `MEDIUM` / `NORMAL` | `text(...)` | Small buttons (`BtnSize::Sm`), Settings hints, card author lines |
+| **Mono Label** (`label-sm`) | `12px` | `+0.2px`, `MEDIUM` | `ui::mono_label(...)` | `page_header` subtitles, volume counter pills, import summaries/counts |
+| **Micro Mono / Counters** | `10–11px` | uppercase (`+0.9px` on side panels) | `ui::mono` / `ui::mono_label` | Rail section labels (`11px`), `MEDIA VAULT` (`10px`), `⌘K` (`11px`), card schema pills (`10px`), card progress/tags (`11px`), transfer speeds/percents (`10px` `.tabular_nums()`) |
+| **Reader Prose** | User-configured | User-configured; headings `1.22x` `MEDIUM` | `crate::ui::serif` default | `reader/viewport/text.rs` falls back to `ui::serif` when no custom family is set |
+
+---
+
+## 3. Shape, Borders & Elevation
+
+Use `nsh_core`'s exact radius scale consistently across every surface and control:
+
+| Helper | CSS Radius | Permitted Usage |
+| --- | --- | --- |
+| `rounded_sm()` | `4px` | Checkboxes (`size-4`), micro status ticks |
+| `rounded_md()` | `6px` | Badges, search condition chips, volume/shortcut pills, active segment pill inside segmented track, card overlay star/select controls, small header icon buttons |
+| `rounded_lg()` | `8px` | Buttons (`ui::btn`), text inputs (`field_style`, search box), `select_field` / `select_chip` triggers, sidebar & Settings nav rows, menu/dropdown rows, TOC rows, segmented & tab tracks, reader toolbar buttons, duplicate comparison frame |
+| `rounded_xl()` | `12px` | Content cards (`ui::card`), grid cards & `2:3` covers, popovers/dropdown menus/select popups, notice banners, duplicate warning box, floating transfer queue panel |
+| `rounded_2xl()` | `16px` | Top-level modals (`ui::modal`, Settings modal, Import dialog), popover containers (`ui::popover_body`) |
+| `rounded_full()` | Pill | Toggle switches & thumbs, progress tracks/bars, synced-cache status dots |
+
+- **Tonal Layering + Hairlines**: Prefer crisp `border_1().border_color(move || theme().border)` over heavy box shadows.
+- **Shadows**: Use `shadow_sm()` only for active segment thumbs or floating card corner buttons over artwork; use `shadow_md()` for dropdown/select popups; use `shadow_lg()` strictly for modals and floating transfer panels.
+
+---
+
+## 4. Motion, Focus & Global Keyboard Shortcuts
+
+- **Control Transitions**: Standard color/state transitions on buttons, inputs, select triggers, navigation items, TOC entries, segmented options, cards, and menu rows use:
+  `.transition_colors().duration(120.0).ease_out()`
+- **Cover Artwork Hover Zoom**: Raster covers inside `.overflow_hidden().rounded_xl()` `2:3` frames zoom smoothly on `.group_hover` (`file_list/cards.rs`):
+  `.transition_transform().duration(250.0).ease_bezier(0.2, 0.0, 0.0, 1.0).group_hover(|s| s.scale(1.05))`
+- **Focus & Disabled**:
+  - Buttons, cards, and segments: `.focus_visible(|s| s.outline(px(2.0)).outline_color(move || theme().ring))`
+  - Text inputs & search bar: border switches to `theme().ring` when focused.
+  - Disabled states: `0.4` opacity on buttons (`0.3` on transfer panel icon buttons, `0.5` on inputs/selects).
+- **Global Shortcuts**:
+  - `mod+,`: Opens Settings dialog when the Reader is closed ([shell.rs](crates/biblio-ui/src/shell.rs)).
+  - `mod+k`: Focuses the Library `token_search_bar` when neither Settings nor Reader is open ([token_search_bar.rs](crates/biblio-ui/src/file_list/token_search_bar.rs)).
+
+---
+
+## 5. Layout & Screen Blueprints
+
+### Left Navigation Rail ([shell.rs](crates/biblio-ui/src/shell.rs))
+
+- **Dimensions**: Resizable between `180px` and `320px`, defaulting to `240px`.
+- **Top Traffic-Light Clearance**: `pt_10 pb_3 px_4` draggable brand row containing a `32px` (`size_8`) `primary-container` book badge (`theme().primary` icon) beside `Biblio` (`16px` serif) and `MEDIA VAULT` (`10px` `mono_label`).
+- **Groups**:
+  - `COLLECTIONS` (`11px` `mono_label`): Dynamic categories rendered with schema-colored default icons (`ui::schema_color`) when no custom category icon is set. Active state highlights only on `Route::Library` using `sidebar_accent`.
+  - `CURATE` (`11px` `mono_label`): Management routes (`Categories`, `Schemas`, `Tags`, `Authors`, `Cleanup`, `Prompts`). Active state uses `sidebar_accent`.
+- **Footer**: Bordered bottom slot (`p_3 border_t_1`) containing the `Settings` button and right-aligned `⌘,` mono hint.
+
+### Library & Media Grid ([pages/library.rs](crates/biblio-ui/src/pages/library.rs), [file_list/](crates/biblio-ui/src/file_list/))
+
+- **Top Command Bar**: `px_8 py_4`, `theme().background`, bottom hairline, draggable background with `.window_drag(false)` on interactive wrappers:
+  - **Left**: `token_search_bar` (`flex_1 max_w(px(520.0)) min_w(px(220.0))`), displaying a `⌘K` mono pill when empty and `rounded_md` mono filter chips when populated.
+  - **Right**: `Privacy: On` / `Privacy: Off` quick button (`h_9`), `Lucky` (`Outline`, `h_9`), and `Add` (`Default` primary dropdown, `h_9`).
+- **Stage Header**: `px_8 py_6` content container opening with `ui::serif_text("Library")` (`28px/36px -0.25px`) and a `rounded_md` bordered `card` badge containing `ui::mono_label("— {total} volume(s)")`.
+- **Card Grid Metrics**:
+  - `CARD_WIDTH = 180.0`, `CARD_HEIGHT = 280.0`, `GRID_GAP = 24.0`, `GRID_PAD = 4.0`.
+  - Covers use `2:3` aspect ratio inside `rounded_xl` bordered frames (`card` bg), with storage badge anchored bottom-left (`6px`) and uppercase `10px` mono schema badge anchored bottom-right (`6px`).
+  - Card body shows `1` middle-ellipsized title (`text_sm Medium`), authors (`12px` sans in `on-surface-variant`), and progress/tags (`11px` mono in `muted_foreground`).
+- **Privacy Mode Behavior**:
+  - Synchronized across Settings → General and the Library top command bar.
+  - Replaces all file and collection grid items with `file-card-placeholder` / `collection-card-placeholder` skeletons (`EyeOff` icon + neutral bars, zero real metadata or cover art).
+  - Exits active selection mode, disables the `Select` button, and masks collection drill-down breadcrumbs (`"Hidden collection"`).
+
+### Text Reader ([reader/](crates/biblio-ui/src/reader/))
+
+- **Layering**: Opens full-window over the hidden Library so scroll/selection state beneath is preserved cleanly.
+- **Toolbar & Progress Hairline** ([toolbar.rs](crates/biblio-ui/src/reader/toolbar.rs)):
+  - Top `2px` progress hairline (`theme().border.opacity(0.45)` track, `theme().primary` fill) driven live by `Toolbar.progress` (`anchor.paragraph / book.source().len`).
+  - `52px` (`h(px(52.0))`) toolbar with `pl(px(78.0))` macOS traffic-light clearance, `Outline` `Library` back button (`accessibility_label("Back to library")`), `1px` vertical divider, `16px` serif title, mono chapter-scan status, and `Outline` icon tools (`Contents`, `Find in book`, `Reading settings`) whose active panel state switches to `theme().primary` fill with `primary_foreground`.
+- **Reading Viewport & Side Panels** ([viewport.rs](crates/biblio-ui/src/reader/viewport.rs), [viewport/text.rs](crates/biblio-ui/src/reader/viewport/text.rs), [contents.rs](crates/biblio-ui/src/reader/contents.rs)):
+  - `COLUMN_WIDTH = 672.0`, `PAGE_MARGIN = 32.0`.
+  - Contents side panel: `288px` wide; Reading Settings side panel: `320px` wide (both use `theme().card` surface, `border_b` hairline, and `11px` uppercase `ui::mono_label` headers with `+0.9px` tracking).
+  - TOC rows sit inside `px_2` wrappers as `rounded_lg` pills (`120ms` color transition, `theme().primary` active fill, `ui::mono` word counts).
+
+### Settings Modal ([settings/](crates/biblio-ui/src/settings/))
+
+- Centered `768px` max width × `85%` window height `rounded_2xl` modal (`ui::modal`).
+- Left `196px` `theme().card` rail: `Settings` serif title (`20px`), `rounded_lg` section tabs (`primary-container` active state), bottom `Biblio v{version}` mono footer over a `1px` border.
+- Content pane (`px_8 py_6 gap_6`): `ui::segmented` tracks (`theme().secondary`, bordered) with `theme().primary` active pills (`Light`/`Dark`/`System`, `Import Mode`), `44×24` (`h-6 w-11`) `ui::toggle_switch` (`Privacy Mode`), and mono display for storage paths, status counters, and connection metadata.
+
+### Import, Transfers & Secondary Views ([import/](crates/biblio-ui/src/import/), [transfers/](crates/biblio-ui/src/transfers/), [pages/](crates/biblio-ui/src/pages/))
+
+- **Import Dialog**: `768px` `rounded_2xl` modal, `ui::mono_label` counts/summaries, `rounded_lg` segmented tabs (`Review` / `Ready` / `Failed`) with `theme().card` active indicator, `rounded_xl` expandable file cards whose border highlights `theme().primary` when expanded or `theme().destructive.opacity(0.45)` for duplicates, and a `rounded_xl` duplicate warning panel wrapping a `rounded_lg` `theme().background` comparison table with `Existing` / `New` mono headers.
+- **Transfer Panel**: `320px` wide `rounded_xl` `theme().card` panel with `header_button` transitions and `10px–12px` tabular mono speeds, percentages, and completion tallies.
+- **Management Pages**: Standard `ui::page_header` (`px_8 pt_12 pb_5 border_b`, `28px/36px` serif headline + `mono_label` subtitle). Prompts (`pages/prompts.rs`) highlight active prompts cleanly via `theme().primary` border on `theme().card` rather than background opacity washes.
+
+---
+
+## 6. Anti-Drift Guardrails & PR Checklist
+
+1. **Compose `crates/biblio-ui/src/ui/*`**: Reuse `btn`, `field_style`, `segmented`, `select_field`, `select_chip`, `badge`, `card`, `modal`, `page_header`, `mono_label`, and `serif_text` instead of building one-off button or card styles inside feature modules.
+2. **Preserve Window Drag Safety**: `nsh_base::ButtonElement` does not expose `.window_drag(...)`. When placing interactive buttons inside `.window_drag(true)` bars (such as the Reader toolbar or Library command bar), wrap them in `view().window_drag(false)`.
+3. **Respect Protected Test & Accessibility Selectors**: Keep these exact accessible labels/test IDs intact unless updating [crates/biblio-ui/tests/](crates/biblio-ui/tests/) together:
+   - Library command bar: `accessibility_label("Toggle privacy mode")`, button text `"Privacy: On"` / `"Privacy: Off"` (never `"Privacy Mode"`, which collides with Settings modal waits), literal `"Library"` heading, `"— {N} volume"` / `"— {N} volumes"`, `role:button[Select]`, `role:button[Lucky]`, `label:Add to library`.
+   - Grid placeholders: `.test_id("file-card-placeholder")` and `.test_id("collection-card-placeholder")`.
+   - Navigation & Modals: `label:Settings`, `label:Close`.
+   - Reader: `.test_id("reader-toolbar")`, `accessibility_label("Back to library")`, `"Contents"`, `"Find in book"`, `"Reading settings"`.
+4. **Pre-Commit Verification**: Verify new UI changes visually in both **Light (`Day Mode`)** and **Dark (`Obsidian Archive`)** themes, ensure zero compiler warnings in `biblio-ui`, and confirm `cargo test --offline -p biblio-ui --lib` plus relevant integration tests pass.
