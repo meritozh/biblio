@@ -11,6 +11,8 @@ on:
           - developer-id
         default: developer-id
   push:
+    branches:
+      - main
     tags:
       - "v*"
 
