@@ -2,17 +2,94 @@
 //! category, whether Settings is open), `schemaStore`, and the route the
 //! TanStack router held. One store per window, made by the root.
 
-use crate::runtime::{Backend, backend};
-use biblio_core::commands::{
-    Category,
-    category::category_list,
-    schemas::{SchemaDefinition, schema_list},
-    settings::{settings_get, settings_set},
+use crate::runtime::{Backend, backend, run_service};
+use biblio_core::{
+    Library,
+    commands::{
+        Category,
+        category::category_list,
+        schemas::{SchemaDefinition, schema_list},
+        settings::{settings_get, settings_set},
+    },
 };
 use nsh_core::prelude::*;
+use std::{
+    future::Future,
+    sync::{Arc, Mutex},
+};
 
 /// The `app_settings` key for persisting Privacy Mode.
 pub const PRIVACY_MODE_KEY: &str = "privacy_mode";
+
+enum WriterMsg {
+    Flush,
+    Drain(std::sync::mpsc::Sender<()>),
+}
+
+async fn flush_pending<T, F, Fut>(pending: &Mutex<Option<T>>, write_one: &mut F)
+where
+    F: FnMut(T) -> Fut,
+    Fut: Future<Output = ()>,
+{
+    loop {
+        let next = pending.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let Some(value) = next else { break };
+        write_one(value).await;
+    }
+}
+
+/// Single-flight worker that serializes writes and coalesces queued updates to the latest value.
+struct CoalescingWriter<T: Send + 'static> {
+    tx: tokio::sync::mpsc::UnboundedSender<WriterMsg>,
+    pending: Arc<Mutex<Option<T>>>,
+}
+
+impl<T: Send + 'static> CoalescingWriter<T> {
+    fn new<F, Fut>(mut write_one: F) -> Self
+    where
+        F: FnMut(T) -> Fut + Send + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let pending = Arc::new(Mutex::new(None));
+        let worker_pending = Arc::clone(&pending);
+        let _worker = run_service(async move {
+            while let Some(msg) = rx.recv().await {
+                match msg {
+                    WriterMsg::Flush => flush_pending(&worker_pending, &mut write_one).await,
+                    WriterMsg::Drain(reply) => {
+                        flush_pending(&worker_pending, &mut write_one).await;
+                        drop(write_one);
+                        let _ = reply.send(());
+                        return;
+                    }
+                }
+            }
+        });
+        Self { tx, pending }
+    }
+
+    fn push(&self, value: T) {
+        let was_empty = {
+            let mut guard = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+            let was_empty = guard.is_none();
+            *guard = Some(value);
+            was_empty
+        };
+        if was_empty {
+            let _ = self.tx.send(WriterMsg::Flush);
+        }
+    }
+}
+
+impl<T: Send + 'static> Drop for CoalescingWriter<T> {
+    fn drop(&mut self) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        if self.tx.send(WriterMsg::Drain(tx)).is_ok() {
+            let _ = rx.recv();
+        }
+    }
+}
 
 /// The pages of the sidebar (v0.10.0's routes).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -46,6 +123,7 @@ pub struct AppState {
     /// Whether `privacy_mode` has loaded once from settings.
     pub privacy_mode_loaded: Signal<bool>,
     privacy_mode_version: Signal<u64>,
+    privacy_mode_writer: Stored<CoalescingWriter<(Library, bool)>>,
     owner: Owner,
     backend: Backend,
 }
@@ -65,6 +143,16 @@ impl AppState {
             privacy_mode: signal(false),
             privacy_mode_loaded: signal(false),
             privacy_mode_version: signal(0),
+            privacy_mode_writer: stored(CoalescingWriter::new(
+                |(lib, enabled): (Library, bool)| async move {
+                    let value = if enabled { "true" } else { "false" };
+                    if let Err(error) =
+                        settings_set(lib, PRIVACY_MODE_KEY.into(), value.into()).await
+                    {
+                        log::error!("settings_set({PRIVACY_MODE_KEY}) failed: {error}");
+                    }
+                },
+            )),
             owner: Owner::current(),
             backend: backend(),
         }
@@ -99,14 +187,9 @@ impl AppState {
             self.privacy_mode.set(enabled);
             self.privacy_mode_loaded.set(true);
         });
-        let value = if enabled { "true" } else { "false" };
-        self.owner.run(|| {
-            self.backend.run(
-                move |lib| settings_set(lib, PRIVACY_MODE_KEY.into(), value.into()),
-                |()| {},
-                |error| log::error!("settings_set({PRIVACY_MODE_KEY}) failed: {error}"),
-            );
-        });
+        let lib = self.backend.library();
+        self.privacy_mode_writer
+            .with(|writer| writer.push((lib, enabled)));
     }
 
     /// `loadCategories`: reloads the list and snaps the selection to a
@@ -175,4 +258,90 @@ impl AppState {
 /// The window's store. Read it while building a view.
 pub fn app() -> AppState {
     use_context::<AppState>().expect("the shell provides the app state")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::CoalescingWriter;
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    #[test]
+    fn coalescing_writer_serializes_and_coalesces_to_latest_value() {
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let max_in_flight = Arc::new(AtomicUsize::new(0));
+        let written = Arc::new(Mutex::new(Vec::<bool>::new()));
+        let (first_started_tx, first_started_rx) = std::sync::mpsc::channel();
+        let first_started = Arc::new(Mutex::new(Some(first_started_tx)));
+        let gate = Arc::new(tokio::sync::Notify::new());
+
+        let in_flight_w = Arc::clone(&in_flight);
+        let max_in_flight_w = Arc::clone(&max_in_flight);
+        let written_w = Arc::clone(&written);
+        let gate_w = Arc::clone(&gate);
+        let mut call_count = 0usize;
+
+        let writer = CoalescingWriter::new(move |value: bool| {
+            call_count += 1;
+            let run = call_count;
+            let in_flight = Arc::clone(&in_flight_w);
+            let max_in_flight = Arc::clone(&max_in_flight_w);
+            let written = Arc::clone(&written_w);
+            let first_started = Arc::clone(&first_started);
+            let gate = Arc::clone(&gate_w);
+            async move {
+                let active = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                max_in_flight.fetch_max(active, Ordering::SeqCst);
+                if run == 1 {
+                    if let Some(tx) = first_started.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                    gate.notified().await;
+                }
+                written.lock().unwrap().push(value);
+                in_flight.fetch_sub(1, Ordering::SeqCst);
+            }
+        });
+
+        writer.push(false);
+        first_started_rx.recv().expect("first write should start");
+
+        // Rapid toggles while the first write is still in flight coalesce to the newest choice.
+        writer.push(true);
+        writer.push(false);
+        writer.push(true);
+        assert_eq!(in_flight.load(Ordering::SeqCst), 1);
+
+        gate.notify_one();
+        drop(writer);
+
+        assert_eq!(max_in_flight.load(Ordering::SeqCst), 1);
+        assert_eq!(*written.lock().unwrap(), vec![false, true]);
+    }
+
+    #[test]
+    fn coalescing_writer_handles_sequential_bursts_after_idle() {
+        let written = Arc::new(Mutex::new(Vec::<bool>::new()));
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let written_w = Arc::clone(&written);
+
+        let writer = CoalescingWriter::new(move |value: bool| {
+            let written = Arc::clone(&written_w);
+            let done_tx = done_tx.clone();
+            async move {
+                written.lock().unwrap().push(value);
+                let _ = done_tx.send(());
+            }
+        });
+
+        writer.push(true);
+        done_rx.recv().expect("first write should finish");
+        writer.push(false);
+        done_rx.recv().expect("second write should finish");
+        drop(writer);
+
+        assert_eq!(*written.lock().unwrap(), vec![true, false]);
+    }
 }
