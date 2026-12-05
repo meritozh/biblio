@@ -92,13 +92,19 @@ fn sidebar() -> impl IntoElement {
         .role(AccessibilityRole::Navigation)
         .label("Category navigation")
         .child(
-            // Room for the traffic lights; drags the window.
+            // 52px traffic-light clearance band; aligns with the Library command bar.
+            view()
+                .h(px(ui::TITLE_BAR_HEIGHT))
+                .flex_shrink_0()
+                .window_drag(true),
+        )
+        .child(
+            // Brand masthead directly below the 52px chrome band.
             view()
                 .flex_row()
                 .items_center()
                 .gap_2p5()
-                .pt_10()
-                .pb_3()
+                .py_3()
                 .px_4()
                 .window_drag(true)
                 .child(

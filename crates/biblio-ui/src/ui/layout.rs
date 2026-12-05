@@ -5,10 +5,19 @@ use super::{Icon, icon, icon_sized, mono_label, serif_italic, serif_text};
 use nsh_base::theme;
 use nsh_core::prelude::*;
 
+/// Unified top chrome band height across the window, sidebar clearance,
+/// Library command bar, and Text Reader toolbar.
+pub const TITLE_BAR_HEIGHT: f32 = 52.0;
+
+/// macOS window control origin `(x, y)` inside the `52pt` title bar:
+/// `x = 16pt` aligns with the sidebar's `px_4` (`16px`) content gutter;
+/// `y = 18pt` centers a `16pt` button vertically inside `52pt`.
+pub const TRAFFIC_LIGHT_OFFSET: (f32, f32) = (16.0, 18.0);
+
 /// v0.10.0's `PageHeader`: an icon and a serif headline (`headline-lg`:
 /// 28px/36px -0.25px) with a monospace hint, controls at the right,
-/// `px-8 pt-12 pb-5 border-b`. The band drags the window, as the Tauri
-/// overlay title bar did.
+/// `px-8 pb-5 border-b` with `52px` top clearance (`TITLE_BAR_HEIGHT`). The band
+/// drags the window, as the Tauri overlay title bar did.
 pub fn page_header(
     glyph: Icon,
     title: impl IntoReactive<SharedString>,
@@ -20,7 +29,7 @@ pub fn page_header(
         .items_end()
         .justify_between()
         .px_8()
-        .pt_12()
+        .pt(px(TITLE_BAR_HEIGHT))
         .pb_5()
         .border_b_1()
         .border_color(move || theme().border)

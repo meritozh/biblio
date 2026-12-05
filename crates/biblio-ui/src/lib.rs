@@ -71,10 +71,15 @@ pub fn App() -> impl IntoElement {
         }
         async {}
     });
-    // The Tauri window's overlay title bar: the app draws up to the top
-    // edge and the traffic lights sit over the sidebar.
+    // Unified 52pt hidden title bar: the app draws up to the top edge, and
+    // macOS traffic lights sit at (16, 18) inside the 52pt band.
     let mut bar = TitleBarOptions::default();
     bar.style = TitleBarStyle::Hidden;
+    bar.height = Some(px(ui::TITLE_BAR_HEIGHT));
+    bar.controls_offset = Some(Point::new(
+        px(ui::TRAFFIC_LIGHT_OFFSET.0),
+        px(ui::TRAFFIC_LIGHT_OFFSET.1),
+    ));
     let mut attributes = WindowAttributes::default();
     attributes.title = Some("Biblio".to_owned());
     attributes.title_bar = Some(bar);

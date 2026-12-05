@@ -109,10 +109,12 @@ Use `nsh_core`'s exact radius scale consistently across every surface and contro
 
 ## 5. Layout & Screen Blueprints
 
+Every top-level surface shares a unified **`52px`** (`ui::TITLE_BAR_HEIGHT`) top chrome band with macOS traffic lights placed at `(16, 18)` (`ui::TRAFFIC_LIGHT_OFFSET`).
+
 ### Left Navigation Rail ([shell.rs](crates/biblio-ui/src/shell.rs))
 
 - **Dimensions**: Resizable between `180px` and `320px`, defaulting to `240px`.
-- **Top Traffic-Light Clearance**: `pt_10 pb_3 px_4` draggable brand row containing a `32px` (`size_8`) `primary-container` book badge (`theme().primary` icon) beside `Biblio` (`16px` serif) and `MEDIA VAULT` (`10px` `mono_label`).
+- **Top Traffic-Light Clearance**: Dedicated `52px` draggable clearance band (`ui::TITLE_BAR_HEIGHT`, no bottom divider) aligning with the Library top command bar, followed below by the `py_3 px_4` draggable brand row containing a `32px` (`size_8`) `primary-container` book badge (`theme().primary` icon) beside `Biblio` (`16px` serif) and `MEDIA VAULT` (`10px` `mono_label`).
 - **Groups**:
   - `COLLECTIONS` (`11px` `mono_label`): Dynamic categories rendered with schema-colored default icons (`ui::schema_color`) when no custom category icon is set. Active state highlights only on `Route::Library` using `sidebar_accent`.
   - `CURATE` (`11px` `mono_label`): Management routes (`Categories`, `Schemas`, `Tags`, `Authors`, `Cleanup`, `Prompts`). Active state uses `sidebar_accent`.
@@ -120,7 +122,7 @@ Use `nsh_core`'s exact radius scale consistently across every surface and contro
 
 ### Library & Media Grid ([pages/library.rs](crates/biblio-ui/src/pages/library.rs), [file_list/](crates/biblio-ui/src/file_list/))
 
-- **Top Command Bar**: `px_8 py_4`, `theme().background`, bottom hairline, draggable background with `.window_drag(false)` on interactive wrappers:
+- **Top Command Bar**: `min_h(52px)`, `py_2`, `pl_8` and reactive `pr(32px + title_bar().right)`, `theme().background`, bottom hairline, draggable background with `.window_drag(false)` on interactive wrappers:
   - **Left**: `token_search_bar` (`flex_1 max_w(px(520.0)) min_w(px(220.0))`), displaying a `⌘K` mono pill when empty and `rounded_md` mono filter chips when populated.
   - **Right**: `Privacy: On` / `Privacy: Off` quick button (`h_9`), `Lucky` (`Outline`, `h_9`), and `Add` (`Default` primary dropdown, `h_9`).
 - **Stage Header**: `px_8 py_6` content container opening with `ui::serif_text("Library")` (`28px/36px -0.25px`) and a `rounded_md` bordered `card` badge containing `ui::mono_label("— {total} volume(s)")`.
@@ -137,8 +139,8 @@ Use `nsh_core`'s exact radius scale consistently across every surface and contro
 
 - **Layering**: Opens full-window over the hidden Library so scroll/selection state beneath is preserved cleanly.
 - **Toolbar & Progress Hairline** ([toolbar.rs](crates/biblio-ui/src/reader/toolbar.rs)):
-  - Top `2px` progress hairline (`theme().border.opacity(0.45)` track, `theme().primary` fill) driven live by `Toolbar.progress` (`anchor.paragraph / book.source().len`).
-  - `52px` (`h(px(52.0))`) toolbar with `pl(px(78.0))` macOS traffic-light clearance, `Outline` `Library` back button (`accessibility_label("Back to library")`), `1px` vertical divider, `16px` serif title, mono chapter-scan status, and `Outline` icon tools (`Contents`, `Find in book`, `Reading settings`) whose active panel state switches to `theme().primary` fill with `primary_foreground`.
+  - `52px` (`h(px(ui::TITLE_BAR_HEIGHT))`) `nsh_base::title_bar()` toolbar with dynamic window-control insets plus inner horizontal padding (`8px` beside active controls or `16px` when hidden), `Outline` `Library` back button (`accessibility_label("Back to library")`), `1px` vertical divider, `16px` serif title, mono chapter-scan status, and `Outline` icon tools (`Contents`, `Find in book`, `Reading settings`) whose active panel state switches to `theme().primary` fill with `primary_foreground`.
+  - Bottom `2px` progress hairline (`theme().border.opacity(0.55)` track, `theme().primary` fill) along the toolbar bottom edge driven live by `Toolbar.progress` (`anchor.paragraph / book.source().len`).
 - **Reading Viewport & Side Panels** ([viewport.rs](crates/biblio-ui/src/reader/viewport.rs), [viewport/text.rs](crates/biblio-ui/src/reader/viewport/text.rs), [contents.rs](crates/biblio-ui/src/reader/contents.rs)):
   - `COLUMN_WIDTH = 672.0`, `PAGE_MARGIN = 32.0`.
   - Contents side panel: `288px` wide; Reading Settings side panel: `320px` wide (both use `theme().card` surface, `border_b` hairline, and `11px` uppercase `ui::mono_label` headers with `+0.9px` tracking).
@@ -154,7 +156,7 @@ Use `nsh_core`'s exact radius scale consistently across every surface and contro
 
 - **Import Dialog**: `768px` `rounded_2xl` modal, `ui::mono_label` counts/summaries, `rounded_lg` segmented tabs (`Review` / `Ready` / `Failed`) with `theme().card` active indicator, `rounded_xl` expandable file cards whose border highlights `theme().primary` when expanded or `theme().destructive.opacity(0.45)` for duplicates, and a `rounded_xl` duplicate warning panel wrapping a `rounded_lg` `theme().background` comparison table with `Existing` / `New` mono headers.
 - **Transfer Panel**: `320px` wide `rounded_xl` `theme().card` panel with `header_button` transitions and `10px–12px` tabular mono speeds, percentages, and completion tallies.
-- **Management Pages**: Standard `ui::page_header` (`px_8 pt_12 pb_5 border_b`, `28px/36px` serif headline + `mono_label` subtitle). Prompts (`pages/prompts.rs`) highlight active prompts cleanly via `theme().primary` border on `theme().card` rather than background opacity washes.
+- **Management Pages**: Standard `ui::page_header` (`px_8 pb_5 border_b` with `52px` `ui::TITLE_BAR_HEIGHT` top clearance, `28px/36px` serif headline + `mono_label` subtitle). Prompts (`pages/prompts.rs`) highlight active prompts cleanly via `theme().primary` border on `theme().card` rather than background opacity washes.
 
 ---
 

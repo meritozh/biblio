@@ -348,14 +348,17 @@ pub fn page() -> AnyElement {
                 .flex_1()
                 .relative()
                 .child(
-                    // Top Command Bar: token search on the left, quick actions on the right.
+                    // Top Command Bar: aligned to the 52px top chrome band, token search on
+                    // the left, quick actions on the right.
                     view()
                         .flex_row()
                         .items_center()
                         .justify_between()
                         .gap_4()
-                        .px_8()
-                        .py_4()
+                        .min_h(px(ui::TITLE_BAR_HEIGHT))
+                        .pl_8()
+                        .pr(move || px(32.0 + nsh_core::element::desktop::title_bar().right.0))
+                        .py_2()
                         .border_b_1()
                         .border_color(move || theme().border)
                         .bg(move || theme().background)

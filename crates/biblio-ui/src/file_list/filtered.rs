@@ -228,7 +228,7 @@ pub fn filtered_file_list(props: FilteredFileListProps) -> AnyElement {
                 .items_end()
                 .justify_between()
                 .px_8()
-                .pt_12()
+                .pt(px(ui::TITLE_BAR_HEIGHT))
                 .pb_5()
                 .border_b_1()
                 .border_color(move || theme().border)
