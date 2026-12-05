@@ -42,91 +42,109 @@ impl Toolbar {
             .flex_col()
             .flex_shrink_0()
             .bg(move || theme().background)
-            .border_b_1()
-            .border_color(move || theme().border)
             .child(
-                // Minimalist 2px reading progress hairline at the top edge.
+                nsh_base::title_bar()
+                    .h(px(ui::TITLE_BAR_HEIGHT))
+                    .w_full()
+                    .child(
+                        view()
+                            .flex_1()
+                            .h_full()
+                            .flex_row()
+                            .items_center()
+                            .gap_3()
+                            // Extra breathing room inside TitleBar's dynamic window-control
+                            // insets (or full 16px edge padding when controls are hidden).
+                            .pl(move || {
+                                if nsh_core::element::desktop::title_bar().left.0 > 0.0 {
+                                    px(8.0)
+                                } else {
+                                    px(16.0)
+                                }
+                            })
+                            .pr(move || {
+                                if nsh_core::element::desktop::title_bar().right.0 > 0.0 {
+                                    px(8.0)
+                                } else {
+                                    px(16.0)
+                                }
+                            })
+                            .child(
+                                view().window_drag(false).child(
+                                    btn(Variant::Outline, BtnSize::Sm)
+                                        .h_8()
+                                        .rounded_lg()
+                                        .gap_1p5()
+                                        .accessibility_label("Back to library")
+                                        .on_press(move || nav.back())
+                                        .child(icon(Icon::ArrowLeft))
+                                        .child(when(
+                                            move || !compact(),
+                                            move || btn_label("Library", BtnSize::Sm),
+                                        )),
+                                ),
+                            )
+                            .child(view().w(px(1.0)).h_4().bg(move || theme().border))
+                            .child(
+                                ui::serif_text(title)
+                                    .text_size(px(16.0))
+                                    .line_height(px(22.0))
+                                    .number_of_lines(1)
+                                    .min_w(px(0.0))
+                                    .flex_1()
+                                    .role(AccessibilityRole::Header),
+                            )
+                            .child(when(
+                                move || self.ready.get(),
+                                move || {
+                                    view()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .window_drag(false)
+                                        .child(when(
+                                            move || !compact(),
+                                            move || {
+                                                ui::mono_label(move || {
+                                                    SharedString::from(self.status.get())
+                                                })
+                                                .text_color(move || theme().muted_foreground)
+                                                .max_w(px(180.0))
+                                                .number_of_lines(1)
+                                                .mr_2()
+                                            },
+                                        ))
+                                        .child(toggle_tool(
+                                            "Contents",
+                                            Icon::List,
+                                            move || self.contents.get(),
+                                            move || toggle(self.contents, self.settings),
+                                        ))
+                                        .child(tool("Find in book", Icon::Search, move || {
+                                            nav.find.update(|n| *n += 1)
+                                        }))
+                                        .child(toggle_tool(
+                                            "Reading settings",
+                                            Icon::Type,
+                                            move || self.settings.get(),
+                                            move || toggle(self.settings, self.contents),
+                                        ))
+                                },
+                            )),
+                    ),
+            )
+            .child(
+                // Minimalist 2px reading progress hairline along the toolbar bottom edge.
                 view()
                     .h(px(2.0))
                     .w_full()
-                    .bg(move || theme().border.opacity(0.45))
+                    .bg(move || theme().border.opacity(0.55))
                     .child(
                         view()
                             .h_full()
                             .w(move || percentage(self.progress.get().clamp(0.0, 1.0)))
                             .bg(move || theme().primary),
                     ),
-            )
-            .child(
-                view()
-                    .flex_row()
-                    .items_center()
-                    .gap_3()
-                    .h(px(52.0))
-                    // Room for the traffic lights over the hidden title bar.
-                    .pl(px(78.0))
-                    .pr_4()
-                    .window_drag(true)
-                    .child(
-                        view().window_drag(false).child(
-                            btn(Variant::Outline, BtnSize::Sm)
-                                .h_8()
-                                .rounded_lg()
-                                .gap_1p5()
-                                .accessibility_label("Back to library")
-                                .on_press(move || nav.back())
-                                .child(icon(Icon::ArrowLeft))
-                                .child(when(
-                                    move || !compact(),
-                                    move || btn_label("Library", BtnSize::Sm),
-                                )),
-                        ),
-                    )
-                    .child(view().w(px(1.0)).h_4().bg(move || theme().border))
-                    .child(
-                        ui::serif_text(title)
-                            .text_size(px(16.0))
-                            .line_height(px(22.0))
-                            .number_of_lines(1)
-                            .min_w(px(0.0))
-                            .flex_1()
-                            .role(AccessibilityRole::Header),
-                    )
-                    .child(when(
-                        move || self.ready.get(),
-                        move || {
-                            view()
-                                .flex_row()
-                                .items_center()
-                                .gap_1p5()
-                                .window_drag(false)
-                                .child(when(
-                                    move || !compact(),
-                                    move || {
-                                        ui::mono_label(move || SharedString::from(self.status.get()))
-                                            .text_color(move || theme().muted_foreground)
-                                            .max_w(px(180.0))
-                                            .number_of_lines(1)
-                                            .mr_2()
-                                    },
-                                ))
-                                .child(toggle_tool(
-                                    "Contents",
-                                    Icon::List,
-                                    move || self.contents.get(),
-                                    move || toggle(self.contents, self.settings),
-                                ))
-                                .child(tool("Find in book", Icon::Search, move || {
-                                    nav.find.update(|n| *n += 1)
-                                }))
-                                .child(toggle_tool(
-                                    "Reading settings",
-                                    Icon::Type,
-                                    move || self.settings.get(),
-                                    move || toggle(self.settings, self.contents),
-                                ))
-                        },
-                    )),
             )
     }
 }
