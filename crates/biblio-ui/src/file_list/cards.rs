@@ -2,12 +2,15 @@
 //! `CollectionCard`, `CardField`, `CardStatus`, `FavoriteToggleButton`,
 //! `constants`), `NovelCover.tsx` and `MiddleEllipsis.tsx`.
 
-use super::{Callback, Reader, context_menu::file_context_menu};
+use super::{
+    Callback, Reader,
+    context_menu::{TriggerStyle, file_context_menu_with_style},
+};
 use crate::{
     model::{
         FileEntry,
         category_schema::{CardFieldKey, schema_for_category_id},
-        color_hash::{gradient_from_seed, tag_seed},
+        color_hash::{accent_token_from_seed, tag_seed},
         file_store::{FileStore, file_store},
     },
     runtime::{Backend, backend},
@@ -23,7 +26,9 @@ use nsh_core::{EllipsizeMode, prelude::*};
 /// `CARD_WIDTH`.
 pub const CARD_WIDTH: f32 = 180.0;
 /// `CARD_HEIGHT`.
-pub const CARD_HEIGHT: f32 = 280.0;
+pub const CARD_HEIGHT: f32 = 312.0;
+/// Inner horizontal/vertical card padding (`.p_2()`), shared with `content.rs`.
+pub(crate) const CARD_PAD: f32 = 8.0;
 
 /// `MiddleEllipsis`: one line of title text cut in the middle, the whole
 /// text as its hint.
@@ -136,7 +141,7 @@ fn card_placeholder(stacked: bool) -> View {
                     view()
                         .flex_shrink_0()
                         .h(px(12.0))
-                        .w(px(124.0))
+                        .w(relative(0.75))
                         .rounded_md()
                         .bg(move || theme().muted_foreground.opacity(0.2)),
                 )
@@ -144,7 +149,7 @@ fn card_placeholder(stacked: bool) -> View {
                     view()
                         .flex_shrink_0()
                         .h(px(10.0))
-                        .w(px(76.0))
+                        .w(relative(0.46))
                         .rounded_md()
                         .bg(move || theme().muted_foreground.opacity(0.12)),
                 ),
@@ -237,15 +242,15 @@ fn file_card_content(props: FileCardProps) -> View {
                 .items_center()
                 .justify_center()
                 .child(
-                    when(is_novel, move || novel_cover_of(file))
-                        .otherwise(move || comic_cover(backend, move || id.get())),
+                    when(is_novel, move || novel_cover_of(file, true))
+                        .otherwise(move || artwork_cover(backend, move || id.get(), true)),
                 )
                 .child(
                     view()
                         .absolute()
-                        .bottom(px(6.0))
-                        .left(px(6.0))
-                        .child(card_status(
+                        .bottom(px(7.0))
+                        .left(px(10.0))
+                        .child(card_status_styled(
                             move || file.with(|f| f.as_ref().and_then(|f| f.storage_kind.clone())),
                             is_uploading,
                             move || {
@@ -255,6 +260,7 @@ fn file_card_content(props: FileCardProps) -> View {
                                     })
                                 })
                             },
+                            || true,
                         )),
                 )
                 .child(when(
@@ -262,18 +268,17 @@ fn file_card_content(props: FileCardProps) -> View {
                     move || {
                         view()
                             .absolute()
-                            .bottom(px(6.0))
-                            .right(px(6.0))
-                            .px(px(6.0))
-                            .py(px(2.0))
-                            .rounded_md()
-                            .border_1()
-                            .border_color(move || theme().border)
-                            .bg(move || theme().background.opacity(0.9))
+                            .bottom(px(7.0))
+                            .right(px(10.0))
+                            .h(px(20.0))
+                            .items_center()
+                            .justify_center()
                             .child(
                                 ui::mono_label(move || slug.with(|s| s.to_ascii_uppercase()))
                                     .text_size(px(10.0))
-                                    .text_color(move || slug.with(|s| ui::schema_color(s))),
+                                    .text_color(move || {
+                                        slug.with(|s| ui::schema_color(s)).opacity(0.88)
+                                    }),
                             )
                     },
                 )),
@@ -300,23 +305,40 @@ fn file_card_content(props: FileCardProps) -> View {
         );
 
     let menu = match (on_edit, on_delete) {
-        (Some(on_edit), Some(on_delete)) => Some(
+        (Some(on_edit), Some(on_delete)) => Some({
+            let on_edit_novel = on_edit.clone();
+            let on_delete_novel = on_delete.clone();
+            let remote_novel = remote_enabled.clone();
             view()
                 .absolute()
-                .top_2()
-                .right_2()
+                .top(move || px(if is_novel.get() { 23.0 } else { 16.0 }))
+                .right(move || px(if is_novel.get() { 23.0 } else { 16.0 }))
                 .z_index(10)
                 .opacity(0.0)
                 .group_hover(|s| s.opacity(1.0))
                 .focus_within(|s| s.opacity(1.0))
                 .style_when(selection_mode, |s| s.hidden())
-                .child(file_context_menu(
-                    std::rc::Rc::new(move || file.get()),
-                    on_edit,
-                    on_delete,
-                    remote_enabled,
-                )),
-        ),
+                .child(
+                    when(is_novel, move || {
+                        file_context_menu_with_style(
+                            std::rc::Rc::new(move || file.get()),
+                            on_edit_novel.clone(),
+                            on_delete_novel.clone(),
+                            remote_novel.clone(),
+                            TriggerStyle::EditorialGhost,
+                        )
+                    })
+                    .otherwise(move || {
+                        file_context_menu_with_style(
+                            std::rc::Rc::new(move || file.get()),
+                            on_edit.clone(),
+                            on_delete.clone(),
+                            remote_enabled.clone(),
+                            TriggerStyle::ArtworkOverlay,
+                        )
+                    }),
+                )
+        }),
         _ => None,
     };
 
@@ -328,42 +350,57 @@ fn file_card_content(props: FileCardProps) -> View {
         .child(main)
         .child(when(selection_mode, move || {
             let toggle = on_toggle_select.clone();
-            view()
-                .absolute()
-                .top_2()
-                .left_2()
-                .z_index(10)
-                .size_6()
-                .items_center()
-                .justify_center()
-                .rounded_md()
-                .border_1()
-                .border_color(move || theme().border.opacity(0.6))
-                .bg(move || theme().background.opacity(0.9))
-                .transition_colors()
-                .duration(120.0)
-                .ease_out()
-                .shadow_sm()
-                .child(
-                    ui::check_box(move || !blocked.get() && is_selected.get())
-                        .disabled(blocked)
-                        .accessibility_label(move || -> Option<SharedString> {
-                            Some(format!("Select {}", name()).into())
-                        })
-                        .on_change(move |_: &bool| {
-                            if !blocked.get_untracked()
-                                && let Some(id) = id.get_untracked()
-                            {
-                                toggle(id);
-                            }
-                        }),
-                )
+            let make_checkbox = move || {
+                let toggle = toggle.clone();
+                ui::check_box(move || !blocked.get() && is_selected.get())
+                    .disabled(blocked)
+                    .accessibility_label(move || -> Option<SharedString> {
+                        Some(format!("Select {}", name()).into())
+                    })
+                    .on_change(move |_: &bool| {
+                        if !blocked.get_untracked()
+                            && let Some(id) = id.get_untracked()
+                        {
+                            toggle(id);
+                        }
+                    })
+            };
+            let make_checkbox_novel = make_checkbox.clone();
+            when(is_novel, move || {
+                view()
+                    .absolute()
+                    .top(px(23.0))
+                    .left(px(23.0))
+                    .z_index(10)
+                    .size(px(22.0))
+                    .items_center()
+                    .justify_center()
+                    .child(make_checkbox_novel())
+            })
+            .otherwise(move || {
+                view()
+                    .absolute()
+                    .top(px(16.0))
+                    .left(px(16.0))
+                    .z_index(10)
+                    .size(px(22.0))
+                    .items_center()
+                    .justify_center()
+                    .rounded_sm()
+                    .border_1()
+                    .border_color(move || token("cover-overlay-border"))
+                    .bg(move || token("cover-overlay-bg"))
+                    .transition_colors()
+                    .duration(120.0)
+                    .ease_out()
+                    .child(make_checkbox())
+            })
         }))
         .child(
             view()
                 .absolute()
-                .top(px(14.0))
-                .left(px(14.0))
+                .top(move || px(if is_novel.get() { 23.0 } else { 16.0 }))
+                .left(move || px(if is_novel.get() { 23.0 } else { 16.0 }))
                 .z_index(10)
                 .opacity(0.0)
                 .group_hover(|s| s.opacity(1.0))
@@ -373,7 +410,7 @@ fn file_card_content(props: FileCardProps) -> View {
                     |s| s.opacity(1.0),
                 )
                 .style_when(selection_mode, |s| s.hidden())
-                .child(favorite_toggle(files, backend, file)),
+                .child(favorite_toggle(files, backend, file, is_novel)),
         )
         .child(menu)
 }
@@ -441,22 +478,32 @@ pub fn card_status(
     is_uploading: Reader<bool>,
     has_local_cache: impl Fn() -> bool + 'static,
 ) -> impl IntoElement {
+    card_status_styled(storage_kind, is_uploading, has_local_cache, || false)
+}
+
+fn card_status_styled(
+    storage_kind: impl Fn() -> Option<String> + 'static,
+    is_uploading: Reader<bool>,
+    has_local_cache: impl Fn() -> bool + 'static,
+    flat: impl Fn() -> bool + 'static,
+) -> impl IntoElement {
     #[derive(Clone, Copy, PartialEq)]
     enum Shown {
         Uploading,
         Remote(bool),
         Local,
     }
-    let shown = computed(move || {
-        if is_uploading() {
+    let state = computed(move || {
+        let shown = if is_uploading() {
             Shown::Uploading
         } else if storage_kind().as_deref() == Some("remote") {
             Shown::Remote(has_local_cache())
         } else {
             Shown::Local
-        }
+        };
+        (shown, flat())
     });
-    let badge = || {
+    let floating_badge = || {
         view()
             .relative()
             .size_6()
@@ -468,48 +515,74 @@ pub fn card_status(
             .bg(move || theme().background.opacity(0.9))
             .shadow_sm()
     };
+    let flat_badge = || {
+        view()
+            .relative()
+            .size(px(20.0))
+            .items_center()
+            .justify_center()
+    };
     dynamic(move || {
-        let shown = shown.get();
-        untracked(move || match shown {
-            Shown::Uploading => badge()
-                .label("Uploading")
-                .tooltip(ui::hint("Uploading…"))
-                .child(
-                    spinner()
-                        .size(px(14.0))
-                        .text_color(move || token("warning")),
-                )
-                .into_element(),
-            Shown::Remote(cached) => {
-                let title = if cached {
-                    "Synced to cloud · cached locally"
-                } else {
-                    "Synced to cloud"
-                };
-                badge()
-                    .label(title)
-                    .tooltip(ui::hint(title))
-                    .child(icon_sized(Icon::Cloud, 14.0).text_color(move || theme().primary))
-                    .child(cached.then(|| {
-                        view()
-                            .absolute()
-                            .bottom(px(-2.0))
-                            .right(px(-2.0))
-                            .size_2()
-                            .rounded_full()
-                            .border_1()
-                            .border_color(move || theme().background)
-                            .bg(move || token("success"))
+        let (shown, is_flat) = state.get();
+        untracked(move || {
+            let icon_size = if is_flat { 13.0 } else { 14.0 };
+            let box_el = if is_flat {
+                flat_badge()
+            } else {
+                floating_badge()
+            };
+            match shown {
+                Shown::Uploading => box_el
+                    .label("Uploading")
+                    .tooltip(ui::hint("Uploading…"))
+                    .child(
+                        spinner()
+                            .size(px(icon_size))
+                            .text_color(move || token("warning")),
+                    )
+                    .into_element(),
+                Shown::Remote(cached) => {
+                    let title = if cached {
+                        "Synced to cloud · cached locally"
+                    } else {
+                        "Synced to cloud"
+                    };
+                    box_el
+                        .label(title)
+                        .tooltip(ui::hint(title))
+                        .child(icon_sized(Icon::Cloud, icon_size).text_color(move || theme().primary))
+                        .child(cached.then(|| {
+                            let dot = view()
+                                .absolute()
+                                .rounded_full()
+                                .border_1()
+                                .bg(move || token("success"));
+                            if is_flat {
+                                dot.bottom(px(1.0))
+                                    .right(px(1.0))
+                                    .size(px(7.0))
+                                    .border_color(move || token("novel-cover-bottom"))
+                            } else {
+                                dot.bottom(px(-2.0))
+                                    .right(px(-2.0))
+                                    .size_2()
+                                    .border_color(move || theme().background)
+                            }
+                        }))
+                        .into_element()
+                }
+                Shown::Local => box_el
+                    .label("Local only")
+                    .tooltip(ui::hint("Local only"))
+                    .child(icon_sized(Icon::HardDrive, icon_size).text_color(move || {
+                        if is_flat {
+                            theme().muted_foreground.opacity(0.8)
+                        } else {
+                            theme().muted_foreground
+                        }
                     }))
-                    .into_element()
+                    .into_element(),
             }
-            Shown::Local => badge()
-                .label("Local only")
-                .tooltip(ui::hint("Local only"))
-                .child(
-                    icon_sized(Icon::HardDrive, 14.0).text_color(move || theme().muted_foreground),
-                )
-                .into_element(),
         })
     })
 }
@@ -520,6 +593,7 @@ fn favorite_toggle(
     files: FileStore,
     backend: Backend,
     file: Memo<Option<FileEntry>>,
+    is_novel: Memo<bool>,
 ) -> impl IntoElement {
     // The id being saved, so a recycled cell shows its own row's state.
     let saving = signal(None::<i64>);
@@ -535,74 +609,100 @@ fn favorite_toggle(
             "Add to favorites"
         }
     };
+    let wire_button = move |btn_el: nsh_base::ButtonElement| {
+        btn_el
+            .transition_colors()
+            .duration(120.0)
+            .ease_out()
+            .focus_visible(|s| s.outline(px(2.0)).outline_color(move || theme().ring))
+            .disabled_style(|s| s.opacity(0.7))
+            .disabled(is_saving)
+            .accessibility_label(move || -> Option<SharedString> {
+                let name = file.with(|f| {
+                    f.as_ref()
+                        .map(|f| f.display_name.clone())
+                        .unwrap_or_default()
+                });
+                Some(format!("{}: {name}", label()).into())
+            })
+            .selected(is_favorite)
+            .on_press(move || {
+                let Some(f) = file.get_untracked() else {
+                    return;
+                };
+                if saving.get_untracked().is_some() {
+                    return;
+                }
+                let (id, next) = (f.id, !f.is_favorite);
+                saving.set(Some(id));
+                backend.run(
+                    move |lib| file_set_favorite(lib, id, next),
+                    move |_| {
+                        files.patch_file(id, |f| f.is_favorite = next);
+                        let _ = saving.try_set(None);
+                    },
+                    move |error| {
+                        log::error!("Failed to update favorite: {error}");
+                        ui::alert(format!("Failed to update favorite: {error}"));
+                        let _ = saving.try_set(None);
+                    },
+                );
+            })
+            .child(dynamic(move || {
+                let busy = is_saving();
+                let filled = is_favorite();
+                untracked(move || {
+                    if busy {
+                        spinner().size(px(14.0)).into_element()
+                    } else {
+                        star(filled).into_element()
+                    }
+                })
+            }))
+    };
+    let wire_novel = wire_button.clone();
     view()
         .tooltip(ui::hint(move || SharedString::from(label())))
         .child(
-            button()
-                .size_6()
-                .items_center()
-                .justify_center()
-                .rounded_md()
-                .border_1()
-                .border_color(move || theme().border.opacity(0.6))
-                .bg(move || theme().background.opacity(0.9))
-                .transition_colors()
-                .duration(120.0)
-                .ease_out()
-                .shadow_sm()
-                .hover(|s| s.bg(move || theme().background))
-                .focus_visible(|s| s.outline(px(2.0)).outline_color(move || theme().ring))
-                .disabled_style(|s| s.opacity(0.7))
-                .disabled(is_saving)
-                .text_color(move || {
-                    if is_favorite() {
-                        theme().primary
-                    } else {
-                        theme().muted_foreground
-                    }
-                })
-                .accessibility_label(move || -> Option<SharedString> {
-                    let name = file.with(|f| {
-                        f.as_ref()
-                            .map(|f| f.display_name.clone())
-                            .unwrap_or_default()
-                    });
-                    Some(format!("{}: {name}", label()).into())
-                })
-                .selected(is_favorite)
-                .on_press(move || {
-                    let Some(f) = file.get_untracked() else {
-                        return;
-                    };
-                    if saving.get_untracked().is_some() {
-                        return;
-                    }
-                    let (id, next) = (f.id, !f.is_favorite);
-                    saving.set(Some(id));
-                    backend.run(
-                        move |lib| file_set_favorite(lib, id, next),
-                        move |_| {
-                            files.patch_file(id, |f| f.is_favorite = next);
-                            let _ = saving.try_set(None);
-                        },
-                        move |error| {
-                            log::error!("Failed to update favorite: {error}");
-                            ui::alert(format!("Failed to update favorite: {error}"));
-                            let _ = saving.try_set(None);
-                        },
-                    );
-                })
-                .child(dynamic(move || {
-                    let busy = is_saving();
-                    let filled = is_favorite();
-                    untracked(move || {
-                        if busy {
-                            spinner().size(px(14.0)).into_element()
-                        } else {
-                            star(filled).into_element()
-                        }
-                    })
-                })),
+            when(is_novel, move || {
+                wire_novel(
+                    button()
+                        .size(px(22.0))
+                        .items_center()
+                        .justify_center()
+                        .rounded_sm()
+                        .cursor_pointer()
+                        .hover(|s| s.bg(move || theme().foreground.opacity(0.07)))
+                        .text_color(move || {
+                            if is_favorite() {
+                                ui::schema_color("novel")
+                            } else {
+                                theme().muted_foreground
+                            }
+                        }),
+                )
+            })
+            .otherwise(move || {
+                wire_button(
+                    button()
+                        .size(px(22.0))
+                        .items_center()
+                        .justify_center()
+                        .rounded_sm()
+                        .border_1()
+                        .border_color(move || token("cover-overlay-border"))
+                        .bg(move || token("cover-overlay-bg"))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(move || token("cover-overlay-bg-hover")))
+                        .text_color(move || {
+                            if is_favorite() {
+                                token("cover-overlay-star")
+                            } else {
+                                token("cover-overlay-fg")
+                            }
+                        }),
+                )
+            }),
         )
 }
 
@@ -622,69 +722,139 @@ pub(crate) fn star(filled: bool) -> Svg {
     }
 }
 
-/// `NovelCover`: the gradient seeded from the file's tags, the title in
-/// the serif and the reading progress under it.
+/// `NovelCover`: the neutral paper jacket with a tag-seeded inner hairline
+/// frame, serif title, reading progress, and up to two tags.
 pub fn novel_cover(
     tags: impl Fn() -> Vec<Tag> + 'static,
     file_id: impl Fn() -> i64 + 'static,
     display_name: impl Fn() -> String + 'static,
     progress: impl Fn() -> Option<String> + 'static,
 ) -> View {
-    let gradient = computed(move || gradient_from_seed(tag_seed(&tags(), file_id())));
+    novel_cover_with_inset(tags, file_id, display_name, progress, 34.0)
+}
+
+fn novel_cover_with_inset(
+    tags: impl Fn() -> Vec<Tag> + 'static,
+    file_id: impl Fn() -> i64 + 'static,
+    display_name: impl Fn() -> String + 'static,
+    progress: impl Fn() -> Option<String> + 'static,
+    bottom_inset: f32,
+) -> View {
+    let tags_memo = computed(move || tags());
+    let accent_token =
+        computed(move || tags_memo.with(|t| accent_token_from_seed(tag_seed(t, file_id()))));
+    let cover_tags = computed(move || {
+        tags_memo.with(|t| {
+            t.iter()
+                .filter(|tag| !tag.name.is_empty())
+                .take(2)
+                .map(|tag| tag.name.clone())
+                .collect::<Vec<_>>()
+        })
+    });
     let progress = computed(move || progress().filter(|p| !p.is_empty()));
     view()
         .relative()
         .w_full()
         .h_full()
-        .bg_linear(move || deg(gradient.get().angle))
-        .gradient_from(move || AdaptiveColor::from(gradient.get().from))
-        .gradient_to(move || AdaptiveColor::from(gradient.get().to))
+        .bg_linear_to_b()
+        .gradient_from(move || token("novel-cover-top"))
+        .gradient_to(move || token("novel-cover-bottom"))
         .child(
             view()
                 .absolute()
-                .top_0()
-                .bottom_0()
-                .left_0()
-                .w(px(5.0))
-                .bg_linear_to_r()
-                .gradient_from(move || AdaptiveColor::from(rgba(0x0000_0033)))
-                .gradient_to(move || AdaptiveColor::from(nsh_core::Color::TRANSPARENT)),
-        )
-        .child(
-            view()
-                .absolute()
-                .top_0()
-                .bottom_0()
-                .left_0()
-                .right_0()
-                .items_center()
-                .justify_center()
-                .gap_2()
-                .px_4()
-                .py_6()
+                .top(px(10.0))
+                .right(px(10.0))
+                .bottom(px(bottom_inset))
+                .left(px(10.0))
+                .flex_col()
+                .rounded_sm()
+                .border_1()
+                .border_color(move || token(accent_token.get()).opacity(0.45))
+                .overflow_hidden()
                 .child(
-                    ui::serif_text(move || display_name())
-                        .text_size(px(15.0))
-                        .line_height(px(17.25))
-                        .text_center()
-                        .number_of_lines(5u32)
-                        .text_color(move || theme().foreground.opacity(0.85)),
+                    view()
+                        .flex_1()
+                        .w_full()
+                        .min_h(px(0.0))
+                        .items_center()
+                        .justify_center()
+                        .gap(px(8.0))
+                        .px(px(10.0))
+                        .pt(px(if bottom_inset > 10.0 { 22.0 } else { 10.0 }))
+                        .pb(px(4.0))
+                        .child(
+                            ui::serif_text(move || display_name())
+                                .text_size(px(15.0))
+                                .line_height(px(19.0))
+                                .text_center()
+                                .number_of_lines(4u32)
+                                .text_overflow(EllipsizeMode::Tail)
+                                .text_color(move || theme().foreground),
+                        )
+                        .child(
+                            view()
+                                .w(px(18.0))
+                                .h(px(1.5))
+                                .rounded_full()
+                                .bg(move || theme().muted_foreground.opacity(0.35)),
+                        )
+                        .child(when(
+                            move || progress.with(Option::is_some),
+                            move || {
+                                ui::serif_italic(move || progress.get().unwrap_or_default())
+                                    .text_size(px(11.0))
+                                    .text_center()
+                                    .number_of_lines(1u32)
+                                    .text_overflow(EllipsizeMode::Tail)
+                                    .text_color(move || theme().muted_foreground)
+                            },
+                        )),
                 )
                 .child(when(
-                    move || progress.with(Option::is_some),
+                    move || !cover_tags.with(Vec::is_empty),
                     move || {
-                        ui::serif_italic(move || progress.get().unwrap_or_default())
-                            .text_size(px(11.0))
-                            .text_center()
-                            .number_of_lines(1u32)
-                            .text_color(move || theme().foreground.opacity(0.65))
+                        dynamic(move || {
+                            let items = cover_tags.get();
+                            untracked(move || {
+                                let max_chip_w = if items.len() > 1 { 62.0 } else { 128.0 };
+                                view()
+                                    .flex_shrink_0()
+                                    .w_full()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_end()
+                                    .gap(px(4.0))
+                                    .px(px(6.0))
+                                    .pb(px(6.0))
+                                    .children(items.into_iter().map(move |tag_name| {
+                                        view()
+                                            .min_w(px(0.0))
+                                            .max_w(px(max_chip_w))
+                                            .px(px(5.0))
+                                            .py(px(1.5))
+                                            .rounded_sm()
+                                            .overflow_hidden()
+                                            .bg(move || token(accent_token.get()).opacity(0.18))
+                                            .child(
+                                                text(tag_name)
+                                                    .text_size(px(10.0))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .number_of_lines(1u32)
+                                                    .text_overflow(EllipsizeMode::Tail)
+                                                    .text_color(move || token("on-surface-variant")),
+                                            )
+                                    }))
+                                    .into_element()
+                            })
+                        })
                     },
                 )),
         )
 }
 
-fn novel_cover_of(file: Memo<Option<FileEntry>>) -> View {
-    novel_cover(
+fn novel_cover_of(file: Memo<Option<FileEntry>>, has_footer_badges: bool) -> View {
+    novel_cover_with_inset(
         move || file.with(|f| f.as_ref().map(|f| f.tags.clone()).unwrap_or_default()),
         move || file.with(|f| f.as_ref().map_or(0, |f| f.id)),
         move || {
@@ -695,7 +865,43 @@ fn novel_cover_of(file: Memo<Option<FileEntry>>) -> View {
             })
         },
         move || file.with(|f| f.as_ref().and_then(|f| f.progress.clone())),
+        if has_footer_badges { 34.0 } else { 10.0 },
     )
+}
+
+fn artwork_cover(
+    backend: Backend,
+    file_id: impl Fn() -> Option<i64> + 'static,
+    has_footer_bar: bool,
+) -> View {
+    view()
+        .relative()
+        .w_full()
+        .h_full()
+        .flex_col()
+        .bg(move || token("novel-cover-bottom"))
+        .child(
+            view()
+                .flex_1()
+                .w_full()
+                .min_h(px(0.0))
+                .overflow_hidden()
+                .items_center()
+                .justify_center()
+                .bg_linear_to_b()
+                .gradient_from(move || token("novel-cover-top"))
+                .gradient_to(move || token("novel-cover-bottom"))
+                .child(comic_cover(backend, file_id)),
+        )
+        .child(has_footer_bar.then(|| {
+            view()
+                .flex_shrink_0()
+                .w_full()
+                .h(px(34.0))
+                .border_t_1()
+                .border_color(move || theme().border)
+                .bg(move || token("novel-cover-bottom"))
+        }))
 }
 
 fn book_placeholder() -> Svg {
@@ -852,12 +1058,12 @@ fn collection_card_content(
                                         });
                                         when(
                                             move || file.with(Option::is_some),
-                                            move || novel_cover_of(file),
+                                            move || novel_cover_of(file, false),
                                         )
                                         .otherwise(book_placeholder)
                                     })
                                     .otherwise(move || {
-                                        comic_cover(backend, move || cover_id.get())
+                                        artwork_cover(backend, move || cover_id.get(), false)
                                     }),
                                 ),
                         ),

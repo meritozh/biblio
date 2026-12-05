@@ -65,7 +65,22 @@
       "notion-orange-muted": "#F7EFE2",
       "notion-yellow-muted": "#F6F0DC",
       "notion-gray-muted": "#EBEBEB",
-      "selection": "rgba(30, 30, 30, 0.14)"
+      "selection": "rgba(30, 30, 30, 0.14)",
+      "novel-cover-top": "#FDFBF7",
+      "novel-cover-bottom": "#F4F0E8",
+      "novel-accent-ochre": "#9A6721",
+      "novel-accent-indigo": "#2F5D94",
+      "novel-accent-pine": "#316D4B",
+      "novel-accent-burgundy": "#8F3950",
+      "novel-accent-plum": "#68498B",
+      "novel-accent-rust": "#9A4D31",
+      "novel-accent-teal": "#276B75",
+      "novel-accent-slate": "#5D626B",
+      "cover-overlay-bg": "rgba(13, 15, 18, 0.56)",
+      "cover-overlay-bg-hover": "rgba(13, 15, 18, 0.74)",
+      "cover-overlay-border": "rgba(255, 255, 255, 0.16)",
+      "cover-overlay-fg": "#F1EFEA",
+      "cover-overlay-star": "#E2A856"
     },
     "dark": {
       "background": "#0D0F12",
@@ -126,7 +141,22 @@
       "notion-orange-muted": "rgba(226, 168, 86, 0.16)",
       "notion-yellow-muted": "rgba(226, 188, 108, 0.16)",
       "notion-gray-muted": "rgba(138, 146, 160, 0.18)",
-      "selection": "rgba(226, 168, 86, 0.28)"
+      "selection": "rgba(226, 168, 86, 0.28)",
+      "novel-cover-top": "#1B1F27",
+      "novel-cover-bottom": "#14171D",
+      "novel-accent-ochre": "#C79246",
+      "novel-accent-indigo": "#5584BF",
+      "novel-accent-pine": "#519672",
+      "novel-accent-burgundy": "#B35A72",
+      "novel-accent-plum": "#8B6BB3",
+      "novel-accent-rust": "#BC6D4F",
+      "novel-accent-teal": "#498E99",
+      "novel-accent-slate": "#7A8394",
+      "cover-overlay-bg": "rgba(13, 15, 18, 0.56)",
+      "cover-overlay-bg-hover": "rgba(13, 15, 18, 0.74)",
+      "cover-overlay-border": "rgba(255, 255, 255, 0.16)",
+      "cover-overlay-fg": "#F1EFEA",
+      "cover-overlay-star": "#E2A856"
     }
   }
 }

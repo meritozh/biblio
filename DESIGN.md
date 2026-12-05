@@ -44,6 +44,9 @@ All colors live in [crates/biblio-ui/resources/theme.json](crates/biblio-ui/reso
 | **Warning** | `warning` / `-muted` | `#8C5A14` / `#F7EFE2` | `#E2A856` / `rgba(226,168,86,0.16)` | Partial extraction, upload warnings |
 | **Info** | `info` / `-muted` | `#1D5FA7` / `#E5EEF8` | `#68A8E8` / `rgba(104,168,232,0.16)` | Informational notices |
 | **Tag Palette** | `notion-{blue,purple,pink,red,orange,yellow,green,gray}` & `*-muted` | Muted pastel tints + deep ink | Saturated pastel inks + `~16–18%` alpha fills | Always pair `notion-<color>` text with `notion-<color>-muted` surface |
+| **Novel Cover Jacket** | `novel-cover-top` / `novel-cover-bottom` | `#FDFBF7` / `#F4F0E8` | `#1B1F27` / `#14171D` | Neutral archival paper / dark charcoal vertical jacket gradient & card footer strip ([cards.rs](crates/biblio-ui/src/file_list/cards.rs)) |
+| **Novel Cover Accents** | `novel-accent-{ochre,indigo,pine,burgundy,plum,rust,teal,slate}` | Deep archival inks (`#9A6721`, `#2F5D94`, `#316D4B`, `#8F3950`, `#68498B`, `#9A4D31`, `#276B75`, `#5D626B`) | Muted luminous inks (`#C79246`, `#5584BF`, `#519672`, `#B35A72`, `#8B6BB3`, `#BC6D4F`, `#498E99`, `#7A8394`) | Deterministic 8-swatch accent via `tag_seed`, applied only to the novel inner hairline border (`45%`) and tag chip tint (`18%`) ([color_hash.rs](crates/biblio-ui/src/model/color_hash.rs)) |
+| **Artwork Overlay Controls** | `cover-overlay-{bg,bg-hover,border,fg,star}` | `rgba(13,15,18,0.56)` / `0.74` / `rgba(255,255,255,0.16)` / `#F1EFEA` / `#E2A856` | `rgba(13,15,18,0.56)` / `0.74` / `rgba(255,255,255,0.16)` / `#F1EFEA` / `#E2A856` | Smoked-glass `22×22px` top-corner overlays over comic/galgame artwork |
 
 ---
 
@@ -68,7 +71,7 @@ Keep font stacks configured cleanly in `theme.json` without adding extra `.ttf` 
 | **Body / List Row** | `14px` (`text_sm`) | `NORMAL` or `MEDIUM` | `text(...)` | Inputs, card titles (`MEDIUM`), sidebar/menu items, TOC chapters (`MEDIUM` for volumes) |
 | **Small Control / Author** | `12px` (`text_xs`) | `MEDIUM` / `NORMAL` | `text(...)` | Small buttons (`BtnSize::Sm`), Settings hints, card author lines |
 | **Mono Label** (`label-sm`) | `12px` | `+0.2px`, `MEDIUM` | `ui::mono_label(...)` | `page_header` subtitles, volume counter pills, import summaries/counts |
-| **Micro Mono / Counters** | `10–11px` | uppercase (`+0.9px` on side panels) | `ui::mono` / `ui::mono_label` | Rail section labels (`11px`), `MEDIA VAULT` (`10px`), `⌘K` (`11px`), card schema pills (`10px`), card progress/tags (`11px`), transfer speeds/percents (`10px` `.tabular_nums()`) |
+| **Micro Mono / Counters** | `10–13px` | uppercase (`+0.9px` on side panels) | `ui::mono` / `ui::mono_label` | Rail section labels (`11px`), `MEDIA VAULT` (`10px`), `⌘K` (`11px`), `⌘,` keycap (`13px`), card schema pills (`10px`), card progress/tags (`11px`), transfer speeds/percents (`10px` `.tabular_nums()`) |
 | **Reader Prose** | User-configured | User-configured; headings `1.22x` `MEDIUM` | `crate::ui::serif` default | `reader/viewport/text.rs` falls back to `ui::serif` when no custom family is set |
 
 ---
@@ -95,7 +98,7 @@ Use `nsh_core`'s exact radius scale consistently across every surface and contro
 
 - **Control Transitions**: Standard color/state transitions on buttons, inputs, select triggers, navigation items, TOC entries, segmented options, cards, and menu rows use:
   `.transition_colors().duration(120.0).ease_out()`
-- **Cover Artwork Hover Zoom**: Raster covers inside `.overflow_hidden().rounded_xl()` `2:3` frames zoom smoothly on `.group_hover` (`file_list/cards.rs`):
+- **Cover Artwork Hover Zoom**: Raster covers inside the `.overflow_hidden()` artwork viewport (`file_list/cards.rs`) zoom smoothly on `.group_hover` without overlapping the `34px` footer:
   `.transition_transform().duration(250.0).ease_bezier(0.2, 0.0, 0.0, 1.0).group_hover(|s| s.scale(1.05))`
 - **Focus & Disabled**:
   - Buttons, cards, and segments: `.focus_visible(|s| s.outline(px(2.0)).outline_color(move || theme().ring))`
@@ -118,17 +121,20 @@ Every top-level surface shares a unified **`52px`** (`ui::TITLE_BAR_HEIGHT`) top
 - **Groups**:
   - `COLLECTIONS` (`11px` `mono_label`): Dynamic categories rendered with schema-colored default icons (`ui::schema_color`) when no custom category icon is set. Active state highlights only on `Route::Library` using `sidebar_accent`.
   - `CURATE` (`11px` `mono_label`): Management routes (`Categories`, `Schemas`, `Tags`, `Authors`, `Cleanup`, `Prompts`). Active state uses `sidebar_accent`.
-- **Footer**: Bordered bottom slot (`p_3 border_t_1`) containing the `Settings` button and right-aligned `⌘,` mono hint.
+- **Footer**: Bordered bottom slot (`p_3 border_t_1`) containing the `Settings` button and a right-aligned bordered `rounded_md` `theme().secondary` keycap badge with `13px` `⌘,` (`+0.6px` tracking, `on-surface-variant`).
 
 ### Library & Media Grid ([pages/library.rs](crates/biblio-ui/src/pages/library.rs), [file_list/](crates/biblio-ui/src/file_list/))
 
-- **Top Command Bar**: `min_h(52px)`, `py_2`, `pl_8` and reactive `pr(32px + title_bar().right)`, `theme().background`, bottom hairline, draggable background with `.window_drag(false)` on interactive wrappers:
+- **Top Command Bar**: `min_h(52px)`, `py_2`, `pl_8` and reactive `pr` (`10px` when `title_bar().right == 0`, else `8px + title_bar().right`), `theme().background`, bottom hairline, draggable background with `.window_drag(false)` on interactive wrappers:
   - **Left**: `token_search_bar` (`flex_1 max_w(px(520.0)) min_w(px(220.0))`), displaying a `⌘K` mono pill when empty and `rounded_md` mono filter chips when populated.
   - **Right**: `Privacy: On` / `Privacy: Off` quick button (`h_9`), `Lucky` (`Outline`, `h_9`), and `Add` (`Default` primary dropdown, `h_9`).
-- **Stage Header**: `px_8 py_6` content container opening with `ui::serif_text("Library")` (`28px/36px -0.25px`) and a `rounded_md` bordered `card` badge containing `ui::mono_label("— {total} volume(s)")`.
+- **Stage Header**: `py_6` content container with `px_8` on the `Library` heading row (`ui::serif_text("Library")`, `28px/36px -0.25px`, and a `rounded_md` bordered `card` badge containing `ui::mono_label("— {total} volume(s)")`) and `gutter_x = 32.0` on `FileListProps`.
 - **Card Grid Metrics**:
-  - `CARD_WIDTH = 180.0`, `CARD_HEIGHT = 280.0`, `GRID_GAP = 24.0`, `GRID_PAD = 4.0`.
-  - Covers use `2:3` aspect ratio inside `rounded_xl` bordered frames (`card` bg), with storage badge anchored bottom-left (`6px`) and uppercase `10px` mono schema badge anchored bottom-right (`6px`).
+  - Fixed-size cards (`CARD_WIDTH = 180.0`, `CARD_HEIGHT = 312.0`, `CARD_PAD = 8.0`) inside a virtualized grid with `GRID_PAD = 4.0`, `ROW_GAP = 16.0`, and minimum horizontal `GRID_GAP = 12.0`. Reactive `column_gap` distributes extra horizontal slack evenly between columns when more than one column fits (`cols > 1`), while `12px` optical edge compensation (`GRID_PAD + CARD_PAD`) on `32px` page gutters (`20px` grid gutter + `4px` grid padding + `8px` card padding) aligns first/last cover edges flush with `Library` and `Select` without clipping focus rings or stacked sheets.
+  - Covers across all schemas share a symmetrical `2:3` `rounded_xl` bordered frame (`card` bg) with a `34px` archival footer strip (`novel-cover-bottom`) on file cards holding a flat `20×20px` storage icon (`bottom: 7px, left: 10px`) and printed uppercase `10px` mono schema imprint (`bottom: 7px, right: 10px`, `ui::schema_color(slug).opacity(0.88)`).
+  - Procedural `novel_cover` renders a neutral jacket (`novel-cover-top` → `novel-cover-bottom`) and a symmetrical `rounded_sm` inner hairline frame (`10px` top/left/right, `34px` bottom above footer badges or `10px` on collection previews; border colored at `45%` of `novel-accent-*` via `tag_seed`) containing the centered serif title (`22px` top padding above footer-badged covers), neutral `18×1.5px` divider (`muted_foreground` at `35%`), optional italic progress, and up to the first `2` tags anchored bottom-right (`10px` `on-surface-variant` chips over `18%` `novel-accent-*` tint).
+  - `artwork_cover` (comic, galgame, custom schemas) renders full-width artwork (with clipped `group_hover` `scale(1.05)` zoom) above the `34px` `border_t_1` footer strip on file cards (omitted on collection previews).
+  - Corner controls are `22×22px` `rounded_sm` without shadows: novel cards place flat ghost controls symmetrically inside the inner hairline frame (`top: 23px, left: 23px` favorite/checkbox with `ui::schema_color("novel")` star, `top: 23px, right: 23px` context menu), while artwork cards place smoked-glass `cover-overlay-*` controls symmetrically inside the artwork viewport (`top: 16px, left: 16px` and `top: 16px, right: 16px`).
   - Card body shows `1` middle-ellipsized title (`text_sm Medium`), authors (`12px` sans in `on-surface-variant`), and progress/tags (`11px` mono in `muted_foreground`).
 - **Privacy Mode Behavior**:
   - Synchronized across Settings → General and the Library top command bar.

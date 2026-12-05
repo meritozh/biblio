@@ -8,7 +8,7 @@
 
 use super::{
     Reader,
-    cards::{CARD_HEIGHT, CARD_WIDTH, FileCardProps, collection_card, file_card},
+    cards::{CARD_HEIGHT, CARD_PAD, CARD_WIDTH, FileCardProps, collection_card, file_card},
     controller::Controller,
 };
 use crate::{model::ViewMode, ui::spinner};
@@ -17,44 +17,68 @@ use nsh_base::theme;
 use nsh_core::prelude::*;
 use std::rc::Rc;
 
-const GRID_GAP: f32 = 24.0;
+const GRID_GAP: f32 = 12.0;
+const ROW_GAP: f32 = 16.0;
 const GRID_PAD: f32 = 4.0;
+const GRID_OPTICAL_INSET: f32 = GRID_PAD + CARD_PAD;
 
 /// `colCount`: how many cards fit across `width`, at least one.
 pub(crate) fn column_count(width: f32) -> u32 {
     (((width - GRID_PAD * 2.0 + GRID_GAP) / (CARD_WIDTH + GRID_GAP)).floor() as i64).max(1) as u32
 }
 
+/// Horizontal gap between columns so the first and last cards align flush to
+/// the grid's outer bounds whenever more than one column fits.
+pub(crate) fn column_gap(width: f32, cols: u32) -> f32 {
+    if cols > 1 && width > 0.0 {
+        let free = width - GRID_PAD * 2.0 - CARD_WIDTH * cols as f32;
+        (free / (cols - 1) as f32).max(GRID_GAP)
+    } else {
+        GRID_GAP
+    }
+}
+
 pub(crate) fn content(c: Controller) -> impl IntoElement {
     let width = signal(0.0_f32);
     let columns = computed(move || column_count(width.get()));
+    let col_gap = computed(move || px(column_gap(width.get(), columns.get())));
+    let grid_gutter_x = (c.prop(|p| p.gutter_x) - GRID_OPTICAL_INSET).max(0.0);
     let show_collections = computed(move || c.show_collections());
     let collections = computed(move || c.read(|p| &p.collections).unwrap_or_default());
     view()
         .flex_1()
         .min_h(px(0.0))
-        // A hidden list (under the reader) keeps its columns and its scroll.
-        .on_layout(move |bounds: &Bounds<Points>| {
-            if bounds.size.width.0 > 0.0 {
-                width.set(bounds.size.width.0)
-            }
-        })
-        // The columns change in place: the list keeps its cells and the
-        // first visible card, where a list rebuilt per column count showed
-        // its new, unmeasured cells piled up through a live resize.
-        .child(file_grid(c, columns).style_when(show_collections, |s| s.hidden()))
+        .px(px(grid_gutter_x))
         .child(
-            collection_grid(c, collections, columns)
-                .style_when(move || !show_collections.get(), |s| s.hidden()),
+            view()
+                .flex_1()
+                .min_h(px(0.0))
+                // A hidden list (under the reader) keeps its columns and its scroll.
+                .on_layout(move |bounds: &Bounds<Points>| {
+                    if bounds.size.width.0 > 0.0 {
+                        width.set(bounds.size.width.0)
+                    }
+                })
+                // The columns change in place: the list keeps its cells and the
+                // first visible card, where a list rebuilt per column count showed
+                // its new, unmeasured cells piled up through a live resize.
+                .child(
+                    file_grid(c, columns, col_gap)
+                        .style_when(show_collections, |s| s.hidden()),
+                )
+                .child(
+                    collection_grid(c, collections, columns, col_gap)
+                        .style_when(move || !show_collections.get(), |s| s.hidden()),
+                ),
         )
 }
 
-fn grid_layout(list: VirtualList, columns: Memo<u32>) -> VirtualList {
+fn grid_layout(list: VirtualList, columns: Memo<u32>, col_gap: Memo<Points>) -> VirtualList {
     list.columns(columns)
         .estimated_item_size(px(CARD_HEIGHT))
         .content_padding(px(GRID_PAD))
-        .row_gap(px(GRID_GAP))
-        .column_gap(px(GRID_GAP))
+        .row_gap(px(ROW_GAP))
+        .column_gap(col_gap)
         .flex_1()
 }
 
@@ -66,7 +90,7 @@ fn empty_message(message: impl Fn() -> &'static str + 'static) -> View {
     )
 }
 
-fn file_grid(c: Controller, columns: Memo<u32>) -> VirtualList {
+fn file_grid(c: Controller, columns: Memo<u32>, col_gap: Memo<Points>) -> VirtualList {
     let has_more = move || {
         let loaded = c.read(|p| &p.ids).len() as i64;
         loaded < c.read(|p| &p.total).unwrap_or(0)
@@ -133,13 +157,14 @@ fn file_grid(c: Controller, columns: Memo<u32>) -> VirtualList {
         }
     })
     .element_ref(&c.files_list);
-    grid_layout(list, columns)
+    grid_layout(list, columns, col_gap)
 }
 
 fn collection_grid(
     c: Controller,
     collections: Memo<Vec<Collection>>,
     columns: Memo<u32>,
+    col_gap: Memo<Points>,
 ) -> VirtualList {
     let on_open = c.prop(|p| p.on_open_collection.clone());
     let list = virtual_list(
@@ -171,20 +196,31 @@ fn collection_grid(
         }
     }))
     .element_ref(&c.collections_list);
-    grid_layout(list, columns)
+    grid_layout(list, columns, col_gap)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::column_count;
+    use super::{CARD_WIDTH, GRID_PAD, column_count, column_gap};
 
     #[test]
     fn fits_cards_across_the_width() {
         assert_eq!(column_count(0.0), 1);
-        assert_eq!(column_count(390.0), 1);
-        // 2 × 180 + 24 + 2 × 4 = 392.
-        assert_eq!(column_count(392.0), 2);
-        // 5 × 180 + 4 × 24 + 2 × 4 = 1004.
-        assert_eq!(column_count(1004.0), 5);
+        assert_eq!(column_count(378.0), 1);
+        // 2 × 180 + 12 + 2 × 4 = 380.
+        assert_eq!(column_count(380.0), 2);
+        // 5 × 180 + 4 × 12 + 2 × 4 = 956.
+        assert_eq!(column_count(956.0), 5);
+    }
+
+    #[test]
+    fn column_gap_spans_available_width() {
+        for width in [996.0_f32, 1116.0] {
+            let cols = column_count(width);
+            assert_eq!(cols, 5);
+            let gap = column_gap(width, cols);
+            let span = GRID_PAD * 2.0 + cols as f32 * CARD_WIDTH + (cols - 1) as f32 * gap;
+            assert!((span - width).abs() <= 1e-3, "span={span}, width={width}");
+        }
     }
 }

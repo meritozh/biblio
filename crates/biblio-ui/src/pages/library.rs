@@ -357,7 +357,10 @@ pub fn page() -> AnyElement {
                         .gap_4()
                         .min_h(px(ui::TITLE_BAR_HEIGHT))
                         .pl_8()
-                        .pr(move || px(32.0 + nsh_core::element::desktop::title_bar().right.0))
+                        .pr(move || {
+                            let inset = nsh_core::element::desktop::title_bar().right.0;
+                            px(if inset > 0.0 { 8.0 + inset } else { 10.0 })
+                        })
                         .py_2()
                         .border_b_1()
                         .border_color(move || theme().border)
@@ -389,13 +392,13 @@ pub fn page() -> AnyElement {
                     view()
                         .flex_1()
                         .overflow_hidden()
-                        .px_8()
                         .py_6()
                         .child(
                             view()
                                 .flex_row()
                                 .items_baseline()
                                 .gap_3()
+                                .px_8()
                                 .pb_4()
                                 .child(
                                     ui::serif_text("Library")
@@ -428,12 +431,12 @@ pub fn page() -> AnyElement {
                         .child(when(
                             move || home.storage_configured.get() == Some(false),
                             move || {
-                                ui::notice(
+                                view().px_8().child(ui::notice(
                                     false,
                                     "Storage path not configured",
                                     "Select a storage folder to start adding files.",
                                     settings_button(app, "Configure"),
-                                )
+                                ))
                             },
                         ))
                         .child(when(
@@ -442,19 +445,23 @@ pub fn page() -> AnyElement {
                                     && !home.storage_accessible.get()
                             },
                             move || {
-                                ui::notice(
+                                view().px_8().child(ui::notice(
                                     true,
                                     "Storage path inaccessible",
                                     "The storage folder cannot be accessed.",
                                     settings_button(app, "Reconfigure"),
-                                )
+                                ))
                             },
                         ))
                         .child(dynamic(move || {
                             let shown = body.get();
                             untracked(move || match shown {
-                                Body::NoCategories => no_categories(app).into_element(),
-                                Body::Loading => ui::loading_state().into_element(),
+                                Body::NoCategories => {
+                                    view().flex_1().px_8().child(no_categories(app)).into_element()
+                                }
+                                Body::Loading => {
+                                    view().px_8().child(ui::loading_state()).into_element()
+                                }
                                 Body::List => file_list(list_props(home, handle)),
                             })
                         })),
@@ -638,6 +645,7 @@ fn list_props(home: Home, handle: ViewHandle) -> FileListProps {
         on_open_collection: callback(move |c| expanded.set(Some(c))),
         breadcrumb: reader(move || expanded.with(|c| c.as_ref().map(|c| c.title.clone().into()))),
         on_back: Some(Rc::new(move || expanded.set(None))),
+        gutter_x: 32.0,
     }
 }
 

@@ -496,3 +496,160 @@ fn library_toolbar_privacy_toggle_syncs_with_settings() -> Result<(), String> {
     assert!(app.screen().enabled("role:button[Select]")?);
     Ok(())
 }
+
+#[test]
+fn library_command_bar_grid_alignment_and_shortcut_keycap() -> Result<(), String> {
+    let profile = tempfile::tempdir().unwrap();
+    let storage = tempfile::tempdir().unwrap();
+    let sources = tempfile::tempdir().unwrap();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let lib = Library::open(profile.path().to_owned(), |_, _| {})
+            .await
+            .unwrap();
+        settings_set(
+            lib.clone(),
+            "storage_path".into(),
+            storage.path().to_str().unwrap().into(),
+        )
+        .await
+        .unwrap();
+        let comics = category_create(lib.clone(), "Comics".into(), None, "comic".into(), None)
+            .await
+            .unwrap()
+            .id;
+        for i in 0..8 {
+            let name = format!("Book {i:02}");
+            let source = sources.path().join(format!("{name}.cbz"));
+            std::fs::write(&source, b"PK").unwrap();
+            file_create(
+                lib.clone(),
+                source.to_str().unwrap().into(),
+                name,
+                Some(comics),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        }
+    });
+    drop(runtime);
+
+    let mut app = start(profile.path());
+    app.wait_for_within("text:— 8 volumes", Duration::from_secs(30))?;
+    app.wait_for("label:View Book 00")?;
+
+    // 1. Top-right Add button keeps balanced top vs right edge margins.
+    let screen = app.screen();
+    let add = screen
+        .layout("label:Add to library")?
+        .ok_or("no Add button")?
+        .bounds;
+    let add_top = add.origin.y.0;
+    let add_right = 1280.0 - (add.origin.x.0 + add.size.width.0);
+    assert!(
+        (add_top - 8.0).abs() <= 1.0 && (add_right - 10.0).abs() <= 1.0,
+        "unexpected Add margins top={add_top}, right={add_right}, bounds={add:?}"
+    );
+    assert!(
+        (add_right - add_top).abs() <= 4.0,
+        "unbalanced Add margins top={add_top}, right={add_right}"
+    );
+
+    // 2. Sidebar bottom-left ⌘, shortcut hint is legible and unclipped.
+    let badge = screen
+        .layout("id:settings-shortcut")?
+        .ok_or("no settings-shortcut badge")?;
+    assert!(!badge.clipped, "settings-shortcut badge clipped: {badge:?}");
+    assert!(
+        badge.bounds.size.width.0 >= 26.0 && badge.bounds.size.height.0 >= 20.0,
+        "settings-shortcut badge too small: {badge:?}"
+    );
+    let shortcut = screen.layout("text:⌘,")?.ok_or("no ⌘, shortcut")?;
+    assert!(!shortcut.clipped, "⌘, shortcut is clipped: {shortcut:?}");
+    assert!(
+        shortcut.bounds.size.height.0 >= 15.0 && shortcut.bounds.size.width.0 >= 14.0,
+        "⌘, shortcut too small: {shortcut:?}"
+    );
+
+    // 3. Across widths and column counts, the grid's left/right cover edges align with
+    // `Library` and `Select` and cards stay non-overlapping.
+    for width in [1280.0_f32, 1400.0, 1180.0] {
+        app.set_viewport(Size::new(Points(width), Points(800.0)))?;
+        app.wait_until(
+            &format!("grid aligned at {width}pt"),
+            Duration::from_secs(2),
+            |screen| {
+                let Some(header) = screen.layout("role:header[Library]").ok().flatten() else {
+                    return false;
+                };
+                let Some(select) = screen.layout("role:button[Select]").ok().flatten() else {
+                    return false;
+                };
+                let mut boxes = Vec::new();
+                for i in 0..8 {
+                    if let Some(node) = screen
+                        .layout(&format!("label:View Book {i:02}"))
+                        .ok()
+                        .flatten()
+                        && !node.hidden
+                    {
+                        boxes.push(node.bounds);
+                    }
+                }
+                if boxes.len() < 2 {
+                    return false;
+                }
+                // Verify no overlapping cards.
+                for (i, ab) in boxes.iter().enumerate() {
+                    for bb in &boxes[i + 1..] {
+                        let apart = ab.origin.x.0 + ab.size.width.0 <= bb.origin.x.0 + 0.5
+                            || bb.origin.x.0 + bb.size.width.0 <= ab.origin.x.0 + 0.5
+                            || ab.origin.y.0 + ab.size.height.0 <= bb.origin.y.0 + 0.5
+                            || bb.origin.y.0 + bb.size.height.0 <= ab.origin.y.0 + 0.5;
+                        if !apart {
+                            return false;
+                        }
+                    }
+                }
+                let min_y = boxes.iter().map(|b| b.origin.y.0).fold(f32::INFINITY, f32::min);
+                let first_row: Vec<_> = boxes
+                    .iter()
+                    .copied()
+                    .filter(|b| (b.origin.y.0 - min_y).abs() <= 2.0)
+                    .collect();
+                if first_row.len() < 2 {
+                    return false;
+                }
+                let left_card = first_row
+                    .iter()
+                    .copied()
+                    .min_by(|a, b| a.origin.x.0.total_cmp(&b.origin.x.0))
+                    .unwrap();
+                let right_card = first_row
+                    .iter()
+                    .copied()
+                    .max_by(|a, b| a.origin.x.0.total_cmp(&b.origin.x.0))
+                    .unwrap();
+                // Each card has CARD_PAD = 8.0 internal padding around the cover.
+                let left_cover = left_card.origin.x.0 + 8.0;
+                let right_cover = right_card.origin.x.0 + right_card.size.width.0 - 8.0;
+                let header_left = header.bounds.origin.x.0;
+                let select_right = select.bounds.origin.x.0 + select.bounds.size.width.0;
+                (left_cover - header_left).abs() <= 1.0 && (right_cover - select_right).abs() <= 1.0
+            },
+        )?;
+    }
+
+    Ok(())
+}

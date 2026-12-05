@@ -194,9 +194,21 @@ fn sidebar() -> impl IntoElement {
                                 .child(text("Settings").text_sm().font_weight(FontWeight::MEDIUM)),
                         )
                         .child(
-                            mono_label("⌘,")
-                                .text_size(px(11.0))
-                                .text_color(move || theme().muted_foreground),
+                            view()
+                                .test_id("settings-shortcut")
+                                .px(px(7.0))
+                                .py(px(2.0))
+                                .flex_shrink_0()
+                                .rounded_md()
+                                .border_1()
+                                .border_color(move || theme().border)
+                                .bg(move || theme().secondary)
+                                .child(
+                                    mono_label("⌘,")
+                                        .text_size(px(13.0))
+                                        .letter_spacing(px(0.6))
+                                        .text_color(move || ui::token("on-surface-variant")),
+                                ),
                         ),
                 ),
         )
