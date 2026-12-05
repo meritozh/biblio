@@ -216,7 +216,10 @@ fn list_image_entries_zip(path: &Path) -> Result<Vec<ArchiveImageEntry>, String>
         let entry = archive
             .by_index_raw(i)
             .map_err(|e| format!("ZIP entry error: {e}"))?;
-        let raw_name = entry.name().to_string();
+        let raw_name = entry
+            .name()
+            .map(std::borrow::Cow::into_owned)
+            .unwrap_or_else(|_| String::from_utf8_lossy(entry.name_raw()).into_owned());
         let basename = basename_of(&raw_name);
         if is_apple_double(&raw_name, &basename) || !is_image_basename(&basename) {
             continue;
