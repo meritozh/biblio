@@ -17,7 +17,7 @@ const VOLUME: &str = r"^\s*(?:第\s*{序号}\s*卷|卷\s*{序号}).*$";
 pub(super) const PRESETS: &[Preset] = &[
     Preset {
         id: "common",
-        name: "常规中文",
+        name: "Chinese chapters",
         chapter: r"^\s*第\s*{序号}\s*[章节節].*$",
         volume: Some(VOLUME),
         example: "第十二章 山雨",
@@ -25,7 +25,7 @@ pub(super) const PRESETS: &[Preset] = &[
     },
     Preset {
         id: "classic",
-        name: "回／话",
+        name: "Classic chapters",
         chapter: r"^\s*第\s*{序号}\s*[回话話].*$",
         volume: Some(VOLUME),
         example: "第一回 风起",
@@ -33,7 +33,7 @@ pub(super) const PRESETS: &[Preset] = &[
     },
     Preset {
         id: "english",
-        name: "英文章节",
+        name: "English chapters",
         chapter: r"(?i)^\s*(?:chapter|section|part|episode)\s+{序号}(?:[\s:：.．—–-]+.*)?$",
         volume: Some(r"(?i)^\s*(?:volume|book)\s+{序号}(?:[\s:：.．—–-]+.*)?$"),
         example: "Chapter 12: The Crossing",
@@ -41,7 +41,7 @@ pub(super) const PRESETS: &[Preset] = &[
     },
     Preset {
         id: "digits",
-        name: "纯数字",
+        name: "Numbers only",
         chapter: r"^\s*{序号}\s*$",
         volume: None,
         example: "十二",
@@ -49,7 +49,7 @@ pub(super) const PRESETS: &[Preset] = &[
     },
     Preset {
         id: "number-title",
-        name: "数字加标题",
+        name: "Number + title",
         chapter: r"^\s*{序号}(?:\s*[.．、:：)）—–-]\s*|\s+)\S.*$",
         volume: None,
         example: "12、归来",
@@ -57,7 +57,7 @@ pub(super) const PRESETS: &[Preset] = &[
     },
     Preset {
         id: "symbols",
-        name: "特殊符号",
+        name: "Symbols & brackets",
         chapter: r"^\s*(?:【.*\S.*】|《.*\S.*》|「.*\S.*」|『.*\S.*』|\[.*\S.*\]|★.*\S.*★|☆.*\S.*☆|◆.*\S.*◆)\s*$",
         volume: None,
         example: "【山雨】",

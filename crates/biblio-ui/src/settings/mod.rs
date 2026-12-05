@@ -44,6 +44,8 @@ pub fn settings_dialog() -> impl IntoElement {
             view()
                 .flex_row()
                 .h(move || window().height * 0.85)
+                .flex_shrink(1.0)
+                .min_h(px(0.0))
                 .overflow_hidden()
                 .rounded_2xl()
                 .child(nav(section))

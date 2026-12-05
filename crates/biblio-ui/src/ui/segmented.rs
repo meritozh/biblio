@@ -46,6 +46,7 @@ pub fn segmented(
                 let current = current.clone();
                 move || current() == segment.key
             };
+            let hover_active = active.clone();
             let change = on_change.clone();
             button()
                 .flex_row()
@@ -60,7 +61,15 @@ pub fn segmented(
                 .accessibility_label(segment.label)
                 .selected(active.clone())
                 .text_color(move || super::token("on-surface-variant"))
-                .hover(|s| s.text_color(move || theme().foreground))
+                .hover(move |s| {
+                    s.text_color(move || {
+                        if hover_active() {
+                            theme().primary_foreground
+                        } else {
+                            theme().foreground
+                        }
+                    })
+                })
                 .focus_visible(|s| s.outline(px(2.0)).outline_color(move || theme().ring))
                 .style_when(active, |s| {
                     s.bg(move || theme().primary)

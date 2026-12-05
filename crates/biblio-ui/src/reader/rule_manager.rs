@@ -20,7 +20,7 @@ use nsh_base::{button, theme};
 use nsh_core::prelude::*;
 use std::rc::Rc;
 
-const AUTO_NAME: &str = "自动检测";
+const AUTO_NAME: &str = "Auto-detect";
 
 fn default_for(id: &str) -> DefaultRule {
     if id == AUTO_ID {

@@ -94,6 +94,7 @@ impl ImportController {
                             .flex_row()
                             .items_baseline()
                             .gap_3()
+                            .pr(px(80.0))
                             .child(ui::modal_title("Import"))
                             .child(
                                 ui::mono_label(move || {
@@ -171,22 +172,11 @@ impl ImportController {
                         view()
                             .absolute()
                             .top_4()
-                            .right_12()
+                            .right(px(56.0))
                             .tooltip(ui::hint("Minimize - analysis keeps running"))
                             .child(
-                                button()
-                                    .p_1()
-                                    .rounded_lg()
-                                    .transition_colors()
-                                    .duration(120.0)
-                                    .ease_out()
-                                    .opacity(0.6)
-                                    .text_color(move || theme().muted_foreground)
-                                    .hover(|s| {
-                                        s.opacity(1.0)
-                                            .bg(move || theme().secondary)
-                                            .text_color(move || theme().foreground)
-                                    })
+                                ui::btn(Variant::Outline, BtnSize::Icon)
+                                    .size_8()
                                     .accessibility_label("Minimize import dialog")
                                     .on_press(move || self.minimize())
                                     .child(ui::icon(Icon::Minus)),

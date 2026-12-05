@@ -107,7 +107,15 @@ fn choice(
         .accessibility_label(label)
         .selected(active)
         .text_color(move || crate::ui::token("on-surface-variant"))
-        .hover(|s| s.text_color(move || theme().foreground))
+        .hover(move |s| {
+            s.text_color(move || {
+                if active() {
+                    theme().primary_foreground
+                } else {
+                    theme().foreground
+                }
+            })
+        })
         .style_when(active, |s| {
             s.bg(move || theme().primary)
                 .text_color(move || theme().primary_foreground)

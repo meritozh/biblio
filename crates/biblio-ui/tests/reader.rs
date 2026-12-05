@@ -383,8 +383,8 @@ fn previews_a_rule_then_applies_it_to_the_book() -> Result<(), String> {
     open(&mut w, "Book")?;
     w.wait_for("text:1 chapter")?;
     rules_dialog(&mut w)?;
-    w.wait_for("text:Detected · 英文章节")?;
-    click(&mut w, "纯数字")?;
+    w.wait_for("text:Detected · English chapters")?;
+    click(&mut w, "Numbers only")?;
     w.wait_for("text:Preview · 2 chapters")?;
     w.wait_for("text:1 · 3")?;
     // Cancelling the preview keeps the outline.
@@ -393,10 +393,10 @@ fn previews_a_rule_then_applies_it_to_the_book() -> Result<(), String> {
     click(&mut w, "Contents")?;
     w.wait_for("label:Chapter 1 · 10")?;
     rules_dialog(&mut w)?;
-    click(&mut w, "纯数字")?;
+    click(&mut w, "Numbers only")?;
     w.wait_for("text:Preview · 2 chapters")?;
     click(&mut w, "Apply to this book")?;
-    w.wait_for("text:Default · 自动检测   This book · 纯数字")?;
+    w.wait_for("text:Default · Auto-detect   This book · Numbers only")?;
     click(&mut w, "Close chapter rules")?;
     click(&mut w, "Contents")?;
     w.wait_for("label:2 · 1")?;
@@ -439,7 +439,7 @@ fn creates_tests_applies_and_deletes_a_template_rule() -> Result<(), String> {
     click(&mut w, "Save rule")?;
     w.wait_for("text:Preview · 2 chapters")?;
     click(&mut w, "Apply to this book")?;
-    w.wait_for("text:Default · 自动检测   This book · Acts")?;
+    w.wait_for("text:Default · Auto-detect   This book · Acts")?;
     click(&mut w, "Close chapter rules")?;
     w.wait_for("text:2 chapters")?;
     click(&mut w, "Contents")?;
@@ -451,7 +451,7 @@ fn creates_tests_applies_and_deletes_a_template_rule() -> Result<(), String> {
     rules_dialog(&mut w)?;
     click(&mut w, "Acts")?;
     click(&mut w, "Delete rule")?;
-    w.wait_for("text:Default · 自动检测   This book · 自动检测")?;
+    w.wait_for("text:Default · Auto-detect   This book · Auto-detect")?;
     click(&mut w, "Close chapter rules")?;
     w.wait_for("text:1 chapter")?;
     click(&mut w, "Contents")?;

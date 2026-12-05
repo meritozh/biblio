@@ -152,16 +152,18 @@ impl ImportController {
                 .accessibility_label(label)
                 .child(ui::icon(glyph))
                 .child(
-                    view().child(text(label).text_sm()).child(
-                        text(hint)
-                            .text_xs()
-                            .text_color(move || theme().muted_foreground),
-                    ),
+                    view()
+                        .child(text(label).text_sm().whitespace_nowrap())
+                        .child(
+                            text(hint)
+                                .text_xs()
+                                .text_color(move || theme().muted_foreground)
+                                .whitespace_nowrap(),
+                        ),
                 )
         };
         ui::dropdown(trigger)
             .align(Align::End)
-            .popup_style(|s| s.w_56())
             .child(
                 row(Icon::Files, "Choose files…", "One or more individual files")
                     .on_select(move || self.pick_files()),

@@ -168,9 +168,21 @@ pub(super) fn list(
                                     .duration(120.0)
                                     .ease_out()
                                     .text_color(move || crate::ui::token("on-surface-variant"))
-                                    .hover(|s| {
-                                        s.bg(move || theme().secondary)
-                                            .text_color(move || theme().foreground)
+                                    .hover(move |s| {
+                                        s.bg(move || {
+                                            if active() {
+                                                theme().primary
+                                            } else {
+                                                theme().secondary
+                                            }
+                                        })
+                                        .text_color(move || {
+                                            if active() {
+                                                theme().primary_foreground
+                                            } else {
+                                                theme().foreground
+                                            }
+                                        })
                                     })
                                     .style_when(active, |s| {
                                         s.bg(move || theme().primary)
