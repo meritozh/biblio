@@ -228,7 +228,7 @@ pub fn filtered_file_list(props: FilteredFileListProps) -> AnyElement {
                 .items_end()
                 .justify_between()
                 .px_8()
-                .pt_14()
+                .pt_12()
                 .pb_5()
                 .border_b_1()
                 .border_color(move || theme().border)
@@ -248,10 +248,13 @@ pub fn filtered_file_list(props: FilteredFileListProps) -> AnyElement {
                                     .h_8()
                                     .px_3()
                                     .flex_shrink_0()
-                                    .rounded_full()
+                                    .rounded_lg()
                                     .border_1()
                                     .border_color(move || theme().border)
-                                    .bg(move || theme().secondary.opacity(0.4))
+                                    .bg(move || theme().card)
+                                    .transition_colors()
+                                    .duration(120.0)
+                                    .ease_out()
                                     .hover(|s| s.bg(move || theme().secondary))
                                     .accessibility_label(format!("Back to {back_label}"))
                                     .on_press(move || back())
@@ -264,21 +267,34 @@ pub fn filtered_file_list(props: FilteredFileListProps) -> AnyElement {
                             ),
                         )
                         .child(
-                            text(title)
-                                .text_3xl()
+                            ui::serif_text(title)
+                                .text_size(px(28.0))
+                                .line_height(px(36.0))
+                                .letter_spacing(px(-0.25))
                                 .number_of_lines(1u32)
                                 .min_w(px(0.0))
                                 .role(AccessibilityRole::Header),
                         )
                         .child(
-                            ui::serif_italic(move || {
-                                let n = total();
-                                format!("— {n} {}", if n == 1 { "volume" } else { "volumes" })
-                            })
-                            .text_sm()
-                            .flex_shrink_0()
-                            .label(move || SharedString::from(format!("{} files", total())))
-                            .text_color(move || theme().muted_foreground),
+                            view()
+                                .px_2()
+                                .py(px(2.0))
+                                .flex_shrink_0()
+                                .rounded_md()
+                                .border_1()
+                                .border_color(move || theme().border)
+                                .bg(move || theme().card)
+                                .child(
+                                    ui::mono_label(move || {
+                                        let n = total();
+                                        format!(
+                                            "— {n} {}",
+                                            if n == 1 { "volume" } else { "volumes" }
+                                        )
+                                    })
+                                    .label(move || SharedString::from(format!("{} files", total())))
+                                    .text_color(move || theme().muted_foreground),
+                                ),
                         ),
                 ),
         )

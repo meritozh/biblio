@@ -12,7 +12,7 @@ use std::rc::Rc;
 /// `LUCKY_CARD_COUNT`.
 const LUCKY_CARD_COUNT: f32 = 3.0;
 /// `LUCKY_CARD_GAP`.
-const LUCKY_CARD_GAP: f32 = 16.0;
+const LUCKY_CARD_GAP: f32 = 24.0;
 /// `LUCKY_DIALOG_HORIZONTAL_PADDING`.
 const LUCKY_DIALOG_HORIZONTAL_PADDING: f32 = 24.0 * 2.0;
 /// `LUCKY_DIALOG_WIDTH`.
@@ -192,7 +192,7 @@ fn lucky_file_cards(props: &LuckyDialogProps) -> View {
     view()
         .test_id("lucky-file-cards")
         .flex_row()
-        .gap_4()
+        .gap_6()
         .pb_1()
         .min_h(px(CARD_HEIGHT))
         .child(each(

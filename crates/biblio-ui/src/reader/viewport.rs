@@ -218,8 +218,8 @@ impl Passage {
     }
 }
 
-const COLUMN_WIDTH: f32 = 720.;
-const PAGE_MARGIN: f32 = 20.;
+const COLUMN_WIDTH: f32 = 672.;
+const PAGE_MARGIN: f32 = 32.;
 const SEGMENT: usize = 32 * 1024;
 type Breaks = HashMap<(u64, Option<u64>), usize>;
 struct Layout {

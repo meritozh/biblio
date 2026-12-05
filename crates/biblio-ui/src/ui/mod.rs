@@ -35,19 +35,30 @@ pub fn token(name: &'static str) -> AdaptiveColor {
     theme.color(name).unwrap_or(theme.foreground)
 }
 
-/// The editorial serif (Cormorant Garamond) for mastheads and titles.
+/// The editorial serif (`Newsreader` with `Cormorant Garamond` / `Noto Serif SC` fallbacks)
+/// for mastheads, display titles and long-form reading.
 pub fn serif() -> SharedString {
     theme()
         .font("font-serif")
         .map(SharedString::from)
-        .unwrap_or_else(|| SharedString::from("Cormorant Garamond"))
+        .unwrap_or_else(|| SharedString::from("Newsreader, Cormorant Garamond, Noto Serif SC, serif"))
 }
 
-/// Text in the editorial serif, as `font-serif-display` set headings.
+/// Text in the editorial serif, matching the design system's medium-weight headings.
 pub fn serif_text(content: impl IntoReactive<SharedString>) -> Text {
     text(content)
         .font_family(move || serif())
-        .font_weight(FontWeight::SEMIBOLD)
+        .font_weight(FontWeight::MEDIUM)
+}
+
+/// The category accent color for a schema slug (`comic`, `galgame`, `novel`).
+pub fn schema_color(slug: &str) -> AdaptiveColor {
+    match slug {
+        "comic" => token("comic"),
+        "galgame" => token("galgame"),
+        "novel" => token("novel"),
+        _ => token("on-surface-variant"),
+    }
 }
 
 /// Serif italic, as `.font-serif-italic` set hints and counts.

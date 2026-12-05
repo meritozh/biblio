@@ -1,16 +1,16 @@
 //! The window: v0.10.0's `__root.tsx` (`AppShell`) and `CategorySidebar`,
-//! with the Text Reader over both when a book is open.
+//! refined into the Obsidian Archive left vault rail, with the Text Reader
+//! over both when a book is open.
 
 use crate::{
     pages, reader, settings,
     store::{AppState, Route, app},
-    ui::{self, Icon, icon, serif_italic},
+    ui::{self, Icon, icon, mono_label, serif_text},
 };
 use nsh_base::{button, h_resizable, resizable_panel, theme};
 use nsh_core::prelude::*;
 
-/// The sidebar's width range and default (`MIN_WIDTH`, `MAX_WIDTH`,
-/// `DEFAULT_WIDTH`).
+/// The sidebar's width range and default (`240px`).
 const SIDEBAR_MIN: f32 = 180.0;
 const SIDEBAR_MAX: f32 = 320.0;
 const SIDEBAR_DEFAULT: f32 = 240.0;
@@ -33,6 +33,12 @@ pub fn shell() -> impl IntoElement {
     let book = reader::provide_reader();
     state.load_schemas();
     state.load_categories();
+    state.load_privacy_mode();
+    on_key("mod+,", move |_| {
+        if !book.is_open() {
+            state.set_settings_open(true);
+        }
+    });
     view()
         .flex_1()
         .bg(move || theme().background)
@@ -68,6 +74,14 @@ pub fn shell() -> impl IntoElement {
         .child(settings::settings_dialog())
 }
 
+fn rail_section_label(label: &'static str) -> impl IntoElement {
+    mono_label(label)
+        .text_size(px(11.0))
+        .text_color(move || theme().muted_foreground)
+        .px_2()
+        .pb_1()
+}
+
 fn sidebar() -> impl IntoElement {
     let state = app();
     view()
@@ -80,51 +94,104 @@ fn sidebar() -> impl IntoElement {
         .child(
             // Room for the traffic lights; drags the window.
             view()
-                .h_14()
                 .flex_row()
-                .items_end()
-                .px_3()
-                .pb_1()
+                .items_center()
+                .gap_2p5()
+                .pt_10()
+                .pb_3()
+                .px_4()
                 .window_drag(true)
                 .child(
-                    serif_italic("Categories")
-                        .px_3()
-                        .text_size(px(15.0))
-                        .text_color(move || theme().muted_foreground),
+                    view()
+                        .size_8()
+                        .rounded_lg()
+                        .border_1()
+                        .border_color(move || theme().border)
+                        .bg(move || ui::token("primary-container"))
+                        .items_center()
+                        .justify_center()
+                        .text_color(move || theme().primary)
+                        .child(icon(Icon::BookOpen)),
+                )
+                .child(
+                    view()
+                        .gap(px(2.0))
+                        .child(
+                            serif_text("Biblio")
+                                .text_size(px(16.0))
+                                .line_height(px(18.0))
+                                .text_color(move || theme().foreground),
+                        )
+                        .child(
+                            mono_label("MEDIA VAULT")
+                                .text_size(px(10.0))
+                                .text_color(move || theme().muted_foreground),
+                        ),
                 ),
         )
-        .child(scroll().flex_1().child(view().px_2().pb_2().child(each(
-            move || state.categories.get(),
-            |c: &biblio_core::commands::Category| c.id,
-            move |category, _| category_row(state, category),
-        ))))
+        .child(
+            scroll().flex_1().child(
+                view()
+                    .px_3()
+                    .py_2()
+                    .gap_5()
+                    .child(
+                        view()
+                            .gap_1()
+                            .child(rail_section_label("COLLECTIONS"))
+                            .child(each(
+                                move || state.categories.get(),
+                                |c: &biblio_core::commands::Category| c.id,
+                                move |category, _| category_row(state, category),
+                            )),
+                    )
+                    .child(
+                        view()
+                            .gap_1()
+                            .child(rail_section_label("CURATE"))
+                            .children(NAV_LINKS.into_iter().map(move |(route, label, glyph)| {
+                                nav_link(state, route, label, glyph)
+                            })),
+                    ),
+            ),
+        )
         .child(
             view()
-                .child(ui::ornament().px_4().pt_3().pb_2())
-                .child(
-                    view().px_1().py_1().children(
-                        NAV_LINKS
-                            .into_iter()
-                            .map(move |(route, label, glyph)| nav_link(state, route, label, glyph)),
-                    ),
-                )
-                .child(view().h(px(1.0)).bg(move || theme().sidebar_border))
+                .p_3()
+                .border_t_1()
+                .border_color(move || theme().sidebar_border)
                 .child(
                     button()
                         .flex_row()
                         .items_center()
-                        .gap_2()
-                        .h_8()
-                        .px(px(10.0))
+                        .justify_between()
+                        .w_full()
+                        .px_3()
+                        .py_2()
+                        .rounded_lg()
+                        .transition_colors()
+                        .duration(120.0)
+                        .ease_out()
                         .accessibility_label("Settings")
-                        .text_color(move || theme().muted_foreground)
+                        .text_color(move || theme().sidebar_foreground)
                         .hover(|s| {
                             s.bg(move || theme().secondary)
                                 .text_color(move || theme().foreground)
                         })
                         .on_press(move || state.set_settings_open(true))
-                        .child(icon(Icon::Settings))
-                        .child(text("Settings").text_xs().font_weight(FontWeight::MEDIUM)),
+                        .child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap_2()
+                                .child(icon(Icon::Settings))
+                                .child(text("Settings").text_sm().font_weight(FontWeight::MEDIUM)),
+                        )
+                        .child(
+                            mono_label("⌘,")
+                                .text_size(px(11.0))
+                                .text_color(move || theme().muted_foreground),
+                        ),
                 ),
         )
 }
@@ -139,36 +206,57 @@ fn category_row(
     let active = move || {
         state.route.get() == Route::Library && state.selected_category_id.get() == Some(id())
     };
+    let icon_view = dynamic(move || {
+        let custom = category.with(|c| c.icon.clone().filter(|s| !s.is_empty()));
+        let slug = category.with(|c| c.schema_slug.clone());
+        untracked(move || match custom {
+            Some(glyph) => text(glyph).text_sm().into_element(),
+            None => {
+                let glyph = match slug.as_str() {
+                    "novel" => Icon::BookOpen,
+                    "comic" => Icon::Layers,
+                    "galgame" => Icon::Sparkles,
+                    _ => Icon::Folder,
+                };
+                icon(glyph)
+                    .text_color(move || ui::schema_color(&slug))
+                    .into_element()
+            }
+        })
+    });
     button()
         .flex_row()
         .items_center()
         .justify_between()
         .w_full()
         .px_3()
-        .py_1p5()
-        .rounded_sm()
+        .py_2()
+        .rounded_lg()
         .transition_colors()
-        .duration(100.0)
+        .duration(120.0)
+        .ease_out()
         .selected(active)
         .text_color(move || theme().sidebar_foreground)
-        .hover(|s| s.bg(move || theme().secondary.opacity(0.6)))
-        .style_when(active, |s| {
+        .hover(|s| {
             s.bg(move || theme().secondary)
                 .text_color(move || theme().foreground)
+        })
+        .style_when(active, |s| {
+            s.bg(move || theme().sidebar_accent)
+                .text_color(move || theme().sidebar_accent_foreground)
         })
         .on_press(move || state.select_category(id()))
         .child(
             view()
                 .flex_row()
                 .items_center()
-                .gap_2()
+                .gap_2p5()
                 .min_w(px(0.0))
-                .child(
-                    text(move || category.with(|c| c.icon.clone().unwrap_or_default())).text_sm(),
-                )
+                .child(icon_view)
                 .child(
                     text(move || category.with(|c| c.name.clone()))
                         .text_sm()
+                        .font_weight(FontWeight::MEDIUM)
                         .number_of_lines(1),
                 ),
         )
@@ -179,23 +267,25 @@ fn nav_link(state: AppState, route: Route, label: &'static str, glyph: Icon) -> 
     button()
         .flex_row()
         .items_center()
-        .gap_2()
+        .gap_2p5()
         .w_full()
         .px_3()
-        .py_1p5()
-        .rounded_sm()
+        .py_2()
+        .rounded_lg()
         .transition_colors()
+        .duration(120.0)
+        .ease_out()
         .selected(active)
-        .text_color(move || theme().muted_foreground)
+        .text_color(move || theme().sidebar_foreground)
         .hover(|s| {
-            s.bg(move || theme().secondary.opacity(0.6))
-                .text_color(move || theme().foreground)
-        })
-        .style_when(active, |s| {
             s.bg(move || theme().secondary)
                 .text_color(move || theme().foreground)
         })
+        .style_when(active, |s| {
+            s.bg(move || theme().sidebar_accent)
+                .text_color(move || theme().sidebar_accent_foreground)
+        })
         .on_press(move || state.navigate(route))
         .child(icon(glyph))
-        .child(text(label).text_sm())
+        .child(text(label).text_sm().font_weight(FontWeight::MEDIUM))
 }

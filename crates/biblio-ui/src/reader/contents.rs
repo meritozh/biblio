@@ -147,45 +147,64 @@ pub(super) fn list(
                             return text(label).text_sm().py_1().into_element();
                         };
                         let active = move || current.get() == Some(pos.index());
-                        button()
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .gap_2()
+                        view()
                             .w_full()
-                            .px_4()
-                            .py_1p5()
-                            .pl(px(if volume { 16.0 } else { 28.0 }))
-                            .accessibility_label(label)
-                            .selected(active)
-                            .text_color(move || theme().sidebar_foreground)
-                            .hover(|s| s.bg(move || theme().secondary.opacity(0.6)))
-                            .style_when(active, |s| {
-                                s.bg(move || theme().secondary)
-                                    .text_color(move || theme().foreground)
-                            })
-                            .on_press(move || {
-                                if super::kit::compact() {
-                                    open.set(false);
-                                }
-                                session.reveal(at.into());
-                            })
+                            .px_2()
+                            .py(px(1.0))
                             .child(
-                                text(name)
-                                    .text_sm()
-                                    .font_weight(if volume {
-                                        FontWeight::SEMIBOLD
-                                    } else {
-                                        FontWeight::NORMAL
+                                button()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .w_full()
+                                    .rounded_lg()
+                                    .px_3()
+                                    .py_1p5()
+                                    .pl(px(if volume { 12.0 } else { 24.0 }))
+                                    .accessibility_label(label)
+                                    .selected(active)
+                                    .transition_colors()
+                                    .duration(120.0)
+                                    .ease_out()
+                                    .text_color(move || crate::ui::token("on-surface-variant"))
+                                    .hover(|s| {
+                                        s.bg(move || theme().secondary)
+                                            .text_color(move || theme().foreground)
                                     })
-                                    .number_of_lines(2)
-                                    .flex_1()
-                                    .min_w(px(0.0)),
-                            )
-                            .child(
-                                text(item.words.to_string())
-                                    .text_xs()
-                                    .text_color(move || theme().muted_foreground),
+                                    .style_when(active, |s| {
+                                        s.bg(move || theme().primary)
+                                            .text_color(move || theme().primary_foreground)
+                                    })
+                                    .on_press(move || {
+                                        if super::kit::compact() {
+                                            open.set(false);
+                                        }
+                                        session.reveal(at.into());
+                                    })
+                                    .child(
+                                        text(name)
+                                            .text_sm()
+                                            .font_weight(if volume {
+                                                FontWeight::SEMIBOLD
+                                            } else {
+                                                FontWeight::NORMAL
+                                            })
+                                            .number_of_lines(2)
+                                            .flex_1()
+                                            .min_w(px(0.0)),
+                                    )
+                                    .child(
+                                        crate::ui::mono(item.words.to_string())
+                                            .text_xs()
+                                            .text_color(move || {
+                                                if active() {
+                                                    theme().primary_foreground.opacity(0.85)
+                                                } else {
+                                                    theme().muted_foreground
+                                                }
+                                            }),
+                                    ),
                             )
                             .into_element()
                     })

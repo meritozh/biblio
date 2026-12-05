@@ -4,9 +4,15 @@
 
 use crate::runtime::{Backend, backend};
 use biblio_core::commands::{
-    Category, category::category_list, schemas::SchemaDefinition, schemas::schema_list,
+    Category,
+    category::category_list,
+    schemas::{SchemaDefinition, schema_list},
+    settings::{settings_get, settings_set},
 };
 use nsh_core::prelude::*;
+
+/// The `app_settings` key for persisting Privacy Mode.
+pub const PRIVACY_MODE_KEY: &str = "privacy_mode";
 
 /// The pages of the sidebar (v0.10.0's routes).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -35,6 +41,12 @@ pub struct AppState {
     /// Whether `categories` has loaded once (the Library's "No categories
     /// yet" waits for it).
     pub categories_loaded: Signal<bool>,
+    /// Whether Privacy Mode is enabled (hides real grid card contents behind placeholders).
+    pub privacy_mode: Signal<bool>,
+    /// Whether `privacy_mode` has loaded once from settings.
+    pub privacy_mode_loaded: Signal<bool>,
+    privacy_mode_version: Signal<u64>,
+    owner: Owner,
     backend: Backend,
 }
 
@@ -50,8 +62,51 @@ impl AppState {
             visit: signal(0),
             schemas: signal_with(Vec::new(), SignalEquals::Never),
             categories_loaded: signal(false),
+            privacy_mode: signal(false),
+            privacy_mode_loaded: signal(false),
+            privacy_mode_version: signal(0),
+            owner: Owner::current(),
             backend: backend(),
         }
+    }
+
+    /// Loads the persisted `privacy_mode` setting into state.
+    pub fn load_privacy_mode(self) {
+        let version = self.privacy_mode_version.get_untracked();
+        self.owner.run(|| {
+            self.backend.run(
+                |lib| settings_get(lib, PRIVACY_MODE_KEY.into()),
+                move |value: Option<String>| {
+                    batch(|| {
+                        if self.privacy_mode_version.get_untracked() == version {
+                            self.privacy_mode.set(value.as_deref() == Some("true"));
+                        }
+                        self.privacy_mode_loaded.set(true);
+                    });
+                },
+                move |error| {
+                    log::warn!("settings_get({PRIVACY_MODE_KEY}) failed: {error}");
+                    self.privacy_mode_loaded.set(true);
+                },
+            );
+        });
+    }
+
+    /// Updates and persists `privacy_mode`.
+    pub fn set_privacy_mode(self, enabled: bool) {
+        batch(|| {
+            self.privacy_mode_version.update(|v| *v += 1);
+            self.privacy_mode.set(enabled);
+            self.privacy_mode_loaded.set(true);
+        });
+        let value = if enabled { "true" } else { "false" };
+        self.owner.run(|| {
+            self.backend.run(
+                move |lib| settings_set(lib, PRIVACY_MODE_KEY.into(), value.into()),
+                |()| {},
+                |error| log::error!("settings_set({PRIVACY_MODE_KEY}) failed: {error}"),
+            );
+        });
     }
 
     /// `loadCategories`: reloads the list and snaps the selection to a

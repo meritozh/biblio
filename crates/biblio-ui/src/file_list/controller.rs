@@ -167,6 +167,11 @@ impl Controller {
             })
         });
         this.follow_filter_key();
+        effect(move || {
+            if c.app.privacy_mode.get() && untracked(|| c.selection_mode.get()) {
+                c.exit_selection_mode();
+            }
+        });
         this
     }
 

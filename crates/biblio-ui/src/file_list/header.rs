@@ -104,7 +104,7 @@ fn normal_bar(c: Controller) -> impl IntoElement {
             move || !show_collections.get(),
             move || {
                 button_with(Variant::Outline, BtnSize::Sm, None, "Select")
-                    .disabled(move || c.visible.with(|v| v.ids.is_empty()))
+                    .disabled(move || c.app.privacy_mode.get() || c.visible.with(|v| v.ids.is_empty()))
                     .on_press(move || c.enter_selection_mode())
             },
         ))
@@ -170,9 +170,9 @@ fn file_controls(c: Controller) -> impl IntoElement {
                 view()
                     .ml(px(2.0))
                     .px(px(6.0))
-                    .rounded_full()
-                    .bg(move || theme().background.opacity(0.3))
-                    .child(text(move || count().to_string()).text_size(px(10.0)))
+                    .rounded_md()
+                    .bg(move || theme().background.opacity(0.25))
+                    .child(ui::mono(move || count().to_string()).text_size(px(10.0)))
             },
         ));
     let editor = FilterEditorProps {
@@ -281,10 +281,13 @@ fn file_controls(c: Controller) -> impl IntoElement {
                     .flex_row()
                     .items_center()
                     .h_8()
-                    .rounded_full()
+                    .rounded_lg()
                     .border_1()
                     .border_color(move || theme().border)
-                    .bg(move || theme().secondary.opacity(0.5))
+                    .bg(move || theme().card)
+                    .transition_colors()
+                    .duration(120.0)
+                    .ease_out()
                     .hover(|s| s.bg(move || theme().secondary))
                     .child(
                         button()
@@ -416,10 +419,13 @@ fn breadcrumb(c: Controller) -> impl IntoElement {
             .gap(px(6.0))
             .h_8()
             .px_3()
-            .rounded_full()
+            .rounded_lg()
             .border_1()
             .border_color(move || theme().border)
-            .bg(move || theme().secondary.opacity(0.4))
+            .bg(move || theme().card)
+            .transition_colors()
+            .duration(120.0)
+            .ease_out()
             .hover(|s| s.bg(move || theme().secondary))
             .accessibility_label("Back to collections")
             .on_press(move || {
@@ -434,8 +440,14 @@ fn breadcrumb(c: Controller) -> impl IntoElement {
                     .text_color(move || theme().muted_foreground),
             )
             .child(
-                text(move || c.read(|p| &p.breadcrumb).unwrap_or_default())
-                    .text_xs()
+                text(move || {
+                    if c.app.privacy_mode.get() {
+                        "Hidden".into()
+                    } else {
+                        c.read(|p| &p.breadcrumb).unwrap_or_default()
+                    }
+                })
+                .text_xs()
                     .font_weight(FontWeight::MEDIUM)
                     .number_of_lines(1u32)
                     .max_w(px(200.0)),

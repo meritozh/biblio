@@ -143,6 +143,15 @@ pub fn token_search_bar(props: TokenSearchBarProps) -> View {
         bar.state.with(|s| s.highlighted(len))
     });
     bind_keys(bar, focused, rows);
+    on_key("mod+k", move |_| {
+        let settings_open =
+            use_context::<crate::store::AppState>().is_some_and(|s| s.settings_open.get_untracked());
+        let reader_open =
+            use_context::<crate::reader::ReaderNav>().is_some_and(|r| r.is_open());
+        if !settings_open && !reader_open {
+            bar.field.focus();
+        }
+    });
 
     let conditions = props.conditions.clone();
     let tags = props.tags.clone();
@@ -184,18 +193,21 @@ pub fn token_search_bar(props: TokenSearchBarProps) -> View {
                 .gap(px(6.0))
                 .min_h(px(36.0))
                 .w_full()
-                .px_2()
+                .px_2p5()
                 .py_1()
-                .rounded_xl()
+                .rounded_lg()
                 .border_1()
                 .border_color(move || {
                     if focused.get() {
                         theme().ring
                     } else {
-                        theme().input
+                        theme().border
                     }
                 })
                 .bg(move || theme().card)
+                .transition_colors()
+                .duration(120.0)
+                .ease_out()
                 .child(
                     icon_sized(Icon::Search, 16.0)
                         .ml_1()
@@ -263,17 +275,34 @@ pub fn token_search_bar(props: TokenSearchBarProps) -> View {
                             bar.key(SearchKey::Enter);
                         }),
                 )
-                .child(when(shows_clear, move || {
-                    btn(Variant::Ghost, BtnSize::Icon)
-                        .size_7()
-                        .flex_shrink_0()
-                        .accessibility_label("Clear search")
-                        .on_press(move || {
-                            bar.act(|state, _| state.clear());
-                            bar.field.focus();
-                        })
-                        .child(icon_sized(Icon::X, 16.0))
-                })),
+                .child(
+                    when(shows_clear, move || {
+                        btn(Variant::Ghost, BtnSize::Icon)
+                            .size_7()
+                            .flex_shrink_0()
+                            .accessibility_label("Clear search")
+                            .on_press(move || {
+                                bar.act(|state, _| state.clear());
+                                bar.field.focus();
+                            })
+                            .child(icon_sized(Icon::X, 16.0))
+                    })
+                    .otherwise(|| {
+                        view()
+                            .px(px(6.0))
+                            .py(px(2.0))
+                            .flex_shrink_0()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(move || theme().border)
+                            .bg(move || theme().secondary)
+                            .child(
+                                crate::ui::mono_label("⌘K")
+                                    .text_size(px(11.0))
+                                    .text_color(move || theme().muted_foreground),
+                            )
+                    }),
+                ),
         )
         .child(when(
             move || rows.with(|r| !r.is_empty()),
@@ -362,13 +391,15 @@ fn chip(bar: Bar, c: ReadSignal<Condition>, describe: Rc<dyn Fn(&Condition) -> S
         .max_w(px(180.0))
         .px(px(6.0))
         .rounded_md()
-        .bg(move || theme().secondary)
+        .border_1()
+        .border_color(move || theme().border)
+        .bg(move || token("primary-container"))
         .child(
-            text(label)
+            crate::ui::mono(label)
                 .text_size(px(11.0))
                 .font_weight(FontWeight::MEDIUM)
                 .number_of_lines(1u32)
-                .text_color(move || theme().secondary_foreground),
+                .text_color(move || token("on-primary-container")),
         )
         .child(
             button()
@@ -393,12 +424,14 @@ fn pending_chip(bar: Bar) -> View {
         .h_6()
         .px(px(6.0))
         .rounded_md()
-        .bg(move || theme().primary.opacity(0.1))
+        .border_1()
+        .border_color(move || theme().border)
+        .bg(move || token("primary-container"))
         .child(
-            text(move || bar.state.with(|s| s.pending_label().unwrap_or_default()))
+            crate::ui::mono(move || bar.state.with(|s| s.pending_label().unwrap_or_default()))
                 .text_size(px(11.0))
                 .font_weight(FontWeight::MEDIUM)
-                .text_color(move || theme().primary),
+                .text_color(move || token("on-primary-container")),
         )
 }
 
@@ -413,52 +446,78 @@ fn list(
         .test_id("token-search-list")
         .role(AccessibilityRole::List)
         .w(move || width.get().map_or(px(320.0), |w| w))
-        .max_h(px(256.0))
-        .p_1()
+        .max_h(px(280.0))
         .rounded_xl()
         .border_1()
-        .border_color(move || theme().border.opacity(0.6))
+        .border_color(move || theme().border)
         .bg(move || theme().popover)
         .text_color(move || theme().popover_foreground)
         .shadow_lg()
-        .child(scroll().child(each(
-            move || rows.get().into_iter().enumerate().collect::<Vec<_>>(),
-            |(index, row): &(usize, SearchSuggestion)| format!("{index}:{}", row.label()),
-            move |row, _| {
-                let (index, suggestion) = row.get_untracked();
-                let selected = move || highlighted.get() == Some(index);
-                let hint = suggestion.hint();
-                let label: SharedString = suggestion.label().to_owned().into();
-                button()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .w_full()
-                    .px(px(10.0))
-                    .py_1p5()
-                    .rounded_lg()
-                    .style_when(selected, |s| {
-                        s.bg(move || theme().accent)
-                            .text_color(move || theme().accent_foreground)
-                    })
-                    .hover(|s| s.bg(move || theme().secondary.opacity(0.7)))
-                    .accessibility_label(label.clone())
-                    .selected(selected)
-                    .on_mouse_enter(move |_: &MouseEvent| bar.state.update(|s| s.hover(index)))
-                    .on_press(move || bar.choose(suggestion.clone()))
-                    .child(
-                        text(label)
-                            .text_sm()
-                            .font_weight(FontWeight::MEDIUM)
-                            .number_of_lines(1u32),
-                    )
-                    .child(hint.map(|hint| {
-                        text(hint)
-                            .ml_2()
-                            .flex_shrink_0()
-                            .text_size(px(11.0))
-                            .text_color(move || theme().muted_foreground)
-                    }))
-            },
-        )))
+        .overflow_hidden()
+        .child(
+            scroll()
+                .flex_shrink(1.0)
+                .min_h(px(0.0))
+                .max_h(px(240.0))
+                .child(view().p_1().child(each(
+                    move || rows.get().into_iter().enumerate().collect::<Vec<_>>(),
+                    |(index, row): &(usize, SearchSuggestion)| format!("{index}:{}", row.label()),
+                    move |row, _| {
+                        let (index, suggestion) = row.get_untracked();
+                        let selected = move || highlighted.get() == Some(index);
+                        let hint = suggestion.hint();
+                        let label: SharedString = suggestion.label().to_owned().into();
+                        button()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .w_full()
+                            .px(px(10.0))
+                            .py_1p5()
+                            .rounded_lg()
+                            .transition_colors()
+                            .duration(120.0)
+                            .ease_out()
+                            .style_when(selected, |s| {
+                                s.bg(move || theme().secondary)
+                                    .text_color(move || theme().foreground)
+                            })
+                            .hover(|s| s.bg(move || theme().secondary.opacity(0.7)))
+                            .accessibility_label(label.clone())
+                            .selected(selected)
+                            .on_mouse_enter(move |_: &MouseEvent| {
+                                bar.state.update(|s| s.hover(index))
+                            })
+                            .on_press(move || bar.choose(suggestion.clone()))
+                            .child(
+                                text(label)
+                                    .text_sm()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .number_of_lines(1u32),
+                            )
+                            .child(hint.map(|hint| {
+                                crate::ui::mono(hint)
+                                    .ml_2()
+                                    .flex_shrink_0()
+                                    .text_size(px(11.0))
+                                    .text_color(move || theme().muted_foreground)
+                            }))
+                    },
+                ))),
+        )
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .px_3()
+                .py_1p5()
+                .border_t_1()
+                .border_color(move || theme().border)
+                .bg(move || theme().secondary)
+                .child(
+                    crate::ui::mono_label("↑↓ Navigate · ↵ Select · Esc Dismiss")
+                        .text_size(px(11.0))
+                        .text_color(move || theme().muted_foreground),
+                ),
+        )
 }

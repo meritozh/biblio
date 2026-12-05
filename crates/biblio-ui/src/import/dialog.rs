@@ -82,7 +82,7 @@ impl ImportController {
                     .max_h(percentage(0.9))
                     .bg(move || theme().background)
                     .text_color(move || theme().foreground)
-                    .rounded_xl()
+                    .rounded_2xl()
                     .border_1()
                     .border_color(move || theme().border)
                     .shadow_lg()
@@ -96,11 +96,10 @@ impl ImportController {
                             .gap_3()
                             .child(ui::modal_title("Import"))
                             .child(
-                                text(move || {
+                                ui::mono_label(move || {
                                     let n = counts.get().total;
                                     format!("- {n} {}", if n == 1 { "file" } else { "files" })
                                 })
-                                .text_sm()
                                 .text_color(move || theme().muted_foreground),
                             ),
                     )
@@ -130,8 +129,7 @@ impl ImportController {
                             .justify_between()
                             .gap_3()
                             .child(
-                                text(move || counts.get().summary())
-                                    .text_xs()
+                                ui::mono_label(move || counts.get().summary())
                                     .text_color(move || theme().muted_foreground),
                             )
                             .child(
@@ -178,7 +176,10 @@ impl ImportController {
                             .child(
                                 button()
                                     .p_1()
-                                    .rounded_xl()
+                                    .rounded_lg()
+                                    .transition_colors()
+                                    .duration(120.0)
+                                    .ease_out()
                                     .opacity(0.6)
                                     .text_color(move || theme().muted_foreground)
                                     .hover(|s| {
@@ -260,7 +261,7 @@ impl ImportController {
                     when(
                         move || counts.get().of_tab(key) == 0,
                         || {
-                            text("0")
+                            ui::mono("0")
                                 .text_xs()
                                 .text_color(move || theme().muted_foreground.opacity(0.6))
                         },
@@ -272,7 +273,7 @@ impl ImportController {
                             .h_5()
                             .justify_center()
                             .child(
-                                text(move || counts.get().of_tab(key).to_string())
+                                ui::mono(move || counts.get().of_tab(key).to_string())
                                     .text_size(px(11.0)),
                             )
                     }),
@@ -283,13 +284,15 @@ impl ImportController {
             .self_start()
             .gap_1()
             .p_1()
-            .rounded_xl()
-            .bg(move || theme().muted)
+            .rounded_lg()
+            .border_1()
+            .border_color(move || theme().border)
+            .bg(move || theme().secondary)
             .indicator_style(|s| {
                 s.top_1()
                     .bottom_1()
-                    .rounded_lg()
-                    .bg(move || theme().background)
+                    .rounded_md()
+                    .bg(move || theme().card)
                     .shadow_sm()
             })
             .child(item(TabKey::Review, "Review", BadgeVariant::Orange))
@@ -391,9 +394,18 @@ impl ImportController {
         let toggle_path = path.clone();
         let select_path = path.clone();
         let form_path = path.clone();
+        let expanded_border = is_expanded.clone();
         ui::card()
             .border_1()
-            .border_color(move || theme().border)
+            .border_color(move || {
+                if expanded_border() {
+                    theme().primary
+                } else if item.with(|i| i.duplicate_of().is_some()) {
+                    theme().destructive.opacity(0.45)
+                } else {
+                    theme().border
+                }
+            })
             .p_3()
             .style_when(
                 move || tab_key != TabKey::Failed && !item.with(|i| i.selected),

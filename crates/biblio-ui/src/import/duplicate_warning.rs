@@ -132,11 +132,11 @@ pub fn duplicate_warning(
     let authors_new = new.clone();
     let new_size = format_bytes(info.new_size);
     view()
-        .rounded_lg()
+        .rounded_xl()
         .border_1()
-        .border_color(move || ui::token("warning").opacity(0.3))
-        .bg(move || ui::token("warning-muted"))
-        .p_3()
+        .border_color(move || theme().destructive.opacity(0.35))
+        .bg(move || theme().card)
+        .p_4()
         .gap_3()
         .on_press(|| {})
         .child(
@@ -144,7 +144,7 @@ pub fn duplicate_warning(
                 .flex_row()
                 .items_center()
                 .gap_2()
-                .text_color(move || ui::token("warning"))
+                .text_color(move || theme().destructive)
                 .child(ui::icon(Icon::AlertTriangle))
                 .child(
                     text(format!("Duplicate of \u{201c}{existing_name}\u{201d}"))
@@ -154,6 +154,11 @@ pub fn duplicate_warning(
         )
         .child(
             view()
+                .p_3()
+                .rounded_lg()
+                .border_1()
+                .border_color(move || theme().border)
+                .bg(move || theme().background)
                 .gap(px(6.0))
                 .child(
                     view()
@@ -161,17 +166,13 @@ pub fn duplicate_warning(
                         .gap_3()
                         .child(view().w(px(LABEL_WIDTH)))
                         .child(
-                            text("Existing")
+                            ui::mono_label("Existing")
                                 .flex_1()
-                                .text_xs()
-                                .font_weight(FontWeight::MEDIUM)
                                 .text_color(move || theme().muted_foreground),
                         )
                         .child(
-                            text("New")
+                            ui::mono_label("New")
                                 .flex_1()
-                                .text_xs()
-                                .font_weight(FontWeight::MEDIUM)
                                 .text_color(move || theme().muted_foreground),
                         ),
                 )

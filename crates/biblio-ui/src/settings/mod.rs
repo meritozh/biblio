@@ -45,23 +45,30 @@ pub fn settings_dialog() -> impl IntoElement {
                 .flex_row()
                 .h(move || window().height * 0.85)
                 .overflow_hidden()
-                .rounded_xl()
+                .rounded_2xl()
                 .child(nav(section))
                 .child(
                     view()
                         .flex_1()
                         .min_h(px(0.0))
-                        .child(view().px_6().pt_5().pb_3().pr_14().child(ui::modal_title(
-                            move || {
-                                let current = section.get();
-                                SECTIONS
-                                    .iter()
-                                    .find(|(s, _, _)| *s == current)
-                                    .map(|(_, label, _)| SharedString::from(*label))
-                                    .unwrap_or_else(|| "Settings".into())
-                            },
-                        )))
-                        .child(scroll().flex_1().child(view().px_6().pb_6().gap_6().child(
+                        .child(
+                            view()
+                                .px_8()
+                                .pt_5()
+                                .pb_4()
+                                .pr_14()
+                                .border_b_1()
+                                .border_color(move || theme().border)
+                                .child(ui::modal_title(move || {
+                                    let current = section.get();
+                                    SECTIONS
+                                        .iter()
+                                        .find(|(s, _, _)| *s == current)
+                                        .map(|(_, label, _)| SharedString::from(*label))
+                                        .unwrap_or_else(|| "Settings".into())
+                                })),
+                        )
+                        .child(scroll().flex_1().child(view().px_8().py_6().gap_6().child(
                             dynamic(move || match section.get() {
                                 Section::General => untracked(general::section),
                                 Section::Storage => untracked(|| {
@@ -84,11 +91,16 @@ pub fn settings_dialog() -> impl IntoElement {
     )
 }
 
-/// A setting's title (`h3 text-sm font-semibold`) over its `text-xs` hint.
+/// A setting's title (`13px font-semibold`) over its `text-xs` hint.
 fn heading(title: &'static str, hint: &'static str) -> View {
     view()
-        .child(text(title).text_sm().font_weight(FontWeight::SEMIBOLD))
-        .child(ui::muted(hint).text_xs())
+        .gap(px(2.0))
+        .child(text(title).text_size(px(13.0)).font_weight(FontWeight::SEMIBOLD))
+        .child(
+            text(hint)
+                .text_xs()
+                .text_color(move || ui::token("on-surface-variant")),
+        )
 }
 
 /// A section's "Loading..." while its values load.
@@ -164,7 +176,9 @@ fn error_box(message: impl Fn() -> String + 'static, dismiss: Option<Box<dyn Fn(
         .gap_2()
         .p_2()
         .rounded_lg()
-        .bg(move || theme().destructive.opacity(0.05))
+        .border_1()
+        .border_color(move || theme().destructive.opacity(0.3))
+        .bg(move || theme().destructive.opacity(0.06))
         .text_color(move || theme().destructive)
         .child(ui::icon_sized(Icon::AlertCircle, 12.0).mt(px(2.0)))
         .child(text(message).text_xs().flex_1().min_w(px(0.0)))
@@ -180,43 +194,60 @@ fn error_box(message: impl Fn() -> String + 'static, dismiss: Option<Box<dyn Fn(
 
 fn nav(section: Signal<Section>) -> impl IntoElement {
     view()
-        .w(px(180.0))
-        .py_4()
+        .w(px(196.0))
+        .p_4()
+        .justify_between()
         .border_r_1()
         .border_color(move || theme().border)
-        .bg(move || theme().muted.opacity(0.4))
+        .bg(move || theme().card)
         .child(
-            text("Settings")
-                .px_4()
-                .pb_3()
-                .text_lg()
-                .font_weight(FontWeight::SEMIBOLD),
+            view()
+                .gap_3()
+                .child(
+                    ui::serif_text("Settings")
+                        .px_2()
+                        .text_size(px(20.0))
+                        .line_height(px(28.0)),
+                )
+                .child(view().gap_1().children(SECTIONS.into_iter().map(
+                    move |(id, label, glyph)| {
+                        let active = move || section.get() == id;
+                        button()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .px_3()
+                            .py_2()
+                            .rounded_lg()
+                            .transition_colors()
+                            .duration(120.0)
+                            .ease_out()
+                            .selected(active)
+                            .text_color(move || ui::token("on-surface-variant"))
+                            .hover(|s| {
+                                s.bg(move || theme().secondary)
+                                    .text_color(move || theme().foreground)
+                            })
+                            .style_when(active, |s| {
+                                s.bg(move || ui::token("primary-container"))
+                                    .text_color(move || ui::token("on-primary-container"))
+                            })
+                            .on_press(move || section.set(id))
+                            .child(icon(glyph))
+                            .child(text(label).text_sm().font_weight(FontWeight::MEDIUM))
+                    },
+                ))),
         )
-        .child(view().gap_1().px_2().children(SECTIONS.into_iter().map(
-            move |(id, label, glyph)| {
-                let active = move || section.get() == id;
-                button()
-                    .flex_row()
-                    .items_center()
-                    .gap_2()
-                    .px_3()
-                    .py_2()
-                    .rounded_xl()
-                    .transition_colors()
-                    .duration(200.0)
-                    .selected(active)
-                    .text_color(move || theme().muted_foreground)
-                    .hover(|s| {
-                        s.bg(move || theme().secondary)
-                            .text_color(move || theme().foreground)
-                    })
-                    .style_when(active, |s| {
-                        s.bg(move || theme().primary.opacity(0.1))
-                            .text_color(move || theme().primary)
-                    })
-                    .on_press(move || section.set(id))
-                    .child(icon(glyph))
-                    .child(text(label).text_sm().font_weight(FontWeight::MEDIUM))
-            },
-        )))
+        .child(
+            view()
+                .pt_3()
+                .px_2()
+                .border_t_1()
+                .border_color(move || theme().border)
+                .child(
+                    ui::mono_label(concat!("Biblio v", env!("CARGO_PKG_VERSION")))
+                        .text_size(px(11.0))
+                        .text_color(move || theme().muted_foreground),
+                ),
+        )
 }

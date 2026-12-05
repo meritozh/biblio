@@ -13,10 +13,11 @@ fn face(content: Text, ty: &Typography, heading: bool) -> Text {
         .line_height(px(size * ty.leading))
         .letter_spacing(px(ty.spacing));
     if heading {
-        el = el.font_weight(FontWeight::SEMIBOLD);
+        el = el.font_weight(FontWeight::MEDIUM);
     }
-    if let Some(family) = &ty.family {
-        el = el.font_family(family.clone());
+    match &ty.family {
+        Some(family) => el = el.font_family(family.clone()),
+        None => el = el.font_family(crate::ui::serif),
     }
     el
 }

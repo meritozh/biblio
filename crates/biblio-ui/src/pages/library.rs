@@ -323,7 +323,7 @@ pub fn page() -> AnyElement {
     follow_storage(home);
 
     let body = computed(move || {
-        if !app.categories_loaded.get() {
+        if !app.categories_loaded.get() || !app.privacy_mode_loaded.get() {
             Body::Loading
         } else if app.categories.with(Vec::is_empty) {
             Body::NoCategories
@@ -347,25 +347,81 @@ pub fn page() -> AnyElement {
             view()
                 .flex_1()
                 .relative()
-                .child(ui::page_header(
-                    Icon::Library,
-                    "Library",
-                    Some(Box::new(move || {
-                        let total = handle.total();
-                        format!(
-                            "— {total} {}",
-                            if total == 1 { "volume" } else { "volumes" }
+                .child(
+                    // Top Command Bar: token search on the left, quick actions on the right.
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap_4()
+                        .px_8()
+                        .py_4()
+                        .border_b_1()
+                        .border_color(move || theme().border)
+                        .bg(move || theme().background)
+                        .window_drag(true)
+                        .child(
+                            view()
+                                .flex_1()
+                                .max_w(px(520.0))
+                                .min_w(px(220.0))
+                                .window_drag(false)
+                                .child(token_search_bar(TokenSearchBarProps {
+                                    text: home.search_query,
+                                    on_commit: Rc::new(move |query: String| {
+                                        home.debounced_query.set(query.trim().to_owned())
+                                    }),
+                                    conditions: reader(move || home.conditions.get()),
+                                    on_conditions_change: Rc::new(move |next| {
+                                        home.conditions.set(next)
+                                    }),
+                                    tags: reader(move || home.actions.tags.get()),
+                                    authors: reader(move || home.actions.authors.get()),
+                                    placeholder: "Search or filter: tag, author, cache…",
+                                })),
                         )
-                        .into()
-                    })),
-                    Some(header_actions(home, import).into_element()),
-                ))
+                        .child(header_actions(home, import)),
+                )
                 .child(
                     view()
                         .flex_1()
                         .overflow_hidden()
                         .px_8()
                         .py_6()
+                        .child(
+                            view()
+                                .flex_row()
+                                .items_baseline()
+                                .gap_3()
+                                .pb_4()
+                                .child(
+                                    ui::serif_text("Library")
+                                        .text_size(px(28.0))
+                                        .line_height(px(36.0))
+                                        .letter_spacing(px(-0.25))
+                                        .text_color(move || theme().foreground)
+                                        .role(AccessibilityRole::Header),
+                                )
+                                .child(
+                                    view()
+                                        .px_2()
+                                        .py(px(2.0))
+                                        .rounded_md()
+                                        .border_1()
+                                        .border_color(move || theme().border)
+                                        .bg(move || theme().card)
+                                        .child(
+                                            ui::mono_label(move || {
+                                                let total = handle.total();
+                                                format!(
+                                                    "— {total} {}",
+                                                    if total == 1 { "volume" } else { "volumes" }
+                                                )
+                                            })
+                                            .text_color(move || theme().muted_foreground),
+                                        ),
+                                ),
+                        )
                         .child(when(
                             move || home.storage_configured.get() == Some(false),
                             move || {
@@ -414,26 +470,47 @@ enum Body {
     List,
 }
 
-/// The token search, Lucky and the import button.
+/// Privacy toggle, Lucky, and the Add button in the top command bar.
 fn header_actions(home: Home, import: ImportController) -> View {
-    let commit = home.debounced_query;
-    let actions = home.actions;
+    let privacy_on = move || home.app.privacy_mode.get();
     view()
         .flex_row()
         .items_center()
         .gap_2()
+        .flex_shrink_0()
+        .window_drag(false)
         .child(
-            view()
-                .w(px(400.0))
-                .child(token_search_bar(TokenSearchBarProps {
-                    text: home.search_query,
-                    on_commit: Rc::new(move |query: String| commit.set(query.trim().to_owned())),
-                    conditions: reader(move || home.conditions.get()),
-                    on_conditions_change: Rc::new(move |next| home.conditions.set(next)),
-                    tags: reader(move || actions.tags.get()),
-                    authors: reader(move || actions.authors.get()),
-                    placeholder: "Search or filter: tag, author, cache…",
-                })),
+            ui::btn(Variant::Outline, BtnSize::Sm)
+                .h_9()
+                .gap_1p5()
+                .accessibility_label("Toggle privacy mode")
+                .selected(privacy_on)
+                .style_when(privacy_on, |s| {
+                    s.bg(move || ui::token("primary-container"))
+                        .border_color(move || theme().primary)
+                        .text_color(move || ui::token("on-primary-container"))
+                })
+                .on_press(move || {
+                    home.app
+                        .set_privacy_mode(!home.app.privacy_mode.get_untracked())
+                })
+                .child(dynamic(move || {
+                    let on = privacy_on();
+                    untracked(move || {
+                        ui::icon_sized(if on { Icon::EyeOff } else { Icon::Eye }, 15.0)
+                            .into_element()
+                    })
+                }))
+                .child(ui::btn_label(
+                    move || {
+                        if privacy_on() {
+                            "Privacy: On"
+                        } else {
+                            "Privacy: Off"
+                        }
+                    },
+                    BtnSize::Sm,
+                )),
         )
         .child(
             ui::btn(Variant::Outline, BtnSize::Sm)
@@ -445,7 +522,7 @@ fn header_actions(home: Home, import: ImportController) -> View {
                         || home.lucky.refreshing.get()
                 })
                 .on_press(move || home.lucky())
-                .child(icon(Icon::Dices))
+                .child(icon(Icon::Dices).text_color(move || theme().primary))
                 .child(ui::btn_label("Lucky", BtnSize::Sm)),
         )
         .child(import.file_picker_button(move || home.storage_configured.get() == Some(false)))
