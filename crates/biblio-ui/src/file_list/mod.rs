@@ -109,6 +109,8 @@ pub struct FileListProps {
     pub breadcrumb: Reader<Option<SharedString>>,
     /// The back chip's action.
     pub on_back: Option<Rc<dyn Fn()>>,
+    /// Horizontal outer gutter shared between the header and card covers.
+    pub gutter_x: f32,
 }
 
 impl Default for FileListProps {
@@ -144,6 +146,7 @@ impl Default for FileListProps {
             on_open_collection: None,
             breadcrumb: reader(|| None),
             on_back: None,
+            gutter_x: 0.0,
         }
     }
 }

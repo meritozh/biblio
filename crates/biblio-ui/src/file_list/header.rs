@@ -36,6 +36,7 @@ pub const VIEW_MODE_OPTIONS: [(ViewMode, &str); 3] = [
 pub(crate) fn header(c: Controller) -> impl IntoElement {
     view()
         .flex_shrink_0()
+        .px(px(c.prop(|p| p.gutter_x)))
         .child(when(c.selection_mode, move || selection_bar(c)).otherwise(move || normal_bar(c)))
         .child(when(
             move || c.read(|p| &p.breadcrumb).is_some(),

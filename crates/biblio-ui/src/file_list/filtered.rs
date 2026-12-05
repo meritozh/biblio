@@ -217,6 +217,7 @@ pub fn filtered_file_list(props: FilteredFileListProps) -> AnyElement {
         conditions: Some(reader(move || extra.get())),
         on_conditions_change: Some(Rc::new(move |next: Vec<Condition>| extra.set(next))),
         apply_conditions_client_side: reader(|| false),
+        gutter_x: 32.0,
         ..FileListProps::default()
     };
 
@@ -299,9 +300,12 @@ pub fn filtered_file_list(props: FilteredFileListProps) -> AnyElement {
                 ),
         )
         .child(
-            view().flex_1().px_8().py_6().overflow_hidden().child(
-                when(move || handle.loading(), ui::loading_state)
-                    .otherwise(move || file_list(list_props.clone())),
+            view().flex_1().py_6().overflow_hidden().child(
+                when(
+                    move || handle.loading(),
+                    || view().px_8().child(ui::loading_state()),
+                )
+                .otherwise(move || file_list(list_props.clone())),
             ),
         )
         .into_element()

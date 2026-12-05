@@ -5,15 +5,24 @@ use crate::{
     model::{FileEntry, file_store::file_store},
     runtime::backend,
     transfers::transfers,
-    ui::{self, BtnSize, Icon, Variant, btn, icon},
+    ui::{self, BtnSize, Icon, Variant, btn, icon, icon_sized, token},
 };
 use biblio_core::commands::{
     cache::{cache_clear, cache_open},
     file::update_favorite::file_set_favorite,
     text_open::Entry,
 };
+use nsh_base::{button, theme};
 use nsh_core::prelude::*;
 use std::collections::HashMap;
+
+/// Visual variant for the card context menu's `…` trigger button.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TriggerStyle {
+    Standard,
+    EditorialGhost,
+    ArtworkOverlay,
+}
 
 /// The actions of one file: Open, Edit, favorite, Delete, Show in Finder,
 /// Copy Path, and the storage actions its state allows (Upload to cloud,
@@ -25,6 +34,23 @@ pub fn file_context_menu(
     on_edit: Callback<FileEntry>,
     on_delete: Callback<FileEntry>,
     remote_enabled: Reader<bool>,
+) -> impl IntoElement {
+    file_context_menu_with_style(
+        file,
+        on_edit,
+        on_delete,
+        remote_enabled,
+        TriggerStyle::Standard,
+    )
+}
+
+/// Same action menu as [`file_context_menu`], selecting `style` for the `…` trigger.
+pub(crate) fn file_context_menu_with_style(
+    file: Reader<Option<FileEntry>>,
+    on_edit: Callback<FileEntry>,
+    on_delete: Callback<FileEntry>,
+    remote_enabled: Reader<bool>,
+    style: TriggerStyle,
 ) -> impl IntoElement {
     let files = file_store();
     let backend = backend();
@@ -153,17 +179,46 @@ pub fn file_context_menu(
         }
     };
 
-    let trigger = btn(Variant::Ghost, BtnSize::Icon)
-        .size_8()
-        .accessibility_label(move || -> Option<SharedString> {
-            let name = file.with(|f| {
-                f.as_ref()
-                    .map(|f| f.display_name.clone())
-                    .unwrap_or_default()
-            });
-            Some(format!("Actions for {name}").into())
-        })
-        .child(icon(Icon::MoreHorizontal));
+    let label = move || -> Option<SharedString> {
+        let name = file.with(|f| {
+            f.as_ref()
+                .map(|f| f.display_name.clone())
+                .unwrap_or_default()
+        });
+        Some(format!("Actions for {name}").into())
+    };
+    let compact_trigger = || {
+        button()
+            .size(px(22.0))
+            .items_center()
+            .justify_center()
+            .rounded_sm()
+            .transition_colors()
+            .duration(120.0)
+            .ease_out()
+            .cursor_pointer()
+            .focus_visible(|s| s.outline(px(2.0)).outline_color(move || theme().ring))
+            .accessibility_label(label)
+            .child(icon_sized(Icon::MoreHorizontal, 14.0))
+    };
+    let trigger = match style {
+        TriggerStyle::Standard => btn(Variant::Ghost, BtnSize::Icon)
+            .size_8()
+            .accessibility_label(label)
+            .child(icon(Icon::MoreHorizontal)),
+        TriggerStyle::EditorialGhost => compact_trigger()
+            .text_color(move || theme().muted_foreground)
+            .hover(|s| {
+                s.bg(move || theme().foreground.opacity(0.07))
+                    .text_color(move || theme().foreground)
+            }),
+        TriggerStyle::ArtworkOverlay => compact_trigger()
+            .border_1()
+            .border_color(move || token("cover-overlay-border"))
+            .bg(move || token("cover-overlay-bg"))
+            .text_color(move || token("cover-overlay-fg"))
+            .hover(|s| s.bg(move || token("cover-overlay-bg-hover"))),
+    };
 
     ui::dropdown(trigger)
         .align(Align::End)

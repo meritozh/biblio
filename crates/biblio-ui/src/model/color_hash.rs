@@ -1,8 +1,8 @@
-//! `src/lib/colorHash.ts`: the procedural cover gradient of a file, seeded
-//! from its tag set so files with the same tags share a look.
+//! `src/lib/colorHash.ts`: the procedural novel cover border and tag accent
+//! color of a file, seeded from its tag set so files with the same tags share
+//! a look.
 
 use biblio_core::commands::Tag;
-use nsh_core::Color;
 
 const FNV_OFFSET_BASIS: u32 = 0x811c_9dc5;
 const FNV_PRIME: u32 = 0x0100_0193;
@@ -29,40 +29,27 @@ pub fn tag_seed(tags: &[Tag], fallback_id: i64) -> u32 {
     fnv1a(&key)
 }
 
-/// `CoverGradient`: draw with `.bg_linear(deg(angle)).gradient_from(from)
-/// .gradient_to(to)`.
-#[derive(Clone, Copy, PartialEq, Debug)]
-pub struct CoverGradient {
-    /// `oklch(0.92 0.075 hueA)`.
-    pub from: Color,
-    /// `oklch(0.78 0.10 hueB)`.
-    pub to: Color,
-    /// CSS degrees, a multiple of 15 in `0..=165`.
-    pub angle: f32,
-}
+/// Curated novel-cover accent theme tokens defined in `resources/theme.json`.
+pub const ACCENT_TOKENS: [&str; 8] = [
+    "novel-accent-ochre",
+    "novel-accent-indigo",
+    "novel-accent-pine",
+    "novel-accent-burgundy",
+    "novel-accent-plum",
+    "novel-accent-rust",
+    "novel-accent-teal",
+    "novel-accent-slate",
+];
 
-/// The two hues and the angle `gradientFromSeed` derives from a seed.
-fn gradient_parts(seed: u32) -> (u32, u32, u32) {
-    let hue_a = seed % 360;
-    let hue_b = (hue_a + 30 + ((seed >> 8) % 60)) % 360;
-    let angle = ((seed >> 16) % 12) * 15;
-    (hue_a, hue_b, angle)
-}
-
-/// `gradientFromSeed`.
-pub fn gradient_from_seed(seed: u32) -> CoverGradient {
-    let (hue_a, hue_b, angle) = gradient_parts(seed);
-    let oklch = |css: String| Color::parse(&css).unwrap_or(Color::TRANSPARENT);
-    CoverGradient {
-        from: oklch(format!("oklch(0.92 0.075 {hue_a})")),
-        to: oklch(format!("oklch(0.78 0.10 {hue_b})")),
-        angle: angle as f32,
-    }
+/// Selects one of the curated novel-cover accent theme tokens from `seed`.
+pub fn accent_token_from_seed(seed: u32) -> &'static str {
+    ACCENT_TOKENS[(seed as usize) % ACCENT_TOKENS.len()]
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashSet;
 
     fn tag(id: i64) -> Tag {
         Tag {
@@ -92,15 +79,42 @@ mod tests {
     }
 
     #[test]
-    fn gradient_parts_follow_the_ts_formula() {
-        let seed = 0x1234_5678_u32;
-        let (a, b, angle) = gradient_parts(seed);
-        assert_eq!(a, seed % 360);
-        assert_eq!(b, (a + 30 + ((seed >> 8) % 60)) % 360);
-        assert_eq!(angle, ((seed >> 16) % 12) * 15);
-        let g = gradient_from_seed(seed);
-        assert_eq!(g.angle, angle as f32);
-        assert!(!g.from.is_transparent() && !g.to.is_transparent());
-        assert_ne!(g.from, g.to);
+    fn accent_tokens_cover_palette_and_exist_in_theme() {
+        let seen: HashSet<&str> = (0..ACCENT_TOKENS.len() as u32)
+            .map(accent_token_from_seed)
+            .collect();
+        assert_eq!(seen.len(), ACCENT_TOKENS.len());
+
+        let (theme, ignored) =
+            nsh_base::Theme::from_json_lenient(include_str!("../../resources/theme.json"))
+                .expect("theme.json parses");
+        assert!(ignored.is_empty(), "ignored theme keys: {ignored:?}");
+
+        for name in ACCENT_TOKENS
+            .iter()
+            .copied()
+            .chain(["novel-cover-top", "novel-cover-bottom"])
+        {
+            let color = theme
+                .color(name)
+                .unwrap_or_else(|| panic!("missing theme token {name}"));
+            assert_ne!(
+                color.light, color.dark,
+                "token {name} should adapt between light and dark themes"
+            );
+        }
+
+        for name in [
+            "cover-overlay-bg",
+            "cover-overlay-bg-hover",
+            "cover-overlay-border",
+            "cover-overlay-fg",
+            "cover-overlay-star",
+        ] {
+            assert!(
+                theme.color(name).is_some(),
+                "missing cover overlay token {name}"
+            );
+        }
     }
 }

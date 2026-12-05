@@ -7,12 +7,12 @@
 use biblio_core::{
     Library,
     commands::{
-        category::category_create, file::collections::Collection,
+        Tag, category::category_create, file::collections::Collection,
         file::create_replace::file_create, settings::settings_set,
     },
 };
 use biblio_ui::{
-    file_list::{FileListProps, callback, file_list, reader},
+    file_list::{FileListProps, callback, file_list, novel_cover, reader},
     model::{
         FileEntry, SortKey, ViewMode,
         file_store::{FetchFilesParams, fetch_files, provide_file_store, use_view},
@@ -590,5 +590,68 @@ fn the_filtered_list_fetches_with_its_seed_and_goes_back() -> Result<(), String>
     app.wait_for("text:— 2 volumes")?;
     app.press("label:Back to Tags")?;
     app.wait_for("text:back: 1")?;
+    Ok(())
+}
+
+fn tag(id: i64, name: &str) -> Tag {
+    Tag {
+        id,
+        name: name.to_owned(),
+        color: None,
+        created_at: String::new(),
+    }
+}
+
+#[component]
+fn NovelCoverHarness() -> impl IntoElement {
+    let tags = signal(vec![
+        tag(1, "Sci-Fi"),
+        tag(2, "Classic"),
+        tag(3, "ThirdTag"),
+    ]);
+    view()
+        .p_4()
+        .gap_3()
+        .child(
+            view()
+                .w(px(164.0))
+                .h(px(246.0))
+                .child(novel_cover(
+                    move || tags.get(),
+                    || 7,
+                    || "Foundation".to_owned(),
+                    || Some("42%".to_owned()),
+                )),
+        )
+        .child(press("Single tag", move || {
+            tags.set(vec![tag(4, "Mystery")]);
+        }))
+        .child(press("Clear tags", move || {
+            tags.set(Vec::new());
+        }))
+}
+
+#[test]
+fn novel_cover_shows_first_two_tags_inside_frame_and_updates_reactively() -> Result<(), String> {
+    let root = Root::new::<NovelCoverHarness>(|| ())
+        .tokens(nsh_base::tokens_of(Some(include_str!("../resources/theme.json"))).unwrap());
+    let mut app = Headless::start(EngineConfig {
+        viewport: Size::new(Points(480.0), Points(480.0)),
+        ..EngineConfig::new(root)
+    })
+    .unwrap();
+    app.wait_for("text:Foundation")?;
+    app.wait_for("text:42%")?;
+    app.wait_for("text:Sci-Fi")?;
+    app.wait_for("text:Classic")?;
+    assert!(!app.screen().matches("text:ThirdTag")?);
+
+    app.press("text:Single tag")?;
+    app.wait_for("text:Mystery")?;
+    app.wait_for_gone("text:Sci-Fi", Duration::from_secs(5))?;
+    app.wait_for_gone("text:Classic", Duration::from_secs(5))?;
+
+    app.press("text:Clear tags")?;
+    app.wait_for_gone("text:Mystery", Duration::from_secs(5))?;
     Ok(())
 }
