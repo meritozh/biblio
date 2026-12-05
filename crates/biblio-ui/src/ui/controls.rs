@@ -1,7 +1,7 @@
 //! Buttons, inputs, badges and the other small controls of v0.10.0's
 //! `components/ui/`.
 
-use super::{Icon, icon, token};
+use super::{Icon, icon, icon_sized, token};
 use nsh_base::{
     ButtonElement, CheckboxElement, ProgressElement, SelectElement, SelectEntry, SelectItem,
     SwitchElement, button, checkbox, input, progress, select, switch, theme,
@@ -267,13 +267,20 @@ pub fn toggle_switch(checked: impl Fn() -> bool + 'static) -> SwitchElement {
 
 /// A checkbox in the shadcn look.
 pub fn check_box(checked: impl Fn() -> bool + 'static) -> CheckboxElement {
+    let checked = std::rc::Rc::new(checked);
+    let mark = checked.clone();
     checkbox()
-        .checked(checked)
+        .checked(move || checked())
         .flex_row()
         .items_center()
         .gap_2()
         .indicator_class(
             "size-4 items-center justify-center rounded-sm border border-primary checked:bg-primary checked:text-primary-foreground",
+        )
+        .indicator(
+            icon_sized(Icon::Check, 12.0)
+                .text_color(move || theme().primary_foreground)
+                .style_when(move || !mark(), |s| s.hidden()),
         )
 }
 

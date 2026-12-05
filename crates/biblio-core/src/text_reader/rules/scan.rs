@@ -187,7 +187,7 @@ pub fn survey(
     let detected = winner.map(|card| card.id.clone());
     let auto = RuleCard {
         id: AUTO_ID.into(),
-        name: "自动检测".into(),
+        name: "Auto-detect".into(),
         stats: winner.map_or_else(|| Ok(RuleStats::default()), |card| card.stats.clone()),
     };
     cards.insert(0, auto);

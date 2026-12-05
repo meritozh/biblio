@@ -430,7 +430,7 @@ impl Controls {
                 .unwrap_or_default()
         };
         let default = match &s.default_rule {
-            biblio_core::text_reader::store::DefaultRule::Auto => "自动检测".to_owned(),
+            biblio_core::text_reader::store::DefaultRule::Auto => "Auto-detect".to_owned(),
             biblio_core::text_reader::store::DefaultRule::Fixed(id) => name(id),
         };
         let custom = s

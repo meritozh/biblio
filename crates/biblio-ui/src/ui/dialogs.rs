@@ -35,6 +35,7 @@ pub fn modal(
                     .bg(move || theme().background)
                     .text_color(move || theme().foreground)
                     .rounded_2xl()
+                    .overflow_hidden()
                     .border_1()
                     .border_color(move || theme().border)
                     .shadow_lg()
