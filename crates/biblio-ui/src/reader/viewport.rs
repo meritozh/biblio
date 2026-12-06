@@ -10,6 +10,7 @@ use super::{
 use biblio_core::text_reader::{
     book::{Cursor as BookCursor, Hit, ReadingPosition, TextPoint, TextRow, Window},
     rules::{ContentKind, Contents},
+    store::Typography,
 };
 use nsh_core::prelude::*;
 use std::{
@@ -310,11 +311,20 @@ fn target_line_y(byte: usize, lines: &[(usize, f32)]) -> Option<f32> {
     lines.get(i.saturating_sub(1)).map(|(_, y)| *y)
 }
 
+#[derive(Clone, Debug, PartialEq)]
+struct LayoutSignature {
+    range: Range<usize>,
+    width_bits: u32,
+    typography: Typography,
+    heading: bool,
+    indent: bool,
+}
+
 struct Measurement {
-    element: ElementRef,
+    signature: LayoutSignature,
     // UTF-8 start and native y for each display line.
     lines: Vec<(usize, f32)>,
-    top: Option<f32>,
+    pad_top: f32,
 }
 
 #[derive(Clone, Copy)]
@@ -322,79 +332,95 @@ struct Viewport {
     session: ReaderSession,
     list: ElementRef,
     layout: Signal<Rc<Layout>>,
+    layout_gen: Stored<u64>,
+    width: Memo<f32>,
     measured: Stored<Rc<RefCell<HashMap<u64, Measurement>>>>,
-    first: Signal<Option<usize>>,
     offset: Stored<f32>,
     height: Stored<f32>,
-    content_height: Stored<f32>,
-    positioning: Stored<Option<TextPoint>>,
+    positioning: Stored<Option<(TextPoint, usize, u32, u64)>>,
+    target_seq: Stored<u64>,
+    visible_sampling: Stored<bool>,
+    visible_dirty: Stored<bool>,
+    pending_more: Stored<(bool, bool)>,
 }
 
 impl Viewport {
     fn visible(self) {
-        if self.session.destination.get_untracked().is_some() {
+        if self.session.destination.get_untracked().is_some() || self.list.node().is_none() {
             return;
         }
-        let Some(i) = self.first.get_untracked() else {
+        self.visible_dirty.replace(true);
+        if self.visible_sampling.replace(true) {
             return;
-        };
+        }
+        spawn(async move {
+            while self.visible_dirty.replace(false) {
+                let Some(pos) = self.list.measure_scroll_position().await else {
+                    break;
+                };
+                if self.session.destination.get_untracked().is_some() {
+                    break;
+                }
+                self.record_visible(pos);
+            }
+            self.visible_dirty.replace(false);
+            self.visible_sampling.replace(false);
+        });
+    }
+
+    fn record_visible(self, pos: ListScrollPosition) {
         let layout = self.layout.get_untracked();
-        let Some(row) = layout.rows.get(i) else {
+        let Some(row) = layout.rows.get(pos.index as usize) else {
             return;
         };
         let start = row.start();
-        let dy = self.offset.with(|y| *y);
-        let byte = self
+        let (byte, next_byte) = self
             .measured
             .with(|m| {
                 let map = m.borrow();
                 let m = map.get(&start.restart)?;
-                let within = dy - m.top?;
-                let line = m.lines.partition_point(|(_, y)| *y <= within + 0.5);
-                Some(m.lines.get(line.saturating_sub(1))?.0)
+                let within = pos.offset.0 - m.pad_top;
+                if within <= 0.5 {
+                    let end = m.lines.get(1).map(|(b, _)| *b);
+                    return Some((0, end));
+                }
+                let line = m.lines.partition_point(|(_, y)| *y <= within + 0.5).saturating_sub(1);
+                let start_b = m.lines.get(line)?.0;
+                let end_b = m.lines.get(line + 1).map(|(b, _)| *b);
+                Some((start_b, end_b))
             })
-            .unwrap_or(0);
-        self.session.visible(if byte == 0 {
+            .unwrap_or((0, None));
+        let at = if byte == 0 {
             start
         } else {
             row.p.point(row.range.start + byte).restart
-        });
-    }
-
-    fn measure(self, at: u64) {
-        let Some(el) = self
-            .measured
-            .with(|m| m.borrow().get(&at).map(|m| m.element))
-        else {
-            return;
         };
-        spawn(async move {
-            let a = el.measure();
-            let b = self.list.measure();
-            if let (Some(row), Some(list)) = (a.await, b.await) {
-                let y = self.offset.with(|y| *y) + row.page.y.0 - list.page.y.0;
-                self.measured.with(|m| {
-                    if let Some(m) = m.borrow_mut().get_mut(&at)
-                        && m.element.node() == el.node()
-                    {
-                        m.top = Some(y);
-                    }
-                });
-                self.visible();
-            }
+        let keep_point = self.session.anchor_point.get().filter(|p| {
+            let p_off = row.p.offset(*p);
+            p.restart.paragraph == start.paragraph
+                && p_off >= row.range.start + byte
+                && next_byte.is_none_or(|nb| p_off < row.range.start + nb)
         });
+        self.session.visible(at);
+        if let Some(p) = keep_point {
+            self.session.anchor_point.replace(Some(p));
+        }
     }
 
     fn target(self) {
         let Some(point) = self.session.destination.get_untracked() else {
             return;
         };
-        if self.positioning.get() == Some(point) {
+        if self.list.node().is_none() {
             return;
         }
         let data = self.layout.get_untracked();
+        let rev = self.layout_gen.get();
         let Some(i) = data.index(point) else {
-            self.session.destination.set(None);
+            self.positioning.replace(None);
+            if self.session.destination.get_untracked().is_some() {
+                self.session.destination.set(None);
+            }
             return;
         };
         let row = &data.rows[i];
@@ -402,23 +428,63 @@ impl Viewport {
             return;
         }
         let off = row.offset(point);
-        let line_y = self.measured.with(|m| {
+        let (line_y, pad_top) = self.measured.with(|m| {
             let map = m.borrow();
-            let lines = map.get(&row.start().restart).map(|m| m.lines.as_slice());
-            target_line_y(off, lines.unwrap_or_default())
+            let entry = map.get(&row.start().restart);
+            let lines = entry.map(|m| m.lines.as_slice()).unwrap_or_default();
+            let pad = entry.map_or(0., |m| m.pad_top);
+            (target_line_y(off, lines), pad)
         });
+        let scroll_y = line_y.map(|y| if y > 0. { y + pad_top } else { 0. });
+        let state = scroll_y.map(|y| (point, i, y.to_bits(), rev));
+        if state.is_some() && self.positioning.get() == state {
+            return;
+        }
+        self.pending_more.replace((false, false));
         self.list
-            .scroll_to_index(i as u32, Percentage(0.), px(-line_y.unwrap_or(0.)), false);
-        if line_y.is_some() {
-            self.positioning.replace(Some(point));
+            .scroll_to_index(i as u32, Percentage(0.), px(-scroll_y.unwrap_or(0.)), false);
+        let seq = self.target_seq.with(|n| {
+            *n += 1;
+            *n
+        });
+        let row_count = data.rows.len();
+        if let Some(state) = state {
+            self.positioning.replace(Some(state));
             spawn(async move {
                 next_frame().await;
-                if self.positioning.get() == Some(point) {
-                    self.positioning.replace(None);
-                    if self.session.destination.get_untracked() == Some(point) {
-                        self.session.destination.set(None);
-                        self.visible();
-                        self.edges();
+                if self.target_seq.get() != seq {
+                    return;
+                }
+                let pos = self.list.measure_scroll_position().await;
+                if self.target_seq.get() != seq {
+                    return;
+                }
+                self.positioning.replace(None);
+                if self.session.destination.get_untracked() == Some(point) {
+                    self.session.destination.set(None);
+                    if let Some(pos) = pos {
+                        self.record_visible(pos);
+                    }
+                    self.settle_edges(pos, row_count);
+                }
+            });
+        } else {
+            self.positioning.replace(None);
+            spawn(async move {
+                next_frame().await;
+                next_frame().await;
+                if self.target_seq.get() == seq
+                    && self.layout.with_untracked(|l| l.probe.is_none())
+                    && self.session.destination.get_untracked() == Some(point)
+                {
+                    self.session.destination.set(None);
+                    let len = self.layout.with_untracked(|l| l.rows.len());
+                    let pos = self.list.measure_scroll_position().await;
+                    if self.target_seq.get() == seq {
+                        if let Some(pos) = pos {
+                            self.record_visible(pos);
+                        }
+                        self.settle_edges(pos, len);
                     }
                 }
             });
@@ -428,24 +494,6 @@ impl Viewport {
     fn cell(self, row: Passage, heading: bool) -> AnyElement {
         let start = row.start().restart;
         let ty = self.session.state.get_untracked().typography.clone();
-        let el = element_ref();
-        self.measured.with(|m| {
-            m.borrow_mut().insert(
-                start,
-                Measurement {
-                    element: el,
-                    lines: Vec::new(),
-                    top: None,
-                },
-            )
-        });
-        let measured = self.measured.get();
-        cleanup(move || {
-            let mut m = measured.borrow_mut();
-            if m.get(&start).is_some_and(|m| m.element == el) {
-                m.remove(&start);
-            }
-        });
         let content = row.p.slice(row.range.clone());
         let content_is_empty = content.is_empty();
         let indent = row.is_refined_start() && !heading;
@@ -453,7 +501,40 @@ impl Viewport {
         let first = row.is_refined_start()
             || (row.range.start == 0 && !row.p.parts[0].1.continues_from_previous());
         let last = row.range.end == row.p.len && !row.p.parts.last().unwrap().1.continues_to_next;
-        let text = body.element_ref(&el).min_h(px(ty.size * ty.leading)).on(
+        let pad_top = if first && heading && start > 0 {
+            ty.size * 0.85
+        } else {
+            0.
+        };
+        let signature = LayoutSignature {
+            range: row.range.clone(),
+            width_bits: self.width.get_untracked().to_bits(),
+            typography: ty.clone(),
+            heading,
+            indent,
+        };
+        let event_sig = signature.clone();
+        self.measured.with(|m| {
+            let mut map = m.borrow_mut();
+            if let Some(existing) = map.get_mut(&start)
+                && existing.signature == signature
+            {
+                existing.pad_top = pad_top;
+            } else {
+                map.insert(
+                    start,
+                    Measurement {
+                        signature,
+                        lines: Vec::new(),
+                        pad_top,
+                    },
+                );
+            }
+        });
+        let text = body
+            .key(start.to_string())
+            .min_h(px(ty.size * ty.leading))
+            .on(
             EventKind::TextLayout,
             move |payload: &EventPayload| {
                 if let EventPayload::TextLayout(lines) = payload {
@@ -469,23 +550,21 @@ impl Viewport {
                         metrics.push((chars.peek().map_or(content.len(), |(i, _)| *i), line.y.0));
                     }
                     self.measured.with(|m| {
-                        if let Some(m) = m.borrow_mut().get_mut(&start) {
+                        if let Some(m) = m.borrow_mut().get_mut(&start)
+                            && m.signature == event_sig
+                        {
                             m.lines = metrics;
                         }
                     });
                     self.target();
-                    self.measure(start);
+                    self.visible();
                 }
             },
         );
         view()
             .items_center()
             .px(px(PAGE_MARGIN))
-            .pt(px(if first && heading && start > 0 {
-                ty.size * 0.85
-            } else {
-                0.
-            }))
+            .pt(px(pad_top))
             .pb(px(if last && !content_is_empty {
                 ty.size * if heading { 0.55 } else { 0.25 }
             } else {
@@ -495,25 +574,32 @@ impl Viewport {
             .into_element()
     }
 
-    fn edges(self) {
-        let y = self.offset.get();
-        let height = self.height.get();
-        let end = self.content_height.get();
-        if height <= 0. {
-            return;
-        }
-        if y + height >= end - height * 0.25 {
-            self.more(false);
-        }
-        if y < height * 0.25 {
+    fn settle_edges(self, pos: Option<ListScrollPosition>, row_count: usize) {
+        let (want_before, want_after) = self.pending_more.replace((false, false));
+        let near_top = want_before
+            || pos.is_some_and(|p| p.index == 0 && p.offset.0 < self.height.get().max(1.) * 0.25);
+        let near_bottom = want_after
+            || pos.is_some_and(|p| row_count > 0 && (p.index as usize) + 1 >= row_count);
+        if near_top {
             self.more(true);
+        }
+        if near_bottom {
+            self.more(false);
         }
     }
 
     fn more(self, before: bool) {
         if self.session.destination.get_untracked().is_some()
             || self.layout.with_untracked(|l| l.probe.is_some())
+            || self.session.loading.get_untracked()
         {
+            self.pending_more.with(|(b, a)| {
+                if before {
+                    *b = true;
+                } else {
+                    *a = true;
+                }
+            });
             return;
         }
         let cursor = self.session.pages.with_untracked(|p| {
@@ -535,6 +621,8 @@ pub fn viewport(session: ReaderSession, list: ElementRef) -> AnyElement {
     let available = signal(0.0_f32);
     let width = computed(move || (available.get() - 2. * PAGE_MARGIN).clamp(0., COLUMN_WIDTH));
     let breaks = stored(Breaks::new());
+    let measured = stored(Rc::new(RefCell::new(HashMap::new())));
+    let layout_gen = stored(0_u64);
     let revision = signal(0_u64);
     let paragraphs = signal_with(Rc::new(Vec::new()), SignalEquals::Never);
     effect(move || paragraphs.set(Rc::new(session.pages.with(Pages::paragraphs))));
@@ -547,49 +635,76 @@ pub fn viewport(session: ReaderSession, list: ElementRef) -> AnyElement {
     );
     let typography = computed(move || session.state.get().typography.clone());
     let refine = computed(move || session.state.get().collapse_blanks);
+    let prev_reflow = stored(None::<(u32, Typography, bool)>);
     effect(move || {
-        width.get();
-        typography.get();
-        refine.get();
+        let w_bits = width.get().to_bits();
+        let ty = typography.get();
+        let collapse = refine.get();
         session.contents.get();
         breaks.with(|b| b.clear());
+        let reflow_key = (w_bits, ty, collapse);
+        if prev_reflow.with(|prev| *prev != Some(reflow_key.clone())) {
+            prev_reflow.replace(Some(reflow_key));
+            measured.with(|m| m.borrow_mut().clear());
+        }
         if session.destination.get_untracked().is_none()
-            && let Some(at) = session.anchor.get_untracked()
+            && let Some(at) = session
+                .anchor_point
+                .get()
+                .or_else(|| session.anchor.get_untracked().map(Into::into))
         {
-            session.destination.set(Some(at.into()));
+            session.destination.set(Some(at));
         }
         revision.update(|n| *n += 1);
     });
     effect(move || {
         revision.get();
-        layout.set(Rc::new(breaks.with(|b| Layout::new(&paragraphs.get(), b))));
+        let paragraphs = paragraphs.get();
+        let first = paragraphs.first().map_or(0, |p| p.start().restart);
+        let end = paragraphs
+            .last()
+            .map_or(0, |p| p.parts.last().unwrap().1.end.restart);
+        measured.with(|m| m.borrow_mut().retain(|at, _| (first..end).contains(at)));
+        layout_gen.with(|g| *g += 1);
+        layout.set(Rc::new(breaks.with(|b| Layout::new(&paragraphs, b))));
     });
     let vp = Viewport {
         session,
         list,
         layout,
-        measured: stored(Rc::new(RefCell::new(HashMap::new()))),
-        first: signal(None),
+        layout_gen,
+        width,
+        measured,
         offset: stored(0.),
         height: stored(0.),
-        content_height: stored(0.),
         positioning: stored(None),
+        target_seq: stored(0),
+        visible_sampling: stored(false),
+        visible_dirty: stored(false),
+        pending_more: stored((false, false)),
     };
     effect(move || {
         layout.get();
         if session.destination.get().is_some() {
-            spawn(async move {
-                next_frame().await;
+            if vp.list.node().is_some() {
                 vp.target();
-            });
+            } else {
+                spawn(async move {
+                    next_frame().await;
+                    vp.target();
+                });
+            }
         }
     });
-    // Each new first row releases the previous asynchronous measurement.
     effect(move || {
-        if let Some(i) = vp.first.get()
-            && let Some(at) = layout.with(|l| l.rows.get(i).map(|r| r.start().restart))
-        {
-            vp.measure(at);
+        if !session.loading.get() && session.destination.get_untracked().is_none() {
+            let (want_before, want_after) = vp.pending_more.replace((false, false));
+            if want_before {
+                vp.more(true);
+            }
+            if want_after {
+                vp.more(false);
+            }
         }
     });
     watch_scroll(
@@ -597,9 +712,7 @@ pub fn viewport(session: ReaderSession, list: ElementRef) -> AnyElement {
         move |e| {
             vp.offset.with(|v| *v = e.offset.y.0);
             vp.height.with(|v| *v = e.size.height.0);
-            vp.content_height.replace(e.content_size.height.0);
             vp.visible();
-            vp.edges();
         },
     );
     // The reading keys act while no text field has the keyboard, ahead of
@@ -634,8 +747,11 @@ pub fn viewport(session: ReaderSession, list: ElementRef) -> AnyElement {
                     };
                     // A key press takes over from a resume or reflow still
                     // waiting for the target paragraph's native line metrics.
+                    vp.target_seq.with(|n| *n += 1);
                     vp.positioning.replace(None);
-                    session.destination.set(None);
+                    if session.destination.get_untracked().is_some() {
+                        session.destination.set(None);
+                    }
                     vp.list
                         .scroll_to_offset(px((vp.offset.with(|v| *v) + dir * step).max(0.)), false);
                 },
@@ -673,8 +789,7 @@ pub fn viewport(session: ReaderSession, list: ElementRef) -> AnyElement {
     .min_h_0()
     .empty(note("This text file is empty"))
     .on_viewable_items_change(move |v: &ViewableItems| {
-        if let Some((i, _)) = v.viewable {
-            vp.first.set(Some(i));
+        if v.viewable.is_some() {
             vp.visible();
         }
     })
@@ -737,12 +852,33 @@ pub fn viewport(session: ReaderSession, list: ElementRef) -> AnyElement {
 
 #[cfg(test)]
 mod tests {
-    use super::target_line_y;
+    use super::{LayoutSignature, target_line_y};
+    use biblio_core::text_reader::store::Typography;
 
     #[test]
     fn chapter_jump_settles_without_a_new_text_layout_event() {
         assert_eq!(target_line_y(0, &[]), Some(0.));
         assert_eq!(target_line_y(21, &[]), None);
         assert_eq!(target_line_y(21, &[(0, 0.), (18, 29.)]), Some(29.));
+    }
+
+    #[test]
+    fn layout_signature_distinguishes_geometry_changes_from_highlight_updates() {
+        let base = LayoutSignature {
+            range: 0..120,
+            width_bits: 672.0_f32.to_bits(),
+            typography: Typography::default(),
+            heading: false,
+            indent: true,
+        };
+        assert_eq!(base, base.clone());
+
+        let mut changed = base.clone();
+        changed.heading = true;
+        assert_ne!(base, changed);
+
+        let mut narrowed = base.clone();
+        narrowed.width_bits = 520.0_f32.to_bits();
+        assert_ne!(base, narrowed);
     }
 }

@@ -177,6 +177,8 @@ pub struct ReaderSession {
     pub(super) pages: Signal<Pages>,
     /// The first visible paragraph, as last saved.
     pub(super) anchor: Signal<Option<ReadingPosition>>,
+    /// The exact in-row point last recorded or jumped to.
+    pub(super) anchor_point: Stored<Option<TextPoint>>,
     /// Where the viewport must go next (a resume, a jump, a reflow).
     pub(super) destination: Signal<Option<TextPoint>>,
     pub(super) hit: Signal<Option<Hit>>,
@@ -221,8 +223,9 @@ impl ReaderSession {
             book: stored(book),
             state: signal_with(Rc::new(state), SignalEquals::Never),
             pages: signal_with(pages, SignalEquals::Never),
-            anchor: signal(None),
-            destination: signal(resume),
+            anchor: signal(resume.map(|p| p.restart)),
+            anchor_point: stored(resume),
+            destination: signal_with(resume, SignalEquals::Never),
             hit: signal(None),
             read_error: signal(String::new()),
             reading: Lane::new(),
@@ -258,6 +261,7 @@ impl ReaderSession {
     pub(super) fn visible(self, at: ReadingPosition) {
         if self.anchor.get_untracked() != Some(at) {
             self.anchor.set(Some(at));
+            self.anchor_point.replace(Some(at.into()));
             let ratio = self.book.with(|b| {
                 let len = b.source().len.max(1) as f32;
                 (at.paragraph as f32 / len).clamp(0.0, 1.0)
@@ -268,6 +272,11 @@ impl ReaderSession {
                 .writes()
                 .position(ReaderStore::new(self.nav.library()), self.id, checkpoint);
         }
+    }
+
+    fn jumped(self, point: TextPoint) {
+        self.visible(point.restart);
+        self.anchor_point.replace(Some(point));
     }
 
     pub(super) fn extend(self, cursor: Cursor, backwards: bool) {
@@ -301,17 +310,21 @@ impl ReaderSession {
                 match r {
                     Ok(window) => {
                         if let Some(point) = destination {
+                            self.jumped(point);
                             self.destination.set(Some(point));
                             self.pages.set(Pages::new(window));
                         } else {
-                            let anchor = self.anchor.get_untracked();
+                            let anchor = self
+                                .anchor_point
+                                .get()
+                                .or_else(|| self.anchor.get_untracked().map(Into::into));
                             self.pages.update(|p| {
                                 let changed = p.extend(window, before);
                                 if self.destination.get_untracked().is_none()
                                     && let Some(a) = anchor
-                                    && (before || changed == Some(a.paragraph))
+                                    && changed == Some(a.restart.paragraph)
                                 {
-                                    self.destination.set(Some(a.into()));
+                                    self.destination.set(Some(a));
                                 }
                             });
                         }
@@ -345,7 +358,12 @@ impl ReaderSession {
                 Direction::Previous => h.start,
                 Direction::Next => h.end,
             })
-            .unwrap_or_else(|| self.anchor.get_untracked().unwrap_or_default().into());
+            .unwrap_or_else(|| {
+                self.anchor_point
+                    .get()
+                    .or_else(|| self.anchor.get_untracked().map(Into::into))
+                    .unwrap_or_default()
+            });
         let book = self.book.get();
         self.find_status.set("Searching…".into());
         self.looking.run(
@@ -517,7 +535,12 @@ impl ReaderSession {
                         .py_1()
                         .child(error_line(move || self.read_error.get()))
                         .child(ghost("Retry reading", move || {
-                            self.reveal(self.anchor.get_untracked().unwrap_or_default().into());
+                            self.reveal(
+                                self.anchor_point
+                                    .get()
+                                    .or_else(|| self.anchor.get_untracked().map(Into::into))
+                                    .unwrap_or_default(),
+                            );
                         }))
                 },
             ))
