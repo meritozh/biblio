@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::sync::{
     Arc, Mutex,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
 };
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
@@ -71,16 +71,24 @@ impl From<String> for UploadError {
 }
 
 struct UploadFlight {
+    id: u64,
     cancel: CancelSender,
     started: bool,
 }
 
 type InFlightUploads = Arc<Mutex<HashMap<i64, UploadFlight>>>;
 
+fn remove_flight_if_matches(flights: &mut HashMap<i64, UploadFlight>, file_id: i64, id: u64) {
+    if flights.get(&file_id).is_some_and(|f| f.id == id) {
+        flights.remove(&file_id);
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct UploadQueue {
     jobs: UnboundedSender<UploadJob>,
     flights: InFlightUploads,
+    next_id: Arc<AtomicU64>,
 }
 
 impl UploadQueue {
@@ -89,22 +97,25 @@ impl UploadQueue {
         if flights.contains_key(&file_id) {
             return Ok(());
         }
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (cancel, cancel_token) = CancelSender::new();
         flights.insert(
             file_id,
             UploadFlight {
+                id,
                 cancel,
                 started: false,
             },
         );
         let job = UploadJob {
             file_id,
+            id,
             cancel: cancel_token,
             flights: self.flights.clone(),
         };
         drop(flights);
         if self.jobs.send(job).is_err() {
-            self.flights.lock().unwrap().remove(&file_id);
+            remove_flight_if_matches(&mut self.flights.lock().unwrap(), file_id, id);
             return Err("Upload queue is closed".to_string());
         }
         Ok(())
@@ -140,18 +151,20 @@ impl UploadQueue {
 
 pub struct UploadJob {
     pub file_id: i64,
+    id: u64,
     cancel: CancelToken,
     flights: InFlightUploads,
 }
 
 struct FlightCleanupGuard {
     file_id: i64,
+    id: u64,
     flights: InFlightUploads,
 }
 
 impl Drop for FlightCleanupGuard {
     fn drop(&mut self) {
-        self.flights.lock().unwrap().remove(&self.file_id);
+        remove_flight_if_matches(&mut self.flights.lock().unwrap(), self.file_id, self.id);
     }
 }
 
@@ -214,8 +227,13 @@ pub struct RemoteUploadProgressEvent {
 pub(crate) fn spawn(app: Services) -> UploadQueue {
     let (tx, rx) = unbounded_channel::<UploadJob>();
     let flights: InFlightUploads = Arc::new(Mutex::new(HashMap::new()));
+    let next_id = Arc::new(AtomicU64::new(1));
     tokio::spawn(run(app, rx));
-    UploadQueue { jobs: tx, flights }
+    UploadQueue {
+        jobs: tx,
+        flights,
+        next_id,
+    }
 }
 
 async fn run(app: Services, mut rx: UnboundedReceiver<UploadJob>) {
@@ -223,9 +241,11 @@ async fn run(app: Services, mut rx: UnboundedReceiver<UploadJob>) {
         let should_run = {
             let mut flights = job.flights.lock().unwrap();
             if job.cancel.is_cancelled() {
-                flights.remove(&job.file_id);
+                remove_flight_if_matches(&mut flights, job.file_id, job.id);
                 false
-            } else if let Some(entry) = flights.get_mut(&job.file_id) {
+            } else if let Some(entry) = flights.get_mut(&job.file_id)
+                && entry.id == job.id
+            {
                 entry.started = true;
                 true
             } else {
@@ -237,6 +257,7 @@ async fn run(app: Services, mut rx: UnboundedReceiver<UploadJob>) {
         }
         let _guard = FlightCleanupGuard {
             file_id: job.file_id,
+            id: job.id,
             flights: job.flights.clone(),
         };
         process_one(&app, job.file_id, job.cancel.clone()).await;
@@ -554,6 +575,7 @@ fn mtime_secs(meta: &std::fs::Metadata) -> i64 {
 }
 
 async fn resolve_upload_limits(services: &Services) -> UploadTierLimits {
+    let gen_before = services.auth_generation.load(Ordering::SeqCst);
     let cfg = load_config(&services.pool).await;
     if let Some(vip) = cfg.vip_type {
         return UploadTierLimits::for_vip_type(Some(vip));
@@ -561,8 +583,16 @@ async fn resolve_upload_limits(services: &Services) -> UploadTierLimits {
     if let Ok(token) = ensure_access_token_for_service(services).await
         && let Ok(info) = get_account_info(&token).await
     {
-        let _ = write_setting(&services.pool, "remote_vip_type", &info.vip_type.to_string()).await;
-        let _ = write_setting(&services.pool, "remote_account_name", info.display_name()).await;
+        let _cfg_guard = services.auth_config_lock.lock().await;
+        if services.auth_generation.load(Ordering::SeqCst) == gen_before {
+            let latest = load_config(&services.pool).await;
+            if latest.enabled {
+                let _ = write_setting(&services.pool, "remote_vip_type", &info.vip_type.to_string())
+                    .await;
+                let _ =
+                    write_setting(&services.pool, "remote_account_name", info.display_name()).await;
+            }
+        }
         return UploadTierLimits::for_vip_type(Some(info.vip_type));
     }
     UploadTierLimits::for_vip_type(None)
@@ -583,13 +613,29 @@ fn format_size_bytes(bytes: u64) -> String {
 }
 
 async fn preflight_quota_check(services: &Services, needed_bytes: u64) -> Result<(), UploadError> {
+    let gen_before = services.auth_generation.load(Ordering::SeqCst);
     let token = ensure_access_token_for_service(services)
         .await
         .map_err(UploadError::Failed)?;
     match get_quota(&token).await {
         Ok(q) => {
-            let _ = write_setting(&services.pool, "remote_quota_total", &q.total.to_string()).await;
-            let _ = write_setting(&services.pool, "remote_quota_used", &q.used.to_string()).await;
+            {
+                let _cfg_guard = services.auth_config_lock.lock().await;
+                if services.auth_generation.load(Ordering::SeqCst) == gen_before {
+                    let latest = load_config(&services.pool).await;
+                    if latest.enabled {
+                        let _ = write_setting(
+                            &services.pool,
+                            "remote_quota_total",
+                            &q.total.to_string(),
+                        )
+                        .await;
+                        let _ =
+                            write_setting(&services.pool, "remote_quota_used", &q.used.to_string())
+                                .await;
+                    }
+                }
+            }
             if (q.free as i128) < (needed_bytes as i128) {
                 return Err(UploadError::Failed(format!(
                     "BAIDU_QUOTA_EXCEEDED: need {}, {} free on Baidu Pan",
@@ -1336,6 +1382,7 @@ mod tests {
         let queue = UploadQueue {
             jobs: tx,
             flights: Arc::new(Mutex::new(HashMap::new())),
+            next_id: Arc::new(AtomicU64::new(1)),
         };
         queue.enqueue(10).unwrap();
         queue.enqueue(10).unwrap();
@@ -1347,5 +1394,45 @@ mod tests {
         assert_eq!(ev["file_id"], 10);
         assert_eq!(ev["file_name"], "Book X");
         assert_eq!(ev["status"], "cancelled");
+    }
+
+    #[tokio::test]
+    async fn upload_queue_preserves_replacement_job_after_cancelling_queued_job() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ev_tx, mut ev_rx) = unbounded_channel();
+        let lib = Library::open(dir.path().to_owned(), move |name, payload| {
+            if name == "remote-upload-progress" {
+                let _ = ev_tx.send(payload);
+            }
+        })
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO files(id, path, display_name) VALUES (10, 'x.zip', 'Book X')")
+            .execute(&lib.pool)
+            .await
+            .unwrap();
+
+        let (tx, rx) = unbounded_channel();
+        let queue = UploadQueue {
+            jobs: tx,
+            flights: Arc::new(Mutex::new(HashMap::new())),
+            next_id: Arc::new(AtomicU64::new(1)),
+        };
+
+        // Enqueue, cancel while queued, and immediately re-enqueue a replacement before worker pops #1.
+        queue.enqueue(10).unwrap();
+        assert!(queue.cancel(&lib, 10).await);
+        let cancelled = ev_rx.recv().await.unwrap();
+        assert_eq!(cancelled["status"], "cancelled");
+
+        queue.enqueue(10).unwrap();
+        assert_eq!(queue.flights.lock().unwrap().len(), 1);
+
+        // Start consumer: it skips cancelled job #1 WITHOUT removing replacement #2's flight, then runs #2.
+        tokio::spawn(run((*lib).clone(), rx));
+        let ev = ev_rx.recv().await.unwrap();
+        assert_eq!(ev["file_id"], 10);
+        assert_eq!(ev["status"], "error");
+        assert_eq!(ev["error"], "REMOTE_STORAGE_NOT_CONFIGURED");
     }
 }

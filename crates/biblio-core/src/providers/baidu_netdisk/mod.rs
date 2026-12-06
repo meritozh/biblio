@@ -27,6 +27,8 @@ pub use auth::{
     DEFAULT_REDIRECT_URI, build_authorize_url, build_callback_authorize_url,
     exchange_authorization_code, refresh_access_token,
 };
+#[cfg(test)]
+pub(crate) use auth::refresh_access_token_with_base;
 pub use delete::delete_files;
 pub use download::download_file_to;
 pub use http::{CancelSender, CancelToken, set_api_base_override};

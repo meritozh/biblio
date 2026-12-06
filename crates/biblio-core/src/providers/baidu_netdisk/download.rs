@@ -57,6 +57,7 @@ pub(super) async fn get_download_dlink_with_base(
     access_token: &str,
     fs_id: &str,
     base: &str,
+    cancel: CancelToken,
 ) -> Result<String, BaiduError> {
     let client = super::http_client()?;
     let fsids = format!("[{fs_id}]");
@@ -67,7 +68,7 @@ pub(super) async fn get_download_dlink_with_base(
         urlencoding::encode(&fsids),
     );
 
-    let resp: FilemetasResponse = with_retry_cancellable("filemetas", CancelToken::never(), || {
+    let resp: FilemetasResponse = with_retry_cancellable("filemetas", cancel, || {
         client.get(&url).timeout(REQUEST_TIMEOUT)
     })
     .await?;
@@ -90,7 +91,7 @@ pub(super) async fn get_download_dlink_with_base(
 #[cfg(test)]
 pub(super) async fn download_to(access_token: &str, dlink: &str, dest: &Path) -> Result<u64, BaiduError> {
     let dlink = dlink.to_string();
-    let fetcher: DlinkFetcher = Arc::new(move || {
+    let fetcher: DlinkFetcher = Arc::new(move |_| {
         let link = dlink.clone();
         Box::pin(async move { Ok(link) })
     });
@@ -122,11 +123,11 @@ pub async fn download_file_to(
     let base = pan_api_base();
     let token = access_token.to_string();
     let id = fs_id.to_string();
-    let fetcher: DlinkFetcher = Arc::new(move || {
+    let fetcher: DlinkFetcher = Arc::new(move |cancel_tok| {
         let base = base.clone();
         let token = token.clone();
         let id = id.clone();
-        Box::pin(async move { get_download_dlink_with_base(&token, &id, &base).await })
+        Box::pin(async move { get_download_dlink_with_base(&token, &id, &base, cancel_tok).await })
     });
     download_with_fetcher(
         access_token,
@@ -142,7 +143,7 @@ pub async fn download_file_to(
 }
 
 type DlinkFuture = Pin<Box<dyn Future<Output = Result<String, BaiduError>> + Send>>;
-type DlinkFetcher = Arc<dyn Fn() -> DlinkFuture + Send + Sync>;
+type DlinkFetcher = Arc<dyn Fn(CancelToken) -> DlinkFuture + Send + Sync>;
 
 struct SharedDlink {
     current: RwLock<String>,
@@ -152,8 +153,19 @@ struct SharedDlink {
 }
 
 impl SharedDlink {
-    async fn init(fetcher: DlinkFetcher, can_refresh: bool) -> Result<Self, BaiduError> {
-        let initial = fetcher().await?;
+    async fn init(
+        fetcher: DlinkFetcher,
+        can_refresh: bool,
+        cancel: &mut CancelToken,
+    ) -> Result<Self, BaiduError> {
+        if cancel.is_cancelled() {
+            return Err(BaiduError::cancelled());
+        }
+        let tok = cancel.clone();
+        let initial = tokio::select! {
+            _ = cancel.cancelled() => return Err(BaiduError::cancelled()),
+            res = fetcher(tok) => res?,
+        };
         Ok(Self {
             current: RwLock::new(initial),
             refresh_lock: AsyncMutex::new(()),
@@ -168,18 +180,32 @@ impl SharedDlink {
 
     /// Coordinate a single dlink refresh across concurrent workers when HTTP 403
     /// signals the signature expired.
-    async fn refresh_if_stale(&self, stale_link: &str) -> Result<Option<String>, BaiduError> {
+    async fn refresh_if_stale(
+        &self,
+        stale_link: &str,
+        cancel: &mut CancelToken,
+    ) -> Result<Option<String>, BaiduError> {
         if !self.can_refresh {
             return Ok(None);
         }
-        let _guard = self.refresh_lock.lock().await;
+        if cancel.is_cancelled() {
+            return Err(BaiduError::cancelled());
+        }
+        let _guard = tokio::select! {
+            _ = cancel.cancelled() => return Err(BaiduError::cancelled()),
+            guard = self.refresh_lock.lock() => guard,
+        };
         {
             let cur = self.current.read().await;
             if *cur != stale_link {
                 return Ok(Some(cur.clone()));
             }
         }
-        let fresh = (self.fetcher)().await?;
+        let tok = cancel.clone();
+        let fresh = tokio::select! {
+            _ = cancel.cancelled() => return Err(BaiduError::cancelled()),
+            res = (self.fetcher)(tok) => res?,
+        };
         *self.current.write().await = fresh.clone();
         Ok(Some(fresh))
     }
@@ -263,7 +289,7 @@ async fn download_with_fetcher(
     }
 
     let client = super::http_client()?;
-    let shared_dlink = Arc::new(SharedDlink::init(fetcher, can_refresh).await?);
+    let shared_dlink = Arc::new(SharedDlink::init(fetcher, can_refresh, &mut cancel).await?);
     let part_path = part_path_for(dest);
     let mut part_guard = PartGuard::new(part_path.clone());
     let progress_cb: Arc<dyn Fn(u64, u64) + Send + Sync> = Arc::new(on_progress);
@@ -317,7 +343,7 @@ async fn download_with_fetcher(
         }
         if (status == StatusCode::FORBIDDEN || status == StatusCode::RANGE_NOT_SATISFIABLE)
             && attempt < DOWNLOAD_MAX_STALL_RETRIES
-            && shared_dlink.refresh_if_stale(&dlink).await?.is_some()
+            && shared_dlink.refresh_if_stale(&dlink, &mut cancel).await?.is_some()
         {
             continue;
         }
@@ -599,7 +625,7 @@ async fn stream_full_with_retry(
             let status = resp.status();
             if status == StatusCode::FORBIDDEN
                 && attempt < DOWNLOAD_MAX_STALL_RETRIES
-                && shared_dlink.refresh_if_stale(&dlink).await?.is_some()
+                && shared_dlink.refresh_if_stale(&dlink, cancel).await?.is_some()
             {
                 continue;
             }
@@ -820,7 +846,7 @@ async fn download_range_resumable(
         let status = resp.status();
         if status == StatusCode::FORBIDDEN || status == StatusCode::RANGE_NOT_SATISFIABLE {
             if stall_attempts < DOWNLOAD_MAX_STALL_RETRIES
-                && shared_dlink.refresh_if_stale(&dlink).await?.is_some()
+                && shared_dlink.refresh_if_stale(&dlink, cancel).await?.is_some()
             {
                 stall_attempts += 1;
                 continue;
@@ -1006,7 +1032,7 @@ mod tests {
         });
 
         let dlink = format!("http://{addr}/big");
-        let fetcher: DlinkFetcher = Arc::new(move || {
+        let fetcher: DlinkFetcher = Arc::new(move |_| {
             let l = dlink.clone();
             Box::pin(async move { Ok(l) })
         });
@@ -1082,7 +1108,7 @@ mod tests {
 
         let fetch_count = Arc::new(AtomicUsize::new(0));
         let fc = fetch_count.clone();
-        let fetcher: DlinkFetcher = Arc::new(move || {
+        let fetcher: DlinkFetcher = Arc::new(move |_| {
             let n = fc.fetch_add(1, Ordering::SeqCst);
             let url = if n == 0 {
                 format!("http://{addr}/v1")
@@ -1127,7 +1153,7 @@ mod tests {
         });
 
         let dlink = format!("http://{addr}/slow");
-        let fetcher: DlinkFetcher = Arc::new(move || {
+        let fetcher: DlinkFetcher = Arc::new(move |_| {
             let l = dlink.clone();
             Box::pin(async move { Ok(l) })
         });
@@ -1151,6 +1177,114 @@ mod tests {
             |_, _| {},
         )
         .await
+        .unwrap_err();
+        assert!(err.is_cancelled(), "expected cancelled, got {err:?}");
+        assert!(!dest.exists());
+        assert!(!part_path_for(&dest).exists());
+    }
+
+    #[tokio::test]
+    async fn cancellation_aborts_stalled_initial_dlink_lookup() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let _keep_open = stream;
+                    std::future::pending::<()>().await;
+                });
+            }
+        });
+
+        let base = format!("http://{addr}");
+        let fetcher: DlinkFetcher = Arc::new(move |cancel_tok| {
+            let base = base.clone();
+            Box::pin(async move {
+                get_download_dlink_with_base("tok", "123", &base, cancel_tok).await
+            })
+        });
+
+        let (tx, token) = CancelSender::new();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            tx.cancel();
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("stalled-dlink.bin");
+        let err = tokio::time::timeout(
+            Duration::from_secs(1),
+            download_with_fetcher(
+                "tok",
+                fetcher,
+                true,
+                &dest,
+                None,
+                token,
+                fast_tuning(),
+                |_, _| {},
+            ),
+        )
+        .await
+        .expect("cancelling initial dlink lookup should abort immediately")
+        .unwrap_err();
+        assert!(err.is_cancelled(), "expected cancelled, got {err:?}");
+        assert!(!dest.exists());
+    }
+
+    #[tokio::test]
+    async fn cancellation_aborts_stalled_dlink_refresh_on_403() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let _ = read_req(&mut stream).await;
+                    let resp = "HTTP/1.1 403 Forbidden\r\nContent-Length: 7\r\nConnection: close\r\n\r\nexpired";
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_ref = calls.clone();
+        let initial_url = format!("http://{addr}/v1");
+        let fetcher: DlinkFetcher = Arc::new(move |_| {
+            let n = calls_ref.fetch_add(1, Ordering::SeqCst);
+            let url = initial_url.clone();
+            Box::pin(async move {
+                if n == 0 {
+                    Ok(url)
+                } else {
+                    std::future::pending::<()>().await;
+                    unreachable!()
+                }
+            })
+        });
+
+        let (tx, token) = CancelSender::new();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            tx.cancel();
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("stalled-refresh.bin");
+        let err = tokio::time::timeout(
+            Duration::from_secs(1),
+            download_with_fetcher(
+                "tok",
+                fetcher,
+                true,
+                &dest,
+                None,
+                token,
+                fast_tuning(),
+                |_, _| {},
+            ),
+        )
+        .await
+        .expect("cancelling stalled dlink refresh should abort immediately")
         .unwrap_err();
         assert!(err.is_cancelled(), "expected cancelled, got {err:?}");
         assert!(!dest.exists());

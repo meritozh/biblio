@@ -15,7 +15,10 @@ use std::{
     collections::HashMap,
     fs,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 use tokio::sync::{mpsc, watch};
@@ -29,6 +32,7 @@ pub enum CopyState {
 }
 
 struct DownloadFlight {
+    id: u64,
     state: watch::Sender<CopyState>,
     cancel: CancelSender,
     started: bool,
@@ -36,9 +40,16 @@ struct DownloadFlight {
 
 type InFlightDownloads = Arc<Mutex<HashMap<i64, DownloadFlight>>>;
 
+fn remove_flight_if_matches(flights: &mut HashMap<i64, DownloadFlight>, file_id: i64, id: u64) {
+    if flights.get(&file_id).is_some_and(|f| f.id == id) {
+        flights.remove(&file_id);
+    }
+}
+
 pub(crate) struct DownloadQueue {
     jobs: mpsc::UnboundedSender<DownloadJob>,
     flights: InFlightDownloads,
+    next_id: Arc<AtomicU64>,
 }
 
 impl DownloadQueue {
@@ -47,11 +58,13 @@ impl DownloadQueue {
         if let Some(flight) = flights.get(&file_id) {
             return Ok(flight.state.subscribe());
         }
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (state, receiver) = watch::channel(CopyState::Queued);
         let (cancel, cancel_token) = CancelSender::new();
         flights.insert(
             file_id,
             DownloadFlight {
+                id,
                 state: state.clone(),
                 cancel,
                 started: false,
@@ -59,14 +72,16 @@ impl DownloadQueue {
         );
         let job = DownloadJob {
             file_id,
+            id,
             state,
             cancel: cancel_token,
             flights: self.flights.clone(),
         };
         drop(flights);
-        self.jobs
-            .send(job)
-            .map_err(|_| "Download queue is closed".to_string())?;
+        if self.jobs.send(job).is_err() {
+            remove_flight_if_matches(&mut self.flights.lock().unwrap(), file_id, id);
+            return Err("Download queue is closed".to_string());
+        }
         Ok(receiver)
     }
 
@@ -100,6 +115,7 @@ impl DownloadQueue {
 
 struct DownloadJob {
     file_id: i64,
+    id: u64,
     state: watch::Sender<CopyState>,
     cancel: CancelToken,
     flights: InFlightDownloads,
@@ -107,7 +123,7 @@ struct DownloadJob {
 
 impl DownloadJob {
     fn settle(&self, state: CopyState) {
-        self.flights.lock().unwrap().remove(&self.file_id);
+        remove_flight_if_matches(&mut self.flights.lock().unwrap(), self.file_id, self.id);
         self.state.send_replace(state);
     }
 }
@@ -160,9 +176,11 @@ impl DownloadObject for BaiduDownload {
         cancel: CancelToken,
         on_progress: ProgressSink,
     ) -> Result<(), FetchError> {
-        let token = ensure_access_token_for_service(&self.0)
-            .await
-            .map_err(FetchError::Failed)?;
+        let mut tok_cancel = cancel.clone();
+        let token = tokio::select! {
+            _ = tok_cancel.cancelled() => return Err(FetchError::Cancelled),
+            res = ensure_access_token_for_service(&self.0) => res.map_err(FetchError::Failed)?,
+        };
         match download_file_to(
             &token,
             fs_id,
@@ -205,15 +223,18 @@ pub(crate) fn spawn(app: Services) -> DownloadQueue {
 fn spawn_with(app: Services, objects: impl DownloadObject + 'static) -> DownloadQueue {
     let (jobs, mut inbox) = mpsc::unbounded_channel::<DownloadJob>();
     let flights: InFlightDownloads = Arc::new(Mutex::new(HashMap::new()));
+    let next_id = Arc::new(AtomicU64::new(1));
     let worker_flights = flights.clone();
     tokio::spawn(async move {
         while let Some(job) = inbox.recv().await {
             let should_run = {
                 let mut f = worker_flights.lock().unwrap();
                 if job.cancel.is_cancelled() {
-                    f.remove(&job.file_id);
+                    remove_flight_if_matches(&mut f, job.file_id, job.id);
                     false
-                } else if let Some(entry) = f.get_mut(&job.file_id) {
+                } else if let Some(entry) = f.get_mut(&job.file_id)
+                    && entry.id == job.id
+                {
                     entry.started = true;
                     true
                 } else {
@@ -257,7 +278,11 @@ fn spawn_with(app: Services, objects: impl DownloadObject + 'static) -> Download
             }
         }
     });
-    DownloadQueue { jobs, flights }
+    DownloadQueue {
+        jobs,
+        flights,
+        next_id,
+    }
 }
 
 #[derive(sqlx::FromRow)]

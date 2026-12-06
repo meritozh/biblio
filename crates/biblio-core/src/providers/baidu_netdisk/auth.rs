@@ -93,7 +93,7 @@ pub async fn refresh_access_token(
     refresh_access_token_with_base(app_key, secret_key, refresh_token, &oauth_api_base()).await
 }
 
-pub(super) async fn refresh_access_token_with_base(
+pub(crate) async fn refresh_access_token_with_base(
     app_key: &str,
     secret_key: &str,
     refresh_token: &str,

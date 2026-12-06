@@ -425,6 +425,36 @@ async fn download_emits_progress_and_supports_cancelling_queued_and_active_jobs(
     assert!(seen_statuses.contains(&(1, "cancelled".into())));
 }
 
+#[tokio::test]
+async fn cancelling_and_reenqueuing_queued_download_runs_replacement() {
+    let mut f = Fixture::new().await;
+    f.remote(1, None, Some("active"), Some(4)).await;
+    f.remote(2, None, Some("second"), Some(5)).await;
+
+    let active_rx = readable_copy(&f.app, 1).await.unwrap();
+    let active_fetch = f.fetch("active").await;
+    let queued_rx = readable_copy(&f.app, 2).await.unwrap();
+    assert_eq!(*queued_rx.borrow(), CopyState::Queued);
+
+    // Cancel queued job #2 and immediately re-enqueue while job #1 is still running.
+    assert!(file_cancel_download(f.app.clone(), 2).await.unwrap());
+    assert_eq!(
+        terminal(queued_rx).await,
+        CopyState::Failed("Download cancelled".into())
+    );
+    let replacement_rx = readable_copy(&f.app, 2).await.unwrap();
+    assert_eq!(*replacement_rx.borrow(), CopyState::Queued);
+
+    // Finish job #1; worker pops and skips cancelled #2 without deleting replacement #2's flight.
+    active_fetch.send(Ok(b"done".to_vec())).unwrap();
+    assert_eq!(terminal(active_rx).await, CopyState::Ready(f.path(1)));
+
+    let replacement_fetch = f.fetch("second").await;
+    replacement_fetch.send(Ok(b"fresh".to_vec())).unwrap();
+    assert_eq!(terminal(replacement_rx).await, CopyState::Ready(f.path(2)));
+    assert_eq!(fs::read(f.path(2)).unwrap(), b"fresh");
+}
+
 #[test]
 fn download_worker_shutdown_wakes_active_and_queued_subscribers() {
     let runtime = tokio::runtime::Builder::new_current_thread()

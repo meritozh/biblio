@@ -24,6 +24,8 @@ pub struct ServiceState {
     pub(crate) oauth_cancel: AsyncMutex<Option<PendingOAuth>>,
     pub(crate) oauth_seq: std::sync::atomic::AtomicU64,
     pub(crate) token_refresh_lock: AsyncMutex<()>,
+    pub(crate) auth_config_lock: AsyncMutex<()>,
+    pub(crate) auth_generation: std::sync::atomic::AtomicU64,
     events: Box<EventSink>,
 }
 
@@ -97,6 +99,8 @@ impl Library {
             oauth_cancel: AsyncMutex::new(None),
             oauth_seq: std::sync::atomic::AtomicU64::new(1),
             token_refresh_lock: AsyncMutex::new(()),
+            auth_config_lock: AsyncMutex::new(()),
+            auth_generation: std::sync::atomic::AtomicU64::new(0),
         });
         let queues = Arc::new(Queues {
             import: import_worker::spawn(services.clone()),

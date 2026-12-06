@@ -7,7 +7,10 @@
 //! as the manual `oob` token fallback.
 
 use serde::{Deserialize, Serialize};
-use std::sync::{Arc, atomic::Ordering};
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
+};
 use std::time::Duration;
 use tokio::sync::Mutex as AsyncMutex;
 
@@ -181,20 +184,35 @@ async fn save_config(pool: &sqlx::SqlitePool, cfg: &RemoteConfig) -> Result<(), 
     Ok(())
 }
 
+type AuthCoord<'a> = (&'a AsyncMutex<()>, &'a AsyncMutex<()>, &'a AtomicU64);
+
 pub async fn ensure_access_token(pool: &sqlx::SqlitePool) -> Result<String, String> {
-    ensure_access_token_inner(pool, None).await
+    ensure_access_token_inner(pool, None, None).await
 }
 
 pub(crate) async fn ensure_access_token_for_service(
     services: &crate::Services,
 ) -> Result<String, String> {
-    ensure_access_token_inner(&services.pool, Some(&services.token_refresh_lock)).await
+    ensure_access_token_inner(
+        &services.pool,
+        Some((
+            &services.token_refresh_lock,
+            &services.auth_config_lock,
+            &services.auth_generation,
+        )),
+        None,
+    )
+    .await
 }
 
 async fn ensure_access_token_inner(
     pool: &sqlx::SqlitePool,
-    lock: Option<&AsyncMutex<()>>,
+    auth_coord: Option<AuthCoord<'_>>,
+    oauth_base: Option<&str>,
 ) -> Result<String, String> {
+    #[cfg(not(test))]
+    let _ = oauth_base;
+
     let cfg = load_config(pool).await;
     if !cfg.enabled || cfg.access_token.is_empty() {
         return Err("REMOTE_NOT_AUTHENTICATED".into());
@@ -212,36 +230,102 @@ async fn ensure_access_token_inner(
         return Err("ACCESS_TOKEN_EXPIRED".into());
     }
 
-    let _guard = match lock {
-        Some(l) => Some(l.lock().await),
+    let _refresh_guard = match auth_coord {
+        Some((refresh_lock, _, _)) => Some(refresh_lock.lock().await),
         None => None,
     };
 
-    // Re-check under the lock in case a sibling task already refreshed it.
-    let mut cfg = load_config(pool).await;
-    if !cfg.enabled || cfg.access_token.is_empty() {
-        return Err("REMOTE_NOT_AUTHENTICATED".into());
-    }
-    let now = chrono::Utc::now().timestamp();
-    if cfg.access_token_expires_at > now + 60 {
-        return Ok(cfg.access_token);
-    }
+    // Snapshot session state under `auth_config_lock` without holding it across I/O.
+    let (gen_before, cfg, orig_session) = {
+        let _cfg_guard = match auth_coord {
+            Some((_, cfg_lock, _)) => Some(cfg_lock.lock().await),
+            None => None,
+        };
+        let gen_before = auth_coord.map(|(_, _, g)| g.load(Ordering::SeqCst));
+        let cfg = load_config(pool).await;
+        if !cfg.enabled || cfg.access_token.is_empty() {
+            return Err("REMOTE_NOT_AUTHENTICATED".into());
+        }
+        let now = chrono::Utc::now().timestamp();
+        if cfg.access_token_expires_at > now + 60 {
+            return Ok(cfg.access_token);
+        }
+        if cfg.refresh_token.trim().is_empty()
+            || cfg.secret_key.trim().is_empty()
+            || cfg.app_key.trim().is_empty()
+        {
+            return Err("ACCESS_TOKEN_EXPIRED".into());
+        }
+        let orig = (
+            cfg.app_key.clone(),
+            cfg.secret_key.clone(),
+            cfg.access_token.clone(),
+            cfg.refresh_token.clone(),
+        );
+        (gen_before, cfg, orig)
+    };
 
-    let refreshed = refresh_access_token(&cfg.app_key, &cfg.secret_key, &cfg.refresh_token)
-        .await
-        .map_err(|e| e.to_command_error())?;
+    let refreshed = match oauth_base {
+        #[cfg(test)]
+        Some(base) => {
+            crate::providers::baidu_netdisk::refresh_access_token_with_base(
+                &cfg.app_key,
+                &cfg.secret_key,
+                &cfg.refresh_token,
+                base,
+            )
+            .await
+        }
+        _ => refresh_access_token(&cfg.app_key, &cfg.secret_key, &cfg.refresh_token).await,
+    }
+    .map_err(|e| e.to_command_error())?;
 
     let new_token = refreshed
         .access_token
         .filter(|s| !s.trim().is_empty())
         .ok_or_else(|| "ACCESS_TOKEN_EXPIRED".to_string())?;
-    if let Some(new_rt) = refreshed.refresh_token.filter(|s| !s.trim().is_empty()) {
-        cfg.refresh_token = new_rt;
-    }
     let expires_in = refreshed.expires_in.filter(|&v| v > 0).unwrap_or(2_592_000);
-    cfg.access_token = new_token.clone();
-    cfg.access_token_expires_at = chrono::Utc::now().timestamp() + expires_in;
-    save_config(pool, &cfg).await?;
+
+    // Re-check session ownership under `auth_config_lock` before committing so an
+    // intervening logout or re-login cannot be overwritten by a stale refresh.
+    let _cfg_guard = match auth_coord {
+        Some((_, cfg_lock, _)) => Some(cfg_lock.lock().await),
+        None => None,
+    };
+    if let Some(before) = gen_before
+        && let Some((_, _, g)) = auth_coord
+        && g.load(Ordering::SeqCst) != before
+    {
+        let latest = load_config(pool).await;
+        if !latest.enabled || latest.access_token.is_empty() {
+            return Err("REMOTE_NOT_AUTHENTICATED".into());
+        }
+        return Err("Remote authentication session changed".into());
+    }
+    let mut current = load_config(pool).await;
+    if !current.enabled || current.access_token.is_empty() {
+        return Err("REMOTE_NOT_AUTHENTICATED".into());
+    }
+    if (
+        &current.app_key,
+        &current.secret_key,
+        &current.access_token,
+        &current.refresh_token,
+    ) != (
+        &orig_session.0,
+        &orig_session.1,
+        &orig_session.2,
+        &orig_session.3,
+    ) {
+        return Err("Remote authentication session changed".into());
+    }
+
+    if let Some(new_rt) = refreshed.refresh_token.filter(|s| !s.trim().is_empty()) {
+        current.refresh_token = new_rt;
+    }
+    current.access_token = new_token.clone();
+    current.access_token_expires_at = chrono::Utc::now().timestamp() + expires_in;
+    save_config(pool, &current).await?;
     Ok(new_token)
 }
 
@@ -257,6 +341,7 @@ pub async fn remote_get_authorize_url(app_key: String) -> Result<String, String>
 #[allow(clippy::too_many_arguments)]
 async fn verify_and_save_login(
     pool: &sqlx::SqlitePool,
+    auth_lock: Option<(&AsyncMutex<()>, &AtomicU64)>,
     app_key: String,
     secret_key: Option<String>,
     redirect_uri: Option<String>,
@@ -279,6 +364,14 @@ async fn verify_and_save_login(
         .await
         .map_err(|e| e.to_command_error())?;
     let quota = get_quota(&access_token).await.ok();
+
+    let _cfg_guard = match auth_lock {
+        Some((lock, _)) => Some(lock.lock().await),
+        None => None,
+    };
+    if let Some((_, auth_gen)) = auth_lock {
+        auth_gen.fetch_add(1, Ordering::SeqCst);
+    }
 
     let mut cfg = load_config(pool).await;
     cfg.enabled = true;
@@ -318,6 +411,7 @@ pub async fn remote_login(
 ) -> Result<RemoteConfig, String> {
     verify_and_save_login(
         &app.pool,
+        Some((&app.auth_config_lock, &app.auth_generation)),
         app_key,
         None,
         None,
@@ -345,34 +439,43 @@ pub async fn remote_oauth_start(
     }
 
     let pool = app.pool.clone();
-    let mut cfg = load_config(&pool).await;
-    let effective_app_key = if app_key.trim().is_empty() {
-        cfg.app_key.trim().to_string()
-    } else {
-        app_key.trim().to_string()
-    };
-    if effective_app_key.is_empty() {
-        return Err("AppKey is required".into());
-    }
+    let (effective_app_key, effective_secret, configured_redirect, effective_root) = {
+        let _cfg_guard = app.auth_config_lock.lock().await;
+        let mut cfg = load_config(&pool).await;
+        let effective_app_key = if app_key.trim().is_empty() {
+            cfg.app_key.trim().to_string()
+        } else {
+            app_key.trim().to_string()
+        };
+        if effective_app_key.is_empty() {
+            return Err("AppKey is required".into());
+        }
 
-    let effective_secret = match secret_key {
-        Some(sk) => sk.trim().to_string(),
-        None => cfg.secret_key.clone(),
-    };
-    let configured_redirect = redirect_uri
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| cfg.redirect_uri.clone());
-    let effective_root = app_root
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| cfg.app_root.clone());
+        let effective_secret = match secret_key {
+            Some(sk) => sk.trim().to_string(),
+            None => cfg.secret_key.clone(),
+        };
+        let configured_redirect = redirect_uri
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| cfg.redirect_uri.clone());
+        let effective_root = app_root
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| cfg.app_root.clone());
 
-    cfg.app_key = effective_app_key.clone();
-    cfg.secret_key = effective_secret.clone();
-    cfg.redirect_uri = configured_redirect.clone();
-    cfg.app_root = effective_root.clone();
-    save_config(&pool, &cfg).await?;
+        cfg.app_key = effective_app_key.clone();
+        cfg.secret_key = effective_secret.clone();
+        cfg.redirect_uri = configured_redirect.clone();
+        cfg.app_root = effective_root.clone();
+        save_config(&pool, &cfg).await?;
+        (
+            effective_app_key,
+            effective_secret,
+            configured_redirect,
+            effective_root,
+        )
+    };
 
     let server = BoundCallbackServer::bind(&configured_redirect)
         .await
@@ -400,7 +503,7 @@ pub async fn remote_oauth_start(
     tokio::spawn(async move {
         let saved_holder: Arc<AsyncMutex<Option<RemoteConfig>>> = Arc::new(AsyncMutex::new(None));
         let saved_for_cb = saved_holder.clone();
-        let pool_cb = services.pool.clone();
+        let services_cb = services.clone();
         let bound_for_cb = bound_for_task.clone();
 
         let wait_res = server
@@ -434,7 +537,8 @@ pub async fn remote_oauth_start(
                         };
 
                         let updated = verify_and_save_login(
-                            &pool_cb,
+                            &services_cb.pool,
+                            Some((&services_cb.auth_config_lock, &services_cb.auth_generation)),
                             effective_app_key,
                             Some(effective_secret),
                             None,
@@ -514,13 +618,21 @@ pub async fn remote_oauth_cancel(app: crate::Library) -> Result<(), String> {
 /// Refresh stored account profile (`account_name`, `vip_type`), storage quota,
 /// and (when `refresh_token` is present) expired access tokens.
 pub async fn remote_refresh_account(app: crate::Library) -> Result<RemoteConfig, String> {
+    let gen_before = app.auth_generation.load(Ordering::SeqCst);
     let token = ensure_access_token_for_service(&app).await?;
     let info = get_account_info(&token)
         .await
         .map_err(|e| e.to_command_error())?;
     let quota = get_quota(&token).await.ok();
 
+    let _cfg_guard = app.auth_config_lock.lock().await;
+    if app.auth_generation.load(Ordering::SeqCst) != gen_before {
+        return Err("REMOTE_NOT_AUTHENTICATED".into());
+    }
     let mut cfg = load_config(&app.pool).await;
+    if !cfg.enabled || cfg.access_token.is_empty() {
+        return Err("REMOTE_NOT_AUTHENTICATED".into());
+    }
     cfg.account_name = info.display_name().to_string();
     cfg.vip_type = Some(info.vip_type);
     if let Some(q) = quota {
@@ -535,9 +647,10 @@ pub async fn remote_logout(app: crate::Library) -> Result<(), String> {
     if let Some(pending) = app.oauth_cancel.lock().await.take() {
         pending.cancel.cancel();
     }
-    let pool = app.pool.clone();
+    let _cfg_guard = app.auth_config_lock.lock().await;
+    app.auth_generation.fetch_add(1, Ordering::SeqCst);
 
-    let mut cfg = load_config(&pool).await;
+    let mut cfg = load_config(&app.pool).await;
     cfg.enabled = false;
     cfg.access_token = String::new();
     cfg.refresh_token = String::new();
@@ -546,7 +659,7 @@ pub async fn remote_logout(app: crate::Library) -> Result<(), String> {
     cfg.vip_type = None;
     cfg.quota_total = None;
     cfg.quota_used = None;
-    save_config(&pool, &cfg).await
+    save_config(&app.pool, &cfg).await
 }
 
 /// Upload helper usable from other command handlers (e.g. `file_create`
@@ -750,4 +863,162 @@ pub async fn file_reencrypt_legacy(app: crate::Library) -> Result<i64, String> {
             .map_err(|e| format!("Re-encrypt queue is closed: {e}"))?;
     }
     Ok(count)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Library;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use tokio::sync::oneshot;
+
+    async fn spawn_paused_oauth_server() -> (
+        String,
+        oneshot::Receiver<()>,
+        oneshot::Sender<()>,
+    ) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (hit_tx, hit_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel();
+        tokio::spawn(async move {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 1024];
+                while let Ok(n) = stream.read(&mut tmp).await {
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                    if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                let _ = hit_tx.send(());
+                let _ = release_rx.await;
+                let body = r#"{"access_token":"stale-refreshed-tok","refresh_token":"stale-rt","expires_in":3600}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+        (format!("http://{addr}"), hit_rx, release_tx)
+    }
+
+    #[tokio::test]
+    async fn in_flight_token_refresh_does_not_undo_logout() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = Library::open(dir.path().to_owned(), |_, _| {})
+            .await
+            .unwrap();
+        save_config(
+            &lib.pool,
+            &RemoteConfig {
+                enabled: true,
+                app_key: "app-k".into(),
+                secret_key: "sec-k".into(),
+                access_token: "old-tok".into(),
+                refresh_token: "old-rt".into(),
+                access_token_expires_at: 100,
+                ..RemoteConfig::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        let (base_url, hit_rx, release_tx) = spawn_paused_oauth_server().await;
+        let services = (*lib).clone();
+        let refresh_handle = tokio::spawn(async move {
+            ensure_access_token_inner(
+                &services.pool,
+                Some((
+                    &services.token_refresh_lock,
+                    &services.auth_config_lock,
+                    &services.auth_generation,
+                )),
+                Some(&base_url),
+            )
+            .await
+        });
+
+        hit_rx.await.unwrap();
+
+        // Logout must complete immediately without blocking on the in-flight OAuth request.
+        tokio::time::timeout(Duration::from_millis(500), remote_logout(lib.clone()))
+            .await
+            .expect("logout should not block on in-flight token refresh")
+            .unwrap();
+
+        let _ = release_tx.send(());
+        let err = refresh_handle.await.unwrap().unwrap_err();
+        assert_eq!(err, "REMOTE_NOT_AUTHENTICATED");
+
+        let cfg = remote_config_get(lib).await.unwrap();
+        assert!(!cfg.enabled);
+        assert!(cfg.access_token.is_empty());
+        assert!(cfg.refresh_token.is_empty());
+    }
+
+    #[tokio::test]
+    async fn in_flight_token_refresh_does_not_overwrite_new_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = Library::open(dir.path().to_owned(), |_, _| {})
+            .await
+            .unwrap();
+        save_config(
+            &lib.pool,
+            &RemoteConfig {
+                enabled: true,
+                app_key: "app-k".into(),
+                secret_key: "sec-k".into(),
+                access_token: "old-tok".into(),
+                refresh_token: "old-rt".into(),
+                access_token_expires_at: 100,
+                ..RemoteConfig::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        let (base_url, hit_rx, release_tx) = spawn_paused_oauth_server().await;
+        let services = (*lib).clone();
+        let refresh_handle = tokio::spawn(async move {
+            ensure_access_token_inner(
+                &services.pool,
+                Some((
+                    &services.token_refresh_lock,
+                    &services.auth_config_lock,
+                    &services.auth_generation,
+                )),
+                Some(&base_url),
+            )
+            .await
+        });
+
+        hit_rx.await.unwrap();
+
+        // Simulate signing in with a fresh session while the old refresh was mid-flight.
+        {
+            let _guard = lib.auth_config_lock.lock().await;
+            lib.auth_generation.fetch_add(1, Ordering::SeqCst);
+            let mut new_cfg = load_config(&lib.pool).await;
+            new_cfg.enabled = true;
+            new_cfg.access_token = "new-session-tok".into();
+            new_cfg.refresh_token = "new-session-rt".into();
+            new_cfg.access_token_expires_at = chrono::Utc::now().timestamp() + 3600;
+            save_config(&lib.pool, &new_cfg).await.unwrap();
+        }
+
+        let _ = release_tx.send(());
+        let err = refresh_handle.await.unwrap().unwrap_err();
+        assert_eq!(err, "Remote authentication session changed");
+
+        let cfg = remote_config_get(lib).await.unwrap();
+        assert!(cfg.enabled);
+        assert_eq!(cfg.access_token, "new-session-tok");
+        assert_eq!(cfg.refresh_token, "new-session-rt");
+    }
 }
