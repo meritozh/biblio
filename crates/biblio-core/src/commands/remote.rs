@@ -15,12 +15,14 @@ use std::time::Duration;
 use tokio::sync::Mutex as AsyncMutex;
 
 use crate::library::PendingOAuth;
-pub use crate::providers::baidu_netdisk::set_api_base_override;
+pub use crate::providers::baidu_netdisk::{
+    DEFAULT_REDIRECT_URI, is_ip_callback_url, set_api_base_override,
+};
 use crate::providers::baidu_netdisk::{
     BaiduError, BoundCallbackServer, CallbackOutcome, CancelSender, CancelToken,
-    DEFAULT_REDIRECT_URI, UploadResult, build_authorize_url, build_callback_authorize_url,
-    delete_files, exchange_authorization_code, get_account_info, get_quota, refresh_access_token,
-    upload_file, upload_file_prehashed,
+    LEGACY_IP_REDIRECT_URI, UploadResult, build_authorize_url, build_callback_authorize_url,
+    build_oob_authorize_url, delete_files, exchange_authorization_code, get_account_info,
+    get_quota, refresh_access_token, upload_file, upload_file_prehashed,
 };
 
 const OAUTH_TIMEOUT: Duration = Duration::from_secs(300);
@@ -103,7 +105,8 @@ pub async fn load_config(pool: &sqlx::SqlitePool) -> RemoteConfig {
         .unwrap_or_default();
     let redirect_uri = read_setting(pool, "remote_redirect_uri")
         .await
-        .filter(|s| !s.trim().is_empty())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty() && s != LEGACY_IP_REDIRECT_URI)
         .unwrap_or_else(|| DEFAULT_REDIRECT_URI.to_string());
     let access_token = read_setting(pool, "remote_access_token")
         .await
@@ -338,6 +341,13 @@ pub async fn remote_get_authorize_url(app_key: String) -> Result<String, String>
     build_authorize_url(&app_key).map_err(|e: BaiduError| e.to_command_error())
 }
 
+pub async fn remote_get_oob_authorize_url(
+    app_key: String,
+    use_code_flow: bool,
+) -> Result<String, String> {
+    build_oob_authorize_url(&app_key, use_code_flow).map_err(|e: BaiduError| e.to_command_error())
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn verify_and_save_login(
     pool: &sqlx::SqlitePool,
@@ -423,6 +433,61 @@ pub async fn remote_login(
     .await
 }
 
+/// Exchange an authorization code (typically obtained via `redirect_uri=oob`)
+/// for an access token and refresh token, then verify and persist the session.
+pub async fn remote_login_with_code(
+    app: crate::Library,
+    app_key: String,
+    secret_key: String,
+    code: String,
+    redirect_uri: Option<String>,
+    app_root: Option<String>,
+) -> Result<RemoteConfig, String> {
+    let app_key = app_key.trim().to_string();
+    if app_key.is_empty() {
+        return Err("AppKey is required".into());
+    }
+    let secret_key = secret_key.trim().to_string();
+    if secret_key.is_empty() {
+        return Err("SecretKey is required to exchange an authorization code".into());
+    }
+    let code = code.trim().to_string();
+    if code.is_empty() {
+        return Err("Authorization code is required".into());
+    }
+    let effective_redirect = redirect_uri
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "oob".to_string());
+
+    let resp = exchange_authorization_code(&app_key, &secret_key, &code, &effective_redirect)
+        .await
+        .map_err(|e| e.message)?;
+    let access_token = resp
+        .access_token
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "Baidu OAuth token exchange returned no access_token".to_string())?;
+    let refresh_token = resp
+        .refresh_token
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let expires_in = resp.expires_in.filter(|&v| v > 0).unwrap_or(2_592_000);
+
+    verify_and_save_login(
+        &app.pool,
+        Some((&app.auth_config_lock, &app.auth_generation)),
+        app_key,
+        Some(secret_key),
+        None,
+        access_token,
+        refresh_token,
+        expires_in,
+        app_root,
+    )
+    .await
+}
+
 /// Start a one-click loopback OAuth2 flow (sign-in or re-authentication).
 /// Binds the local callback HTTP server before returning `authorize_url` so
 /// the browser redirect always finds a listening port, then emits
@@ -441,7 +506,7 @@ pub async fn remote_oauth_start(
     let pool = app.pool.clone();
     let (effective_app_key, effective_secret, configured_redirect, effective_root) = {
         let _cfg_guard = app.auth_config_lock.lock().await;
-        let mut cfg = load_config(&pool).await;
+        let cfg = load_config(&pool).await;
         let effective_app_key = if app_key.trim().is_empty() {
             cfg.app_key.trim().to_string()
         } else {
@@ -464,11 +529,6 @@ pub async fn remote_oauth_start(
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| cfg.app_root.clone());
 
-        cfg.app_key = effective_app_key.clone();
-        cfg.secret_key = effective_secret.clone();
-        cfg.redirect_uri = configured_redirect.clone();
-        cfg.app_root = effective_root.clone();
-        save_config(&pool, &cfg).await?;
         (
             effective_app_key,
             effective_secret,
@@ -480,6 +540,16 @@ pub async fn remote_oauth_start(
     let server = BoundCallbackServer::bind(&configured_redirect)
         .await
         .map_err(|e| e.to_command_error())?;
+
+    {
+        let _cfg_guard = app.auth_config_lock.lock().await;
+        let mut cfg = load_config(&pool).await;
+        cfg.app_key = effective_app_key.clone();
+        cfg.secret_key = effective_secret.clone();
+        cfg.redirect_uri = configured_redirect;
+        cfg.app_root = effective_root.clone();
+        save_config(&pool, &cfg).await?;
+    }
     let bound_redirect_uri = server.redirect_uri.clone();
     let use_code_flow = !effective_secret.is_empty();
     let state = crate::services::container::random_token();
@@ -523,11 +593,11 @@ pub async fn remote_oauth_start(
                                     &bound_for_cb,
                                 )
                                 .await
-                                .map_err(|e| e.to_command_error())?;
+                                .map_err(|e| e.message)?;
                                 (
                                     resp.access_token.unwrap_or_default(),
                                     resp.refresh_token.filter(|s| !s.trim().is_empty()),
-                                    resp.expires_in.unwrap_or(2_592_000),
+                                    resp.expires_in.filter(|&v| v > 0).unwrap_or(2_592_000),
                                 )
                             }
                             CallbackOutcome::Token {
@@ -1020,5 +1090,53 @@ mod tests {
         assert!(cfg.enabled);
         assert_eq!(cfg.access_token, "new-session-tok");
         assert_eq!(cfg.refresh_token, "new-session-rt");
+    }
+
+    #[tokio::test]
+    async fn load_config_migrates_legacy_ip_redirect_uri_and_keeps_custom_host() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = Library::open(dir.path().to_owned(), |_, _| {})
+            .await
+            .unwrap();
+
+        write_setting(&lib.pool, "remote_redirect_uri", LEGACY_IP_REDIRECT_URI)
+            .await
+            .unwrap();
+        let migrated = load_config(&lib.pool).await;
+        assert_eq!(migrated.redirect_uri, DEFAULT_REDIRECT_URI);
+
+        write_setting(
+            &lib.pool,
+            "remote_redirect_uri",
+            "http://dev.local:18923/callback",
+        )
+        .await
+        .unwrap();
+        let custom = load_config(&lib.pool).await;
+        assert_eq!(custom.redirect_uri, "http://dev.local:18923/callback");
+    }
+
+    #[tokio::test]
+    async fn remote_oauth_start_rejects_ip_host_without_persisting_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = Library::open(dir.path().to_owned(), |_, _| {})
+            .await
+            .unwrap();
+
+        let err = remote_oauth_start(
+            lib.clone(),
+            "app-k".into(),
+            Some("sec-k".into()),
+            Some("http://127.0.0.1:18923/callback".into()),
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("IP hosts"), "{err}");
+
+        let cfg = remote_config_get(lib).await.unwrap();
+        assert_eq!(cfg.redirect_uri, DEFAULT_REDIRECT_URI);
+        assert!(cfg.app_key.is_empty());
+        assert!(cfg.secret_key.is_empty());
     }
 }

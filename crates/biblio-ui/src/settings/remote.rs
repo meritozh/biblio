@@ -9,22 +9,28 @@ use crate::{
     ui::{self, BtnSize, Icon, Variant, icon_sized, token},
 };
 use biblio_core::commands::remote::{
-    OAuthStartResult, RemoteConfig, file_reencrypt_legacy, remote_config_get,
-    remote_get_authorize_url, remote_legacy_count, remote_login, remote_logout,
-    remote_oauth_cancel, remote_oauth_start, remote_recovery_key, remote_refresh_account,
+    DEFAULT_REDIRECT_URI, OAuthStartResult, RemoteConfig, file_reencrypt_legacy,
+    is_ip_callback_url, remote_config_get, remote_get_oob_authorize_url, remote_legacy_count,
+    remote_login, remote_login_with_code, remote_logout, remote_oauth_cancel, remote_oauth_start,
+    remote_recovery_key, remote_refresh_account,
 };
 use nsh_base::{button, link, theme};
 use nsh_core::prelude::*;
 use std::time::Duration;
 
 const DEFAULT_APP_ROOT: &str = "/apps/biblio";
-const DEFAULT_REDIRECT_URI: &str = "http://127.0.0.1:18923/callback";
 
 /// v0.10.0's `parseTokenInput` (`src/lib/baidu_oauth.ts`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ParsedToken {
     access_token: String,
     expires_in_secs: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ManualAuthInput {
+    Token(ParsedToken),
+    Code { code: String, redirect_uri: String },
 }
 
 const DEFAULT_EXPIRES_IN: i64 = 2_592_000;
@@ -48,6 +54,21 @@ fn find_param<'a>(input: &'a str, name: &str, value_len: fn(&str) -> usize) -> O
     None
 }
 
+fn parse_fragment_token(trimmed: &str) -> Option<ParsedToken> {
+    let token = find_param(trimmed, "access_token", |rest| {
+        rest.find(['&', '#']).unwrap_or(rest.len())
+    })?;
+    let expires_in_secs = find_param(trimmed, "expires_in", |rest| {
+        rest.bytes().take_while(u8::is_ascii_digit).count()
+    })
+    .and_then(|d| d.parse().ok())
+    .unwrap_or(DEFAULT_EXPIRES_IN);
+    Some(ParsedToken {
+        access_token: token.to_owned(),
+        expires_in_secs,
+    })
+}
+
 /// The access token in a pasted redirect URL (its `access_token` and
 /// `expires_in` parameters), or the pasted text as the token itself.
 fn parse_token_input(input: &str) -> Option<ParsedToken> {
@@ -55,24 +76,93 @@ fn parse_token_input(input: &str) -> Option<ParsedToken> {
     if trimmed.is_empty() {
         return None;
     }
-    let token = find_param(trimmed, "access_token", |rest| {
-        rest.find(['&', '#']).unwrap_or(rest.len())
-    });
-    if let Some(token) = token {
-        let expires_in_secs = find_param(trimmed, "expires_in", |rest| {
-            rest.bytes().take_while(u8::is_ascii_digit).count()
+    parse_fragment_token(trimmed).or_else(|| {
+        Some(ParsedToken {
+            access_token: trimmed.to_owned(),
+            expires_in_secs: DEFAULT_EXPIRES_IN,
         })
-        .and_then(|d| d.parse().ok())
-        .unwrap_or(DEFAULT_EXPIRES_IN);
-        return Some(ParsedToken {
-            access_token: token.to_owned(),
-            expires_in_secs,
-        });
-    }
-    Some(ParsedToken {
-        access_token: trimmed.to_owned(),
-        expires_in_secs: DEFAULT_EXPIRES_IN,
     })
+}
+
+fn find_query_param<'a>(input: &'a str, name: &str) -> Option<&'a str> {
+    let (_, after_q) = input.split_once('?')?;
+    let query = after_q.split('#').next().unwrap_or(after_q);
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=')
+            && k == name
+            && !v.is_empty()
+        {
+            return Some(v);
+        }
+    }
+    None
+}
+
+fn percent_decode_simple(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (
+                (bytes[i + 1] as char).to_digit(16),
+                (bytes[i + 2] as char).to_digit(16),
+            )
+        {
+            out.push(((hi << 4) | lo) as u8);
+            i += 3;
+            continue;
+        }
+        out.push(if bytes[i] == b'+' { b' ' } else { bytes[i] });
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn is_baidu_oob_success_url(base: &str) -> bool {
+    let without_scheme = if base.len() >= 8 && base[..8].eq_ignore_ascii_case("https://") {
+        &base[8..]
+    } else if base.len() >= 7 && base[..7].eq_ignore_ascii_case("http://") {
+        &base[7..]
+    } else {
+        return false;
+    };
+    without_scheme
+        .trim_end_matches('/')
+        .eq_ignore_ascii_case("openapi.baidu.com/oauth/2.0/login_success")
+}
+
+fn parse_manual_auth_input(input: &str, has_secret_key: bool) -> Option<ManualAuthInput> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(parsed) = parse_fragment_token(trimmed) {
+        return Some(ManualAuthInput::Token(parsed));
+    }
+    if let Some(raw_code) = find_query_param(trimmed, "code") {
+        let code = percent_decode_simple(raw_code).trim().to_owned();
+        if !code.is_empty() {
+            let prefix = trimmed.split('?').next().unwrap_or("");
+            let has_http = (prefix.len() >= 7 && prefix[..7].eq_ignore_ascii_case("http://"))
+                || (prefix.len() >= 8 && prefix[..8].eq_ignore_ascii_case("https://"));
+            let redirect_uri = if !has_http || is_baidu_oob_success_url(prefix) {
+                "oob".to_owned()
+            } else {
+                prefix.to_owned()
+            };
+            return Some(ManualAuthInput::Code { code, redirect_uri });
+        }
+    }
+    if has_secret_key {
+        Some(ManualAuthInput::Code {
+            code: trimmed.to_owned(),
+            redirect_uri: "oob".to_owned(),
+        })
+    } else {
+        parse_token_input(trimmed).map(ManualAuthInput::Token)
+    }
 }
 
 /// How long the token lasts, as v0.10.0 wrote it.
@@ -227,8 +317,9 @@ pub fn section() -> AnyElement {
             error.set(Some("Enter your AppKey first.".into()));
             return;
         }
+        let use_code_flow = !secret_key.get_untracked().trim().is_empty();
         backend.run(
-            move |_| remote_get_authorize_url(key),
+            move |_| remote_get_oob_authorize_url(key, use_code_flow),
             |url: String| {
                 let opened = open_url(url);
                 spawn(async move {
@@ -351,11 +442,16 @@ pub fn section() -> AnyElement {
             error.set(None);
             success.set(None);
         });
-        let Some(parsed) = parse_token_input(&token_input.get_untracked()) else {
+        let secret = secret_key.get_untracked().trim().to_owned();
+        let has_secret = !secret.is_empty();
+        let Some(parsed) = parse_manual_auth_input(&token_input.get_untracked(), has_secret) else {
+            let msg = if has_secret {
+                "Please paste the authorization code or redirect URL."
+            } else {
+                "Please paste the access token or redirect URL."
+            };
             batch(|| {
-                error.set(Some(
-                    "Please paste the access token or redirect URL.".into(),
-                ));
+                error.set(Some(msg.into()));
                 busy.set(false);
             });
             return;
@@ -369,24 +465,68 @@ pub fn section() -> AnyElement {
             return;
         }
         let root = Some(app_root.get_untracked().trim().to_owned()).filter(|r| !r.is_empty());
-        backend.run(
-            move |lib| remote_login(lib, key, parsed.access_token, parsed.expires_in_secs, root),
-            move |updated| {
-                batch(|| {
-                    config.set(Some(updated));
-                    current_epoch_secs.set(now_secs());
-                    token_input.set(String::new());
-                    busy.set(false);
-                });
-                flash("Connected — access token stored.");
-            },
-            move |e| {
-                batch(|| {
-                    error.set(Some(translate_error(&e)));
-                    busy.set(false);
-                })
-            },
-        );
+        match parsed {
+            ManualAuthInput::Token(parsed) => {
+                backend.run(
+                    move |lib| {
+                        remote_login(lib, key, parsed.access_token, parsed.expires_in_secs, root)
+                    },
+                    move |updated| {
+                        batch(|| {
+                            config.set(Some(updated));
+                            current_epoch_secs.set(now_secs());
+                            token_input.set(String::new());
+                            busy.set(false);
+                        });
+                        flash("Connected — access token stored.");
+                    },
+                    move |e| {
+                        batch(|| {
+                            error.set(Some(translate_error(&e)));
+                            busy.set(false);
+                        })
+                    },
+                );
+            }
+            ManualAuthInput::Code { code, redirect_uri } => {
+                if secret.is_empty() {
+                    batch(|| {
+                        error.set(Some(
+                            "SecretKey is required to exchange an authorization code.".into(),
+                        ));
+                        busy.set(false);
+                    });
+                    return;
+                }
+                backend.run(
+                    move |lib| {
+                        remote_login_with_code(
+                            lib,
+                            key,
+                            secret,
+                            code,
+                            Some(redirect_uri),
+                            root,
+                        )
+                    },
+                    move |updated| {
+                        batch(|| {
+                            config.set(Some(updated));
+                            current_epoch_secs.set(now_secs());
+                            token_input.set(String::new());
+                            busy.set(false);
+                        });
+                        flash("Connected — Baidu Pan authorized.");
+                    },
+                    move |e| {
+                        batch(|| {
+                            error.set(Some(translate_error(&e)));
+                            busy.set(false);
+                        })
+                    },
+                );
+            }
+        }
     };
 
     let logout = move || {
@@ -880,7 +1020,37 @@ where
                         .font_family(move || {
                             theme().font_mono.clone().unwrap_or_else(|| "Menlo".into())
                         }),
-                ),
+                )
+                .child(
+                    view()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .child(hint("Must match a callback URL registered in Baidu Pan Security Settings. IP hosts (like "))
+                        .child(code("127.0.0.1"))
+                        .child(hint(") are not supported — use "))
+                        .child(code("localhost"))
+                        .child(hint(" or a domain pointing to loopback (e.g. "))
+                        .child(code("localtest.me"))
+                        .child(hint(" or "))
+                        .child(code("/etc/hosts"))
+                        .child(hint(").")),
+                )
+                .child(when(
+                    move || redirect_uri.with(|r| is_ip_callback_url(r)),
+                    || {
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap_1()
+                            .text_color(move || theme().destructive)
+                            .child(icon_sized(Icon::AlertCircle, 12.0))
+                            .child(
+                                text("Baidu Pan does not support IP hosts in Callback URL — use localhost or a loopback domain")
+                                    .text_xs(),
+                            )
+                    },
+                )),
         )
         .child(
             view()
@@ -980,7 +1150,7 @@ where
                                 }),
                         )
                         .child(
-                            text("Manual token fallback")
+                            text("Manual fallback (oob)")
                                 .text_xs()
                                 .font_weight(FontWeight::MEDIUM),
                         ),
@@ -1002,23 +1172,45 @@ where
                                 .on_press(move || open_auth_url()),
                             ),
                         )
-                        .child(
-                            view()
-                                .gap(px(6.0))
-                                .child(small_label("Access Token"))
-                                .child(secret_field(
-                                    move || token_input.get(),
-                                    move |next| token_input.set(next),
-                                    "Access Token",
-                                    show_token,
-                                    "Paste the access_token or full redirect URL here",
-                                    ("Show token", "Hide token"),
-                                    || false,
-                                ))
-                                .child(hint(
-                                    "After authorizing in the browser, copy the access token from the redirect page and paste it here.",
-                                )),
-                        )
+                        .child(dynamic(move || {
+                            let has_secret = secret_key.with(|s| !s.trim().is_empty());
+                            untracked(move || {
+                                let (
+                                    field_label,
+                                    placeholder,
+                                    show_hide,
+                                    help_copy,
+                                ) = if has_secret {
+                                    (
+                                        "Authorization Code",
+                                        "Paste the authorization code or redirect URL here",
+                                        ("Show code", "Hide code"),
+                                        "Uses Authorization Code mode with redirect_uri=oob (no callback URL registration needed) and enables automatic token refresh.",
+                                    )
+                                } else {
+                                    (
+                                        "Access Token",
+                                        "Paste the access_token or full redirect URL here",
+                                        ("Show token", "Hide token"),
+                                        "Uses Implicit Grant with redirect_uri=oob (no callback URL registration needed). Copy the access token from the redirect page and paste it here.",
+                                    )
+                                };
+                                view()
+                                    .gap(px(6.0))
+                                    .child(small_label(field_label))
+                                    .child(secret_field(
+                                        move || token_input.get(),
+                                        move |next| token_input.set(next),
+                                        field_label,
+                                        show_token,
+                                        placeholder,
+                                        show_hide,
+                                        || false,
+                                    ))
+                                    .child(hint(help_copy))
+                                    .into_element()
+                            })
+                        }))
                         .child(
                             view().flex_row().child(
                                 ui::btn(Variant::Default, BtnSize::Sm)
@@ -1111,9 +1303,15 @@ fn collapsible_help() -> View {
                         .flex_row()
                         .flex_wrap()
                         .items_center()
-                        .child(words("In your app's OAuth settings, add "))
+                        .child(words("In your app's Security Settings, register "))
                         .child(code(DEFAULT_REDIRECT_URI))
-                        .child(words(" as an authorized redirect URI")),
+                        .child(words(" as an authorized redirect URI (IP hosts like "))
+                        .child(code("127.0.0.1"))
+                        .child(words(" are not supported — use "))
+                        .child(code("localhost"))
+                        .child(words(" or a loopback domain, or use Manual fallback ("))
+                        .child(code("oob"))
+                        .child(words(") below without registering a callback URL)")),
                 ))
                 .child(step(
                     3,
@@ -1462,5 +1660,60 @@ mod tests {
         assert_eq!(expires_human(90_061), "1d 1h");
         assert_eq!(expires_human(3_661), "1h 1m");
         assert_eq!(expires_human(86_400), "24h 0m");
+    }
+
+    #[test]
+    fn parses_manual_auth_inputs() {
+        assert_eq!(parse_manual_auth_input("   ", false), None);
+        assert_eq!(parse_manual_auth_input("   ", true), None);
+
+        assert_eq!(
+            parse_manual_auth_input("  tok.bare ", false),
+            Some(ManualAuthInput::Token(ParsedToken {
+                access_token: "tok.bare".into(),
+                expires_in_secs: DEFAULT_EXPIRES_IN,
+            }))
+        );
+
+        assert_eq!(
+            parse_manual_auth_input("  code-bare-1 ", true),
+            Some(ManualAuthInput::Code {
+                code: "code-bare-1".into(),
+                redirect_uri: "oob".into(),
+            })
+        );
+
+        assert_eq!(
+            parse_manual_auth_input(
+                "https://openapi.baidu.com/oauth/2.0/login_success?code=oob-code-1",
+                true,
+            ),
+            Some(ManualAuthInput::Code {
+                code: "oob-code-1".into(),
+                redirect_uri: "oob".into(),
+            })
+        );
+
+        assert_eq!(
+            parse_manual_auth_input(
+                "http://localhost:18923/callback?code=cb-code%2B1&state=s1",
+                true,
+            ),
+            Some(ManualAuthInput::Code {
+                code: "cb-code+1".into(),
+                redirect_uri: "http://localhost:18923/callback".into(),
+            })
+        );
+
+        assert_eq!(
+            parse_manual_auth_input(
+                "https://openapi.baidu.com/oauth/2.0/login_success#expires_in=3600&access_token=tok-frag",
+                true,
+            ),
+            Some(ManualAuthInput::Token(ParsedToken {
+                access_token: "tok-frag".into(),
+                expires_in_secs: 3600,
+            }))
+        );
     }
 }
