@@ -22,9 +22,13 @@
 
 use super::filters::{Condition, Field, make_id};
 use super::search_tokens::{
-    SearchSuggestion, progress_contains_condition, suggest_field_values, suggest_search_list,
+    SearchSuggestion, SuggestionPage, progress_contains_condition, suggest_field_values_page,
+    suggest_search_list_page,
 };
 use biblio_core::commands::{Author, Tag};
+
+/// Number of suggestion rows revealed per page in the dropdown.
+pub const SUGGESTION_PAGE_SIZE: usize = 50;
 
 /// The keys the bar handles itself.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -73,6 +77,8 @@ pub struct TokenSearch {
     /// after it narrows the values, until the user deletes into it.
     field_prefix: Option<String>,
     prefix_released: bool,
+    /// Additional pages revealed beyond the initial [`SUGGESTION_PAGE_SIZE`].
+    extra_pages: usize,
 }
 
 /// `valueQueryAfterField`: the text that narrows a field's values. While
@@ -92,19 +98,46 @@ fn value_query_after_field(prefix: &str, text: &str, released: bool) -> String {
 }
 
 impl TokenSearch {
+    fn visible_limit(&self) -> usize {
+        self.extra_pages
+            .saturating_add(1)
+            .saturating_mul(SUGGESTION_PAGE_SIZE)
+    }
+
+    fn reset_paging(&mut self) {
+        self.extra_pages = 0;
+    }
+
+    /// The current page of rows (none while closed) and whether more exist.
+    pub fn suggestion_page(&self, i: SearchInputs) -> SuggestionPage {
+        if !self.open {
+            return SuggestionPage::default();
+        }
+        let limit = self.visible_limit();
+        match self.pending_field {
+            Some(field) => suggest_field_values_page(
+                field,
+                &self.value_query(i.text),
+                i.tags,
+                i.authors,
+                limit,
+            ),
+            None => suggest_search_list_page(i.text, i.tags, i.authors, limit),
+        }
+    }
+
     /// The rows of the list (none while it is closed).
     pub fn suggestions(&self, i: SearchInputs) -> Vec<SearchSuggestion> {
-        if !self.open {
-            return Vec::new();
-        }
-        match self.pending_field {
-            Some(field) => {
-                suggest_field_values(field, &self.value_query(i.text), i.tags, i.authors)
-                    .into_iter()
-                    .map(SearchSuggestion::Value)
-                    .collect()
-            }
-            None => suggest_search_list(i.text, i.tags, i.authors),
+        self.suggestion_page(i).rows
+    }
+
+    /// Appends the next page of suggestions when more remain.
+    pub fn load_more(&mut self, i: SearchInputs) -> bool {
+        if self.suggestion_page(i).has_more {
+            self.extra_pages = self.extra_pages.saturating_add(1);
+            true
+        } else {
+            false
         }
     }
 
@@ -132,12 +165,16 @@ impl TokenSearch {
 
     /// The input took the focus.
     pub fn focus(&mut self) {
+        if !self.open {
+            self.reset_paging();
+        }
         self.open = true;
     }
 
     /// A press outside the bar and its list.
     pub fn press_outside(&mut self) {
         self.open = false;
+        self.reset_paging();
     }
 
     /// The user edited the text: typing abandons the highlighted row, so
@@ -146,6 +183,7 @@ impl TokenSearch {
         self.highlight = None;
         self.highlight_chosen = false;
         self.open = true;
+        self.reset_paging();
         if let Some(prefix) = &self.field_prefix
             && !self.prefix_released
             && !text.starts_with(prefix.as_str())
@@ -169,11 +207,13 @@ impl TokenSearch {
         self.pending_field = None;
         self.field_prefix = None;
         self.prefix_released = false;
+        self.reset_paging();
     }
 
     fn close(&mut self) {
         self.open = false;
         self.reset_highlight();
+        self.reset_paging();
     }
 
     fn add_condition(&mut self, condition: &Condition, i: SearchInputs) -> Vec<SearchEffect> {
@@ -203,6 +243,7 @@ impl TokenSearch {
                 self.prefix_released = false;
                 self.open = true;
                 self.reset_highlight();
+                self.reset_paging();
                 Vec::new()
             }
             SearchSuggestion::Value(v) => self.add_condition(&v.condition, i),
@@ -210,21 +251,22 @@ impl TokenSearch {
     }
 
     fn accept_highlight(&mut self, i: SearchInputs) -> Option<Vec<SearchEffect>> {
-        let rows = self.suggestions(i);
+        let rows = self.suggestion_page(i).rows;
         let row = rows.get(self.highlighted(rows.len())?)?.clone();
         Some(self.choose(&row, i))
     }
 
     /// Whether Tab accepts a row now (else it moves the focus on).
     pub fn takes_tab(&self, i: SearchInputs) -> bool {
-        let len = self.suggestions(i).len();
+        let len = self.suggestion_page(i).rows.len();
         self.open && self.highlight_chosen && self.highlighted(len).is_some()
     }
 
     /// A key in the input: `None` leaves it to the platform (Tab moves the
     /// focus, Backspace edits).
     pub fn key(&mut self, key: SearchKey, i: SearchInputs) -> Option<Vec<SearchEffect>> {
-        let len = self.suggestions(i).len();
+        let page = self.suggestion_page(i);
+        let len = page.rows.len();
         self.clamp(len);
         match key {
             SearchKey::Backspace if i.text.is_empty() => {
@@ -247,7 +289,15 @@ impl TokenSearch {
                 self.highlight_chosen = true;
                 self.highlight = Some(match (key, self.highlight) {
                     (SearchKey::ArrowDown, None) => 0,
-                    (SearchKey::ArrowDown, Some(h)) => (h + 1) % len,
+                    (SearchKey::ArrowDown, Some(h)) if h + 1 == len => {
+                        if page.has_more {
+                            self.extra_pages = self.extra_pages.saturating_add(1);
+                            h + 1
+                        } else {
+                            0
+                        }
+                    }
+                    (SearchKey::ArrowDown, Some(h)) => h + 1,
                     (_, None) => len - 1,
                     (_, Some(h)) => (h + len - 1) % len,
                 });
@@ -428,6 +478,13 @@ mod tests {
             let effects = bar.choose(&row, self.inputs());
             self.bar = bar;
             self.run(effects);
+        }
+
+        fn load_more(&mut self) -> bool {
+            let mut bar = self.bar.clone();
+            let loaded = bar.load_more(self.inputs());
+            self.bar = bar;
+            loaded
         }
 
         fn hover(&mut self, label: &str) {
@@ -698,5 +755,100 @@ mod tests {
         h.click("Status");
         assert_eq!(h.bar.placeholder(true, "Search"), "Choose file status…");
         assert_eq!(h.bar.pending_label(), Some("Status"));
+    }
+
+    fn many_tags(count: usize) -> Vec<Tag> {
+        (1..=count)
+            .map(|n| Tag {
+                id: n as i64,
+                name: format!("Tag {n:03}"),
+                color: None,
+                created_at: "2026-01-01T00:00:00Z".into(),
+            })
+            .collect()
+    }
+
+    fn many_authors(count: usize) -> Vec<Author> {
+        (1..=count)
+            .map(|n| Author {
+                id: n as i64,
+                name: format!("Author {n:03}"),
+                created_at: "2026-01-01T00:00:00Z".into(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn loads_more_pages_for_tags_and_authors_and_resets_on_edit_escape_or_field_pick() {
+        let total = SUGGESTION_PAGE_SIZE * 2 + 15;
+        let mut h = Harness {
+            tags: many_tags(total),
+            authors: many_authors(total),
+            ..Harness::default()
+        };
+
+        h.focus();
+        h.click("Tags");
+        let page1 = h.bar.suggestion_page(h.inputs());
+        assert_eq!(page1.rows.len(), SUGGESTION_PAGE_SIZE);
+        assert!(page1.has_more);
+
+        assert!(h.load_more());
+        let page2 = h.bar.suggestion_page(h.inputs());
+        assert_eq!(page2.rows.len(), SUGGESTION_PAGE_SIZE * 2);
+        assert!(page2.has_more);
+
+        assert!(h.load_more());
+        let page3 = h.bar.suggestion_page(h.inputs());
+        assert_eq!(page3.rows.len(), total);
+        assert!(!page3.has_more);
+        assert!(!h.load_more());
+
+        // Editing text resets paging back to page 1.
+        h.change("Tag");
+        assert_eq!(
+            h.bar.suggestion_page(h.inputs()).rows.len(),
+            SUGGESTION_PAGE_SIZE
+        );
+
+        // Escape resets paging and closes; picking Authors starts on page 1.
+        h.key(SearchKey::Escape);
+        h.change("");
+        h.click("Authors");
+        let author_page1 = h.bar.suggestion_page(h.inputs());
+        assert_eq!(author_page1.rows.len(), SUGGESTION_PAGE_SIZE);
+        assert!(author_page1.has_more);
+        assert!(h.load_more());
+        assert_eq!(
+            h.bar.suggestion_page(h.inputs()).rows.len(),
+            SUGGESTION_PAGE_SIZE * 2
+        );
+    }
+
+    #[test]
+    fn arrow_down_past_page_end_expands_next_page_and_enter_selects() {
+        let total = SUGGESTION_PAGE_SIZE + 5;
+        let mut h = Harness {
+            tags: many_tags(total),
+            ..Harness::default()
+        };
+
+        h.focus();
+        h.click("Tags");
+        for _ in 0..SUGGESTION_PAGE_SIZE {
+            assert!(h.key(SearchKey::ArrowDown));
+        }
+        assert_eq!(h.bar.highlight, Some(SUGGESTION_PAGE_SIZE - 1));
+
+        // One more ArrowDown crosses into page 2.
+        assert!(h.key(SearchKey::ArrowDown));
+        assert_eq!(h.bar.highlight, Some(SUGGESTION_PAGE_SIZE));
+        let page2 = h.bar.suggestion_page(h.inputs());
+        assert_eq!(page2.rows.len(), total);
+        assert!(!page2.has_more);
+
+        assert!(h.key(SearchKey::Enter));
+        assert_eq!(h.last().len(), 1);
+        assert!(is_tag(&h.last()[0], (SUGGESTION_PAGE_SIZE + 1) as i64));
     }
 }
