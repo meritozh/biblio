@@ -929,8 +929,57 @@ struct MultiLinePrepared {
     font: Points,
     line_height: Points,
     indent: Points,
+    has_newline: bool,
     no_wrap: bool,
     max_lines: u32,
+}
+
+impl MultiLinePrepared {
+    fn wrap_ranges(&self, max_width: f32) -> Vec<(usize, usize)> {
+        let char_count = self.unit_offsets.len().saturating_sub(1);
+        let advance = (self.font.0 * 0.55).max(1.0);
+        let mut out = Vec::new();
+        let mut pos = 0_usize;
+        let mut row = 0_u32;
+        while pos < char_count {
+            if self.max_lines > 0 && row >= self.max_lines {
+                break;
+            }
+            let avail = if row == 0 {
+                (max_width - self.indent.0).max(advance)
+            } else {
+                max_width
+            };
+            let take = ((avail / advance).floor() as usize).max(1);
+            let next = (pos + take).min(char_count);
+            out.push((pos, next));
+            pos = next;
+            row += 1;
+        }
+        out
+    }
+
+    fn measure_size(&self, max_width: Option<Points>) -> Size<Points> {
+        if self.has_newline {
+            return nsh_core::TextEngine::measure(
+                &nsh_core::ApproxTextEngine,
+                &self.inner,
+                max_width,
+            );
+        }
+        let char_count = self.unit_offsets.len().saturating_sub(1);
+        if char_count == 0 {
+            return size(Points::ZERO, Points::ZERO);
+        }
+        let advance = (self.font.0 * 0.55).max(1.0);
+        let natural_w = px(char_count as f32 * advance + self.indent.0);
+        let Some(max) = max_width.filter(|w| w.0 > 0.0 && !self.no_wrap) else {
+            return size(natural_w, self.line_height);
+        };
+        let rows = self.wrap_ranges(max.0).len() as u32;
+        let width = if rows <= 1 { natural_w.min(max) } else { max };
+        size(width, self.line_height * rows as f32)
+    }
 }
 
 struct MultiLineLayout {
@@ -991,6 +1040,7 @@ impl nsh_core::TextEngine for MultiLineTextEngine {
             font,
             line_height,
             indent: options.indent.unwrap_or(Points::ZERO),
+            has_newline: text.text.contains('\n'),
             no_wrap: text.no_wrap,
             max_lines: text.max_lines,
         }
@@ -1001,7 +1051,7 @@ impl nsh_core::TextEngine for MultiLineTextEngine {
     }
 
     fn measure(&self, prepared: &Self::Prepared, max_width: Option<Points>) -> Size<Points> {
-        nsh_core::ApproxTextEngine.measure(&prepared.inner, max_width)
+        prepared.measure_size(max_width)
     }
 
     fn first_baseline(&self, prepared: &Self::Prepared, width: Points) -> Option<Points> {
@@ -1011,7 +1061,6 @@ impl nsh_core::TextEngine for MultiLineTextEngine {
     fn layout(&self, prepared: &Self::Prepared, size: Size<Points>) -> nsh_core::TextLayout {
         let base = nsh_core::ApproxTextEngine.layout(&prepared.inner, size);
         let char_count = prepared.unit_offsets.len().saturating_sub(1);
-        let advance = (prepared.font.0 * 0.55).max(1.0);
         let mut lines = Vec::new();
         if char_count == 0 {
             return nsh_core::TextLayout(Arc::new(MultiLineLayout { base, lines }));
@@ -1028,19 +1077,7 @@ impl nsh_core::TextEngine for MultiLineTextEngine {
             });
             return nsh_core::TextLayout(Arc::new(MultiLineLayout { base, lines }));
         }
-        let mut pos = 0_usize;
-        let mut row = 0_u32;
-        while pos < char_count {
-            if prepared.max_lines > 0 && row >= prepared.max_lines {
-                break;
-            }
-            let avail = if row == 0 {
-                (size.width.0 - prepared.indent.0).max(advance)
-            } else {
-                size.width.0
-            };
-            let take = ((avail / advance).floor() as usize).max(1);
-            let next = (pos + take).min(char_count);
+        for (row, (pos, next)) in prepared.wrap_ranges(size.width.0).into_iter().enumerate() {
             lines.push(nsh_core::TextLine {
                 start: prepared.unit_offsets[pos],
                 end: prepared.unit_offsets[next],
@@ -1050,8 +1087,6 @@ impl nsh_core::TextEngine for MultiLineTextEngine {
                 height: prepared.line_height,
                 ..nsh_core::TextLine::default()
             });
-            pos = next;
-            row += 1;
         }
         nsh_core::TextLayout(Arc::new(MultiLineLayout { base, lines }))
     }
@@ -1151,5 +1186,156 @@ fn finds_mid_paragraph_matches_within_long_paragraphs_and_keeps_scrolling() -> R
         w.press_key("pagedown")?;
     }
     w.wait_for_gone("id:reader-viewport >> label:/^第三处alpha_needle/", WAIT)?;
+    Ok(())
+}
+
+#[test]
+fn preserves_mid_paragraph_position_across_narrow_resize_and_multi_segment_scroll()
+-> Result<(), String> {
+    let mut source = String::new();
+    source.push_str(
+        &"甲段铺垫文字用于产生足够多的折行高度以便在缩窄窗口时重排显示行。".repeat(30),
+    );
+    source.push_str(" 段内首处resize_needle定位 ");
+    source.push_str(
+        &"乙段间隔文字继续拉长同一段落使得首尾两处命中相距超过一整屏。".repeat(40),
+    );
+    source.push_str(" 段内次处resize_needle定位。\n");
+
+    source.push_str("长段首片标记。");
+    source.push_str(
+        &"丙段超长单段正文跨过三十二千字节分段边界以验证跨片锚点收敛。".repeat(540),
+    );
+    source.push_str(" 次片远端segment_needle命中 ");
+    source.push_str(&"丁段收尾文字确保第二分段也有足够多行。".repeat(100));
+    source.push('\n');
+    source.push_str(&"尾随普通段落用于保证底部有充足滚动余量。\n".repeat(400));
+
+    let books = Books::new(&[("Resize And Segments", source.as_bytes())]);
+    let mut w = books.window_with_text_engine(|| MultiLineTextEngine);
+    open(&mut w, "Resize And Segments")?;
+    w.wait_for("id:reader-viewport")?;
+    w.press_key("mod+f")?;
+    w.wait_for("label:Find text")?;
+    w.type_text("label:Find text", "resize_needle")?;
+
+    let para_a = "id:reader-viewport >> label:/^甲段铺垫文字/";
+    w.wait_until("first match scrolled into mounted paragraph", WAIT, |s| {
+        let Ok(Some(vp)) = s.layout("id:reader-viewport") else {
+            return false;
+        };
+        let Ok(Some(para)) = s.layout(para_a) else {
+            return false;
+        };
+        let highlighted = s
+            .span_style("label:/^甲段铺垫文字/ >> text:resize_needle >> nth=0")
+            .is_ok_and(|st| st.background.is_some());
+        highlighted && para.bounds.origin.y.0 < vp.bounds.origin.y.0 - 200.0
+    })?;
+    let wide_y = w.screen().layout(para_a)?.unwrap().bounds.origin.y.0;
+
+    // Narrow the viewport below COLUMN_WIDTH + 2 * PAGE_MARGIN so mounted
+    // cells reflow without Passage equality changing.
+    w.set_viewport(size(px(520.), px(760.)))?;
+    w.wait_until("mounted cell reflows deeper on narrow resize", WAIT, |s| {
+        s.layout(para_a)
+            .ok()
+            .flatten()
+            .is_some_and(|para| para.bounds.origin.y.0 < wide_y - 80.0)
+    })?;
+    let narrow_first_y = w.screen().layout(para_a)?.unwrap().bounds.origin.y.0;
+
+    // Next match inside the same mounted cell must still jump to the second line.
+    click(&mut w, "Next match")?;
+    w.wait_until("second match in mounted narrowed cell scrolls down", WAIT, |s| {
+        s.layout(para_a)
+            .ok()
+            .flatten()
+            .is_some_and(|para| para.bounds.origin.y.0 < narrow_first_y - 400.0)
+    })?;
+
+    // Restore viewport width, jump to the second segment of the >32 KiB paragraph,
+    // then scroll upward onto the last display line of the first segment.
+    w.set_viewport(size(px(1100.), px(760.)))?;
+    w.clear("label:Find text")?;
+    w.type_text("label:Find text", "segment_needle")?;
+    let seg0 = "id:reader-viewport >> label:/^长段首片标记/";
+    w.wait_until(
+        "second-segment match highlighted and scrolled past segment 0",
+        WAIT,
+        |s| {
+            let Ok(Some(vp)) = s.layout("id:reader-viewport") else {
+                return false;
+            };
+            let highlighted = s
+                .span_style("text:segment_needle")
+                .is_ok_and(|st| st.background.is_some());
+            let past_seg0 = s.layout(seg0).ok().is_some_and(|opt| {
+                opt.is_none_or(|s0| {
+                    s0.bounds.origin.y.0 + s0.bounds.size.height.0 < vp.bounds.origin.y.0 - 500.0
+                })
+            });
+            highlighted && past_seg0
+        },
+    )?;
+    pause(&mut w);
+    click(&mut w, "Close find")?;
+    w.wait_for_gone("label:Find text", WAIT)?;
+
+    w.press("label:Book text")?;
+    for _ in 0..30 {
+        let vp_top = w.screen().layout("id:reader-viewport")?.unwrap().bounds.origin.y.0;
+        let ready = w.screen().layout(seg0)?.is_some_and(|s0| {
+            s0.bounds.origin.y.0 + s0.bounds.size.height.0 > vp_top + 4.0
+        });
+        if ready {
+            break;
+        }
+        w.press_key("pageup")?;
+    }
+    for _ in 0..40 {
+        let vp_top = w.screen().layout("id:reader-viewport")?.unwrap().bounds.origin.y.0;
+        let Some(s0) = w.screen().layout(seg0)? else {
+            w.press_key("pageup")?;
+            continue;
+        };
+        let delta = s0.bounds.origin.y.0 + s0.bounds.size.height.0 - vp_top;
+        if (2.0..29.0).contains(&delta) {
+            break;
+        }
+        if delta >= 40.0 {
+            w.press_key("down")?;
+        } else if delta >= 29.0 {
+            w.scroll("id:reader-viewport", px(12.0))?;
+        } else {
+            w.press_key("up")?;
+        }
+    }
+    let vp_top = w.screen().layout("id:reader-viewport")?.unwrap().bounds.origin.y.0;
+    let s0 = w
+        .screen()
+        .layout(seg0)?
+        .ok_or("first segment not mounted after scrolling up")?;
+    let delta = s0.bounds.origin.y.0 + s0.bounds.size.height.0 - vp_top;
+    assert!(
+        (2.0..29.0).contains(&delta),
+        "expected viewport top inside last line of segment 0, got delta {delta}"
+    );
+    pause(&mut w);
+
+    // Narrow reflow must stay at the end of segment 0 rather than snapping down
+    // to segment_needle inside segment 1.
+    w.set_viewport(size(px(600.), px(760.)))?;
+    pause(&mut w);
+    let vp_top = w.screen().layout("id:reader-viewport")?.unwrap().bounds.origin.y.0;
+    let s0 = w
+        .screen()
+        .layout(seg0)?
+        .ok_or("first segment lost after narrow reflow (snapped back to segment 1)")?;
+    let bottom = s0.bounds.origin.y.0 + s0.bounds.size.height.0;
+    assert!(
+        (bottom - vp_top).abs() < 250.0,
+        "expected reflow to stay near segment 0 bottom ({vp_top}), got {bottom}"
+    );
     Ok(())
 }

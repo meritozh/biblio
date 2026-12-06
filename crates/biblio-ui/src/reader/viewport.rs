@@ -311,6 +311,23 @@ fn target_line_y(byte: usize, lines: &[(usize, f32)]) -> Option<f32> {
     lines.get(i.saturating_sub(1)).map(|(_, y)| *y)
 }
 
+fn line_holds_point(
+    range: &Range<usize>,
+    refined_start: bool,
+    byte: usize,
+    next_byte: Option<usize>,
+    point_offset: usize,
+) -> bool {
+    let line_start = if byte == 0 && refined_start {
+        0
+    } else {
+        range.start + byte
+    };
+    let line_end = next_byte.map_or(range.end, |nb| range.start + nb);
+    (line_start == line_end && point_offset == line_start)
+        || (point_offset >= line_start && point_offset < line_end)
+}
+
 #[derive(Clone, Debug, PartialEq)]
 struct LayoutSignature {
     range: Range<usize>,
@@ -395,11 +412,10 @@ impl Viewport {
         } else {
             row.p.point(row.range.start + byte).restart
         };
+        let refined_start = row.is_refined_start();
         let keep_point = self.session.anchor_point.get().filter(|p| {
-            let p_off = row.p.offset(*p);
             p.restart.paragraph == start.paragraph
-                && p_off >= row.range.start + byte
-                && next_byte.is_none_or(|nb| p_off < row.range.start + nb)
+                && line_holds_point(&row.range, refined_start, byte, next_byte, row.p.offset(*p))
         });
         self.session.visible(at);
         if let Some(p) = keep_point {
@@ -506,9 +522,10 @@ impl Viewport {
         } else {
             0.
         };
+        let width_bits = self.width.get_untracked().to_bits();
         let signature = LayoutSignature {
             range: row.range.clone(),
-            width_bits: self.width.get_untracked().to_bits(),
+            width_bits,
             typography: ty.clone(),
             heading,
             indent,
@@ -532,7 +549,7 @@ impl Viewport {
             }
         });
         let text = body
-            .key(start.to_string())
+            .key(format!("{start}-{width_bits}"))
             .min_h(px(ty.size * ty.leading))
             .on(
             EventKind::TextLayout,
@@ -550,10 +567,28 @@ impl Viewport {
                         metrics.push((chars.peek().map_or(content.len(), |(i, _)| *i), line.y.0));
                     }
                     self.measured.with(|m| {
-                        if let Some(m) = m.borrow_mut().get_mut(&start)
-                            && m.signature == event_sig
+                        let mut map = m.borrow_mut();
+                        if let Some(m) = map.get_mut(&start) {
+                            if m.signature == event_sig {
+                                m.lines = metrics;
+                            }
+                        } else if self.width.get_untracked().to_bits() == event_sig.width_bits
+                            && self.session.state.get_untracked().typography
+                                == event_sig.typography
+                            && self.layout.with_untracked(|l| {
+                                l.rows.iter().any(|r| {
+                                    r.start().restart == start && r.range == event_sig.range
+                                })
+                            })
                         {
-                            m.lines = metrics;
+                            map.insert(
+                                start,
+                                Measurement {
+                                    signature: event_sig.clone(),
+                                    lines: metrics,
+                                    pad_top,
+                                },
+                            );
                         }
                     });
                     self.target();
@@ -621,7 +656,7 @@ pub fn viewport(session: ReaderSession, list: ElementRef) -> AnyElement {
     let available = signal(0.0_f32);
     let width = computed(move || (available.get() - 2. * PAGE_MARGIN).clamp(0., COLUMN_WIDTH));
     let breaks = stored(Breaks::new());
-    let measured = stored(Rc::new(RefCell::new(HashMap::new())));
+    let measured = stored(Rc::new(RefCell::new(HashMap::<u64, Measurement>::new())));
     let layout_gen = stored(0_u64);
     let revision = signal(0_u64);
     let paragraphs = signal_with(Rc::new(Vec::new()), SignalEquals::Never);
@@ -642,10 +677,20 @@ pub fn viewport(session: ReaderSession, list: ElementRef) -> AnyElement {
         let collapse = refine.get();
         session.contents.get();
         breaks.with(|b| b.clear());
-        let reflow_key = (w_bits, ty, collapse);
+        let reflow_key = (w_bits, ty.clone(), collapse);
+        let collapse_changed =
+            prev_reflow.with(|prev| prev.as_ref().is_some_and(|(_, _, c)| *c != collapse));
         if prev_reflow.with(|prev| *prev != Some(reflow_key.clone())) {
             prev_reflow.replace(Some(reflow_key));
-            measured.with(|m| m.borrow_mut().clear());
+            measured.with(|m| {
+                if collapse_changed {
+                    m.borrow_mut().clear();
+                } else {
+                    m.borrow_mut().retain(|_, entry| {
+                        entry.signature.width_bits == w_bits && entry.signature.typography == ty
+                    });
+                }
+            });
         }
         if session.destination.get_untracked().is_none()
             && let Some(at) = session
@@ -768,12 +813,12 @@ pub fn viewport(session: ReaderSession, list: ElementRef) -> AnyElement {
                     .get()
                     .filter(|h| row.offset(h.start) < row.offset(h.end) || row.indent_hit(*h));
                 let heading = session.contents.with(|c| heading(&row, c.as_deref()));
-                Some((row, hit, typography.get(), heading))
+                Some((row, hit, typography.get(), heading, width.get().to_bits()))
             });
             dynamic(move || {
                 item.get().map_or_else(
                     || view().into_element(),
-                    |(row, _, _, heading)| untracked(|| vp.cell(row, heading)),
+                    |(row, _, _, heading, _)| untracked(|| vp.cell(row, heading)),
                 )
             })
         },
@@ -813,7 +858,7 @@ pub fn viewport(session: ReaderSession, list: ElementRef) -> AnyElement {
         }
         let indent = row.is_refined_start() && !heading;
         row.text(&content, &ty, heading, None)
-            .key(format!("measure-{start}"))
+            .key(format!("measure-{start}-{}", w.to_bits()))
             .absolute()
             .top(px(0.))
             .w(px(w))
@@ -852,7 +897,7 @@ pub fn viewport(session: ReaderSession, list: ElementRef) -> AnyElement {
 
 #[cfg(test)]
 mod tests {
-    use super::{LayoutSignature, target_line_y};
+    use super::{LayoutSignature, line_holds_point, target_line_y};
     use biblio_core::text_reader::store::Typography;
 
     #[test]
@@ -880,5 +925,28 @@ mod tests {
         let mut narrowed = base.clone();
         narrowed.width_bits = 520.0_f32.to_bits();
         assert_ne!(base, narrowed);
+    }
+
+    #[test]
+    fn preserved_anchor_point_is_bounded_to_current_passage_and_line() {
+        let earlier = 6..32700;
+        assert!(line_holds_point(&earlier, true, 32600, None, 32650));
+        assert!(!line_holds_point(&earlier, true, 32600, None, 32700));
+        assert!(!line_holds_point(&earlier, true, 32600, None, 40000));
+        assert!(!line_holds_point(&earlier, true, 32600, None, 32500));
+
+        assert!(line_holds_point(&earlier, true, 0, Some(90), 0));
+        assert!(line_holds_point(&earlier, true, 0, Some(90), 3));
+        assert!(line_holds_point(&earlier, true, 0, Some(90), 50));
+        assert!(!line_holds_point(&earlier, true, 0, Some(90), 96));
+        assert!(!line_holds_point(&earlier, true, 0, Some(90), 40000));
+
+        let later = 32700..60000;
+        assert!(line_holds_point(&later, false, 0, Some(80), 32720));
+        assert!(!line_holds_point(&later, false, 0, Some(80), 0));
+        assert!(!line_holds_point(&later, false, 0, Some(80), 32780));
+
+        assert!(line_holds_point(&(0..0), false, 0, None, 0));
+        assert!(!line_holds_point(&(0..0), false, 0, None, 1));
     }
 }
