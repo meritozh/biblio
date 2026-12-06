@@ -46,12 +46,20 @@ impl Default for OpenServices {
     }
 }
 
+/// Which built-in reader handles the opened catalog item.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ReaderKind {
+    Text,
+    Manga,
+}
+
 /// The book over the window, if one is open.
 #[derive(Clone, PartialEq)]
 pub(super) struct Opened {
     pub serial: u64,
     pub id: i64,
     pub title: String,
+    pub kind: ReaderKind,
     /// The external application to launch once a download is ready; the
     /// layer only waits for the copy then.
     pub program: Option<String>,
@@ -149,10 +157,21 @@ impl ReaderNav {
                         serial,
                         id,
                         title,
+                        kind: ReaderKind::Text,
                         program: None,
                     })),
                     Ok(OpenTarget::ExternalTxt { id, program }) => {
-                        self.external(serial, id, title, program)
+                        self.external(serial, id, title, ReaderKind::Text, program)
+                    }
+                    Ok(OpenTarget::MangaReader(id)) => self.open.set(Some(Opened {
+                        serial,
+                        id,
+                        title,
+                        kind: ReaderKind::Manga,
+                        program: None,
+                    })),
+                    Ok(OpenTarget::ExternalManga { id, program }) => {
+                        self.external(serial, id, title, ReaderKind::Manga, program)
                     }
                     Err(error) => ui::alert(format!("Failed to open: {error}")),
                 }
@@ -161,7 +180,14 @@ impl ReaderNav {
     }
 
     /// A ready copy launches at once; a download waits over the window.
-    fn external(self, serial: u64, id: i64, title: String, program: String) {
+    fn external(
+        self,
+        serial: u64,
+        id: i64,
+        title: String,
+        kind: ReaderKind,
+        program: String,
+    ) {
         let services = self.services.get();
         let copy = run_service((services.readable)(self.library(), id));
         self.owner.run(|| {
@@ -180,6 +206,7 @@ impl ReaderNav {
                         serial,
                         id,
                         title,
+                        kind,
                         program: Some(program),
                     })),
                 }
@@ -221,17 +248,32 @@ pub fn layer() -> AnyElement {
 
 fn screen(nav: ReaderNav, opened: Opened) -> AnyElement {
     let retry = signal(0_u64);
-    let toolbar = Toolbar::new();
     let serial = opened.serial;
     on_key("mod+[", move |_| {
         if nav.is_current(serial) {
             nav.back();
         }
     });
-    // Find pressed while the book still loads opens the bar once it shows.
-    nav.find.set(0);
-    on_key("mod+f", move |_| nav.find.update(|n| *n += 1));
-    let title = opened.title.clone();
+    let body = match opened.kind {
+        ReaderKind::Text => {
+            let toolbar = Toolbar::new();
+            // Find pressed while the book still loads opens the bar once it shows.
+            nav.find.set(0);
+            on_key("mod+f", move |_| nav.find.update(|n| *n += 1));
+            let title = opened.title.clone();
+            view()
+                .flex_1()
+                .min_h(px(0.0))
+                .child(toolbar.header(nav, title))
+                .child(dynamic(move || {
+                    retry.get();
+                    let opened = opened.clone();
+                    untracked(move || copy_screen(nav, opened, retry, toolbar))
+                }))
+                .into_element()
+        }
+        ReaderKind::Manga => super::manga::screen(nav, opened, retry),
+    };
     view()
         .key(format!("reader-{serial}"))
         .absolute()
@@ -242,22 +284,21 @@ fn screen(nav: ReaderNav, opened: Opened) -> AnyElement {
         .bg(move || theme().background)
         .text_color(move || theme().foreground)
         .test_id("reader")
-        .child(toolbar.header(nav, title))
-        .child(dynamic(move || {
-            retry.get();
-            let opened = opened.clone();
-            untracked(move || copy_screen(nav, opened, retry, toolbar))
-        }))
+        .child(body)
         .into_element()
 }
 
-enum OpenStatus {
+pub(super) enum OpenStatus {
     Waiting(&'static str),
     Ready(PathBuf),
     Failed(String),
 }
 
-fn copy_screen(nav: ReaderNav, opened: Opened, retry: Signal<u64>, toolbar: Toolbar) -> AnyElement {
+pub(super) fn watch_copy(
+    nav: ReaderNav,
+    opened: &Opened,
+    retry: Signal<u64>,
+) -> Signal<Rc<OpenStatus>> {
     let services = nav.services.get();
     let status = signal_with(
         Rc::new(OpenStatus::Waiting("Opening file…")),
@@ -308,6 +349,12 @@ fn copy_screen(nav: ReaderNav, opened: Opened, retry: Signal<u64>, toolbar: Tool
             status.set(Rc::new(OpenStatus::Failed(error)));
         }
     });
+    status
+}
+
+fn copy_screen(nav: ReaderNav, opened: Opened, retry: Signal<u64>, toolbar: Toolbar) -> AnyElement {
+    let id = opened.id;
+    let status = watch_copy(nav, &opened, retry);
     dynamic(move || match &*status.get() {
         OpenStatus::Waiting(stage) => waiting(stage),
         OpenStatus::Failed(error) => failed(error.clone(), nav, retry),
@@ -318,7 +365,7 @@ fn copy_screen(nav: ReaderNav, opened: Opened, retry: Signal<u64>, toolbar: Tool
     })
 }
 
-fn waiting(stage: &'static str) -> AnyElement {
+pub(super) fn waiting(stage: &'static str) -> AnyElement {
     view()
         .flex_1()
         .items_center()
@@ -329,7 +376,7 @@ fn waiting(stage: &'static str) -> AnyElement {
         .into_element()
 }
 
-fn failed(error: String, nav: ReaderNav, retry: Signal<u64>) -> AnyElement {
+pub(super) fn failed(error: String, nav: ReaderNav, retry: Signal<u64>) -> AnyElement {
     view()
         .flex_1()
         .items_center()

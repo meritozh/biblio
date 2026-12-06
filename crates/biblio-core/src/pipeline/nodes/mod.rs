@@ -4,7 +4,8 @@
 //! the import flow. There are two stock pipelines, dispatched by the
 //! command layer based on file extension: `novel_pipeline()` for plain
 //! text (.txt) and `comic_pipeline()` for archives
-//! (.cbz / .zip / .cbr / .rar) AND directories of loose images. Many
+//! `.cbz` / `.zip` / `.cbr` / `.rar` / `.cb7` / `.cbt` / `.tar` AND
+//! directories of loose images. Many
 //! nodes (mime detect, filename LLM, author resolve, duplicate detect,
 //! status emit) appear in both — keeping them as separate compositions
 //! makes the per-type node list explicit at the call site instead of
@@ -54,7 +55,7 @@ pub enum FileKind {
     Galgame,
 }
 
-const COMIC_EXTS: &[&str] = &["cbz", "zip", "cbr", "rar"];
+const COMIC_EXTS: &[&str] = &["cbz", "zip", "cbr", "rar", "cb7", "cbt", "tar"];
 const NOVEL_EXTS: &[&str] = &["txt"];
 /// Galgame archives. `.zip` overlaps with comics, but category-first import
 /// disambiguates by the chosen category's schema — extension routing only
@@ -85,9 +86,10 @@ impl FileKind {
         match self {
             // Novels are single text files, never directories.
             FileKind::Novel => !is_dir && has_ext(path, NOVEL_EXTS),
-            // Comics + galgames accept a directory (zipped on commit) or an
-            // archive in their respective extension sets.
-            FileKind::Comic => is_dir || has_ext(path, COMIC_EXTS),
+            // Comics accept a directory (zipped on commit), standard comic
+            // extensions, or `.7z` when the chosen comic schema explicitly
+            // allows it; galgame keeps legacy no-category priority for `.7z`.
+            FileKind::Comic => is_dir || has_ext(path, COMIC_EXTS) || has_ext(path, &["7z"]),
             FileKind::Galgame => is_dir || has_ext(path, GALGAME_EXTS),
         }
     }
@@ -140,9 +142,9 @@ pub fn novel_pipeline() -> PipelineBuilder {
         .add_phase2(StatusEmitNode)
 }
 
-/// Pipeline for comic inputs — both archive files (.cbz / .zip / .cbr /
-/// .rar) AND directories of loose images (which `file_create` zips on
-/// commit). Adds the list → LLM-ranked candidates → vision check chain
+/// Pipeline for comic inputs — archive files (`.cbz` / `.zip` / `.cbr` /
+/// `.rar` / `.cb7` / `.cbt` / `.tar`) AND directories of loose images (which
+/// `file_create` zips on commit). Adds the list → LLM-ranked candidates → vision check chain
 /// on top of the shared filename / author / dedupe stack. The vision
 /// node reads candidate bytes lazily through the archive abstraction,
 /// so the same nodes work against both source kinds with no temp-dir
@@ -203,4 +205,23 @@ pub fn galgame_pipeline() -> PipelineBuilder {
         .add_phase2(FilenameLlmNode::galgame())
         .add_phase2(DbDuplicateDetectNode)
         .add_phase2(StatusEmitNode)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    #[test]
+    fn comic_accepts_new_archive_extensions_while_keeping_7z_isolated() {
+        for ext in ["cbz", "zip", "cbr", "rar", "cb7", "cbt", "tar"] {
+            let p = PathBuf::from(format!("vol.{ext}"));
+            assert_eq!(kind_for_path(&p), Some(FileKind::Comic));
+            assert!(FileKind::Comic.accepts_path(&p));
+        }
+        let seven_z = PathBuf::from("game.7z");
+        assert_eq!(kind_for_path(&seven_z), None);
+        assert!(FileKind::Comic.accepts_path(&seven_z));
+        assert!(FileKind::Galgame.accepts_path(&seven_z));
+    }
 }

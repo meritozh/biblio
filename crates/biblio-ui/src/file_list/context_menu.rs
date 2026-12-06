@@ -68,9 +68,16 @@ pub(crate) fn file_context_menu_with_style(
         f.storage_kind.as_deref() != Some("remote")
             || f.local_cache_path.as_deref().is_some_and(|p| !p.is_empty())
     }));
-    // The reader downloads a remote TXT itself.
-    let can_open =
-        computed(move || has_local_copy.get() || file.with(|f| f.as_ref().is_some_and(named_txt)));
+    // The built-in readers download remote TXT and comic archives themselves.
+    let app_state = use_context::<crate::store::AppState>();
+    let can_open = computed(move || {
+        has_local_copy.get()
+            || file.with(|f| {
+                f.as_ref().is_some_and(|f| {
+                    named_txt(f) || named_manga(f, app_state)
+                })
+            })
+    });
     let is_favorite = computed(flag(|f| f.is_favorite));
     let can_upload =
         computed(move || !file.with(|f| f.as_ref().is_some_and(is_remote)) && remote_enabled.get());
@@ -274,10 +281,43 @@ pub(crate) fn file_context_menu_with_style(
 /// Whether the recorded filename is a TXT (the reader's own check is
 /// `text_open::target`; this only decides whether to offer Open).
 fn named_txt(f: &FileEntry) -> bool {
+    recorded_ext(f).is_some_and(|ext| ext.eq_ignore_ascii_case("txt"))
+}
+
+fn recorded_ext(f: &FileEntry) -> Option<&str> {
     f.original_path
         .as_deref()
         .filter(|p| !p.trim().is_empty())
         .unwrap_or(&f.path)
         .rsplit_once('.')
-        .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("txt"))
+        .map(|(_, ext)| ext)
+}
+
+/// Whether the recorded filename is a comic archive opened by Manga Reader.
+fn named_manga(f: &FileEntry, app_state: Option<crate::store::AppState>) -> bool {
+    let Some(ext) = recorded_ext(f).map(str::to_ascii_lowercase) else {
+        return false;
+    };
+    if matches!(ext.as_str(), "cbz" | "cbr" | "cb7" | "cbt") {
+        return true;
+    }
+    if !matches!(ext.as_str(), "zip" | "rar" | "7z" | "tar") {
+        return false;
+    }
+    let Some(state) = app_state else {
+        return false;
+    };
+    let Some(cat_id) = f.category_id else {
+        return false;
+    };
+    state.categories.with(|cats| {
+        let Some(cat) = cats.iter().find(|c| c.id == cat_id) else {
+            return false;
+        };
+        state.schemas.with(|schemas| {
+            crate::model::category_schema::schema_def_by_slug(schemas, Some(&cat.schema_slug))
+                .map(|def| def.schema.pipeline_template.eq_ignore_ascii_case("comic"))
+                .unwrap_or_else(|| cat.schema_slug.eq_ignore_ascii_case("comic"))
+        })
+    })
 }

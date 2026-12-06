@@ -1,6 +1,7 @@
 //! Resolve a catalog action before starting a download, entering the reader, or launching an app.
 use crate::{
     Library,
+    manga_reader::store::{MangaOpener, MangaStore},
     text_reader::store::{ReaderStore, TxtOpener},
 };
 use std::path::Path;
@@ -19,6 +20,8 @@ pub enum OpenTarget {
     CategoryFile(i64),
     Reader(i64),
     ExternalTxt { id: i64, program: String },
+    MangaReader(i64),
+    ExternalManga { id: i64, program: String },
 }
 
 #[derive(sqlx::FromRow)]
@@ -28,6 +31,7 @@ struct CatalogFile {
     original_path: Option<String>,
     remote_container: Option<String>,
     local_cache_path: Option<String>,
+    pipeline_template: Option<String>,
 }
 
 impl CatalogFile {
@@ -51,11 +55,16 @@ impl CatalogFile {
     }
 }
 
-/// Classify by the recorded filename even when the file is missing or uncached.
+/// Classify by the recorded filename and category schema even when the file is missing or uncached.
 pub async fn target(db: &Library, id: i64, entry: Entry) -> Result<OpenTarget, String> {
     let file: CatalogFile = sqlx::query_as(
-        "SELECT path, COALESCE(storage_kind, 'local') AS storage_kind, original_path,
-                remote_container, local_cache_path FROM files WHERE id = ?",
+        "SELECT f.path, COALESCE(f.storage_kind, 'local') AS storage_kind, f.original_path,
+                f.remote_container, f.local_cache_path,
+                COALESCE(s.pipeline_template, c.schema_slug) AS pipeline_template
+         FROM files f
+         LEFT JOIN categories c ON c.id = f.category_id
+         LEFT JOIN schemas s ON s.id = lower(c.schema_slug)
+         WHERE f.id = ?",
     )
     .bind(id)
     .fetch_optional(&db.pool)
@@ -63,20 +72,49 @@ pub async fn target(db: &Library, id: i64, entry: Entry) -> Result<OpenTarget, S
     .map_err(|e| e.to_string())?
     .ok_or("FILE_NOT_FOUND")?;
 
-    let extension = file.filename_source().and_then(Path::extension);
-    if !extension.is_some_and(|ext| ext.eq_ignore_ascii_case("txt")) {
-        return Ok(match entry {
-            Entry::Shelf => OpenTarget::Details(id),
-            Entry::DetailOpen => OpenTarget::CategoryFile(id),
+    let extension = file
+        .filename_source()
+        .and_then(Path::extension)
+        .and_then(|ext| ext.to_str())
+        .map(str::to_ascii_lowercase);
+
+    if extension.as_deref() == Some("txt") {
+        let opener = ReaderStore::new(db.clone())
+            .opener()
+            .await
+            .map_err(|e| e.to_string())?;
+        return Ok(match opener {
+            TxtOpener::BuiltIn => OpenTarget::Reader(id),
+            TxtOpener::External(program) => OpenTarget::ExternalTxt { id, program },
         });
     }
-    let opener = ReaderStore::new(db.clone())
-        .opener()
-        .await
-        .map_err(|e| e.to_string())?;
-    Ok(match opener {
-        TxtOpener::BuiltIn => OpenTarget::Reader(id),
-        TxtOpener::External(program) => OpenTarget::ExternalTxt { id, program },
+
+    let is_dedicated_comic = matches!(
+        extension.as_deref(),
+        Some("cbz" | "cbr" | "cb7" | "cbt")
+    );
+    let is_comic_archive = matches!(
+        extension.as_deref(),
+        Some("zip" | "rar" | "7z" | "tar")
+    ) && file
+        .pipeline_template
+        .as_deref()
+        .is_some_and(|t| t.eq_ignore_ascii_case("comic"));
+
+    if is_dedicated_comic || is_comic_archive {
+        let opener = MangaStore::new(db.clone())
+            .opener()
+            .await
+            .map_err(|e| e.to_string())?;
+        return Ok(match opener {
+            MangaOpener::BuiltIn => OpenTarget::MangaReader(id),
+            MangaOpener::External(program) => OpenTarget::ExternalManga { id, program },
+        });
+    }
+
+    Ok(match entry {
+        Entry::Shelf => OpenTarget::Details(id),
+        Entry::DetailOpen => OpenTarget::CategoryFile(id),
     })
 }
 
