@@ -37,6 +37,7 @@ pub struct ArchiveImageEntry {
 enum Format {
     Zip,
     Rar,
+    MangaArchive,
     /// A directory of loose images on disk. Used by the folder-import
     /// flow when the user picks a folder whose recursive contents are
     /// all images — the pipeline runs against the directory directly,
@@ -56,6 +57,7 @@ fn format_for_path(path: &Path) -> Result<Format, String> {
     match ext.as_str() {
         "zip" | "cbz" => Ok(Format::Zip),
         "rar" | "cbr" => Ok(Format::Rar),
+        "cb7" | "7z" | "cbt" | "tar" => Ok(Format::MangaArchive),
         other => Err(format!("Unsupported archive extension: {other}")),
     }
 }
@@ -136,6 +138,7 @@ pub fn list_image_entries(path: &Path) -> Result<Vec<ArchiveImageEntry>, String>
     match format_for_path(path)? {
         Format::Zip => list_image_entries_zip(path),
         Format::Rar => list_image_entries_rar(path),
+        Format::MangaArchive => list_image_entries_manga(path),
         Format::ImageDir => list_image_entries_dir(path),
     }
 }
@@ -144,6 +147,7 @@ pub fn read_entry_bytes(path: &Path, archive_index: usize) -> Result<Vec<u8>, St
     match format_for_path(path)? {
         Format::Zip => read_entry_bytes_zip(path, archive_index),
         Format::Rar => read_entry_bytes_rar(path, archive_index),
+        Format::MangaArchive => read_entry_bytes_manga(path, archive_index),
         Format::ImageDir => read_entry_bytes_dir(path, archive_index),
     }
 }
@@ -178,26 +182,58 @@ fn collect_dir_image_paths(root: &Path) -> Result<Vec<std::path::PathBuf>, Strin
     Ok(out)
 }
 
+fn select_cover_entry(entries: &[ArchiveImageEntry]) -> Option<ArchiveImageEntry> {
+    if entries.is_empty() {
+        return None;
+    }
+    let mut sorted = entries.to_vec();
+    sorted.sort_by(|a, b| a.basename.cmp(&b.basename));
+    Some(
+        sorted
+            .iter()
+            .find(|e| {
+                let lower = e.basename.to_lowercase();
+                lower.contains("cover") || lower.starts_with("000") || lower.starts_with("001")
+            })
+            .cloned()
+            .unwrap_or_else(|| sorted[0].clone()),
+    )
+}
+
 /// Phase-1 baseline cover pick. Returns the first image (cover/000/001
 /// preferred) along with the bytes and a guessed MIME type. `Err` when
 /// the archive is unreadable or has no image entries.
 pub fn pick_first_cover(path: &Path) -> Result<Cover, String> {
-    let entries = list_image_entries(path)?;
-    if entries.is_empty() {
-        return Err("No images found in archive".to_string());
+    if matches!(format_for_path(path), Ok(Format::MangaArchive)) {
+        let cancel = crate::manga_reader::CancellationToken::new();
+        let book = crate::manga_reader::book::MangaBook::open(path, &cancel)
+            .map_err(|e| format!("Failed to open archive: {e}"))?;
+        let entries: Vec<ArchiveImageEntry> = book
+            .pages()
+            .iter()
+            .map(|p| ArchiveImageEntry {
+                basename: p.basename.clone(),
+                archive_index: p.index,
+            })
+            .collect();
+        let pick = select_cover_entry(&entries)
+            .ok_or_else(|| "No images found in archive".to_string())?;
+        let loaded = book
+            .read_page(pick.archive_index, &cancel)
+            .map_err(|e| format!("Failed to read page {}: {e}", pick.archive_index))?;
+        let data = match loaded.source {
+            crate::manga_reader::book::PageSource::Bytes { data, .. } => data,
+            crate::manga_reader::book::PageSource::File(p) => {
+                std::fs::read(&p).map_err(|e| format!("read page: {e}"))?
+            }
+        };
+        let mime_type = guess_image_mime(&pick.basename);
+        return Ok(Cover { data, mime_type });
     }
 
-    let mut sorted = entries.clone();
-    sorted.sort_by(|a, b| a.basename.cmp(&b.basename));
-
-    let pick = sorted
-        .iter()
-        .find(|e| {
-            let lower = e.basename.to_lowercase();
-            lower.contains("cover") || lower.starts_with("000") || lower.starts_with("001")
-        })
-        .cloned()
-        .unwrap_or_else(|| sorted[0].clone());
+    let entries = list_image_entries(path)?;
+    let pick =
+        select_cover_entry(&entries).ok_or_else(|| "No images found in archive".to_string())?;
 
     let data = read_entry_bytes(path, pick.archive_index)?;
     let mime_type = guess_image_mime(&pick.basename);
@@ -291,6 +327,35 @@ fn read_entry_bytes_rar(path: &Path, archive_index: usize) -> Result<Vec<u8>, St
     Err(format!("rar entry {archive_index} not found"))
 }
 
+fn list_image_entries_manga(path: &Path) -> Result<Vec<ArchiveImageEntry>, String> {
+    let cancel = crate::manga_reader::CancellationToken::new();
+    let book = crate::manga_reader::book::MangaBook::open(path, &cancel)
+        .map_err(|e| format!("Failed to open archive: {e}"))?;
+    Ok(book
+        .pages()
+        .iter()
+        .map(|p| ArchiveImageEntry {
+            basename: p.basename.clone(),
+            archive_index: p.index,
+        })
+        .collect())
+}
+
+fn read_entry_bytes_manga(path: &Path, archive_index: usize) -> Result<Vec<u8>, String> {
+    let cancel = crate::manga_reader::CancellationToken::new();
+    let book = crate::manga_reader::book::MangaBook::open(path, &cancel)
+        .map_err(|e| format!("Failed to open archive: {e}"))?;
+    let loaded = book
+        .read_page(archive_index, &cancel)
+        .map_err(|e| format!("Failed to read page {archive_index}: {e}"))?;
+    match loaded.source {
+        crate::manga_reader::book::PageSource::Bytes { data, .. } => Ok(data),
+        crate::manga_reader::book::PageSource::File(p) => {
+            std::fs::read(&p).map_err(|e| format!("read page: {e}"))
+        }
+    }
+}
+
 // ── ImageDir backend ─────────────────────────────────────────────────────
 
 fn list_image_entries_dir(path: &Path) -> Result<Vec<ArchiveImageEntry>, String> {
@@ -375,7 +440,53 @@ mod tests {
         assert_eq!(format_for_path(Path::new("foo.rar")).unwrap(), Format::Rar);
         assert_eq!(format_for_path(Path::new("foo.cbr")).unwrap(), Format::Rar);
         assert_eq!(format_for_path(Path::new("FOO.RAR")).unwrap(), Format::Rar);
+        assert_eq!(
+            format_for_path(Path::new("foo.cb7")).unwrap(),
+            Format::MangaArchive
+        );
+        assert_eq!(
+            format_for_path(Path::new("foo.cbt")).unwrap(),
+            Format::MangaArchive
+        );
+        assert_eq!(
+            format_for_path(Path::new("foo.tar")).unwrap(),
+            Format::MangaArchive
+        );
         assert!(format_for_path(Path::new("foo.txt")).is_err());
+    }
+
+    #[test]
+    fn manga_archive_backend_lists_and_picks_cover_from_cbt() {
+        let dir = tempfile::tempdir().unwrap();
+        let cbt = dir.path().join("vol.cbt");
+        let mut out = Vec::new();
+        for (name, bytes) in [("002.png", b"page2".as_slice()), ("001.png", b"page1".as_slice())] {
+            let mut hdr = [0u8; 512];
+            hdr[..name.len()].copy_from_slice(name.as_bytes());
+            hdr[100..108].copy_from_slice(b"0000644\0");
+            hdr[108..116].copy_from_slice(b"0000000\0");
+            hdr[116..124].copy_from_slice(b"0000000\0");
+            hdr[124..136].copy_from_slice(format!("{:011o}\0", bytes.len()).as_bytes());
+            hdr[136..148].copy_from_slice(b"00000000000\0");
+            hdr[148..156].copy_from_slice(b"        ");
+            hdr[156] = b'0';
+            hdr[257..263].copy_from_slice(b"ustar\0");
+            hdr[263..265].copy_from_slice(b"00");
+            let sum: u32 = hdr.iter().map(|&b| u32::from(b)).sum();
+            hdr[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
+            out.extend_from_slice(&hdr);
+            out.extend_from_slice(bytes);
+            out.resize(out.len() + (512 - bytes.len()), 0);
+        }
+        out.resize(out.len() + 1024, 0);
+        std::fs::write(&cbt, out).unwrap();
+
+        let entries = list_image_entries(&cbt).unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].basename, "001.png");
+        let cover = pick_first_cover(&cbt).unwrap();
+        assert_eq!(cover.data, b"page1");
+        assert_eq!(cover.mime_type, "image/png");
     }
 
     #[test]

@@ -163,6 +163,32 @@ fn get_migrations() -> Vec<Migration> {
             description: "manga reader state",
             sql: include_str!("manga_reader.sql"),
         },
+        Migration {
+            version: 10,
+            description: "extend comic accepted extensions",
+            sql: "UPDATE schemas
+                  SET accepted_extensions = (
+                      SELECT json_group_array(ext)
+                      FROM (
+                          SELECT value AS ext, key AS ord, 0 AS grp
+                          FROM json_each(schemas.accepted_extensions)
+                          UNION ALL
+                          SELECT v.ext, v.ord, 1 AS grp
+                          FROM (
+                              SELECT 'cb7' AS ext, 0 AS ord
+                              UNION ALL SELECT 'cbt', 1
+                              UNION ALL SELECT 'tar', 2
+                          ) AS v
+                          WHERE NOT EXISTS (
+                              SELECT 1
+                              FROM json_each(schemas.accepted_extensions) AS e
+                              WHERE lower(e.value) = v.ext
+                          )
+                          ORDER BY grp, ord
+                      )
+                  )
+                  WHERE id = 'comic' AND is_builtin = 1 AND json_valid(accepted_extensions);",
+        },
     ]
 }
 
@@ -316,8 +342,17 @@ mod tests {
         populate_legacy_database(dir.path(), 1).await.close().await;
         for _ in 0..2 {
             let pool = open(dir.path()).await.unwrap();
-            assert_ledger(&pool, 9).await;
+            assert_ledger(&pool, 10).await;
             assert_legacy_data(&pool).await;
+            let comic_exts: String =
+                sqlx::query_scalar("SELECT accepted_extensions FROM schemas WHERE id='comic'")
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+            assert_eq!(
+                comic_exts,
+                r#"["cbz","zip","cbr","rar","cb7","cbt","tar"]"#
+            );
             let rules: Vec<String> =
                 sqlx::query_scalar("SELECT id FROM reader_rules WHERE kind='builtin' ORDER BY id")
                     .fetch_all(&pool)
@@ -402,8 +437,31 @@ mod tests {
             .unwrap();
         old.close().await;
         let upgraded = open(dir.path()).await.unwrap();
-        assert_ledger(&upgraded, 9).await;
+        assert_ledger(&upgraded, 10).await;
         assert_legacy_data(&upgraded).await;
+        upgraded.close().await;
+    }
+
+    #[tokio::test]
+    async fn migration_v10_preserves_custom_comic_extensions_without_duplicates() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = populate_legacy_database(dir.path(), 7).await;
+        sqlx::query(
+            "UPDATE schemas SET accepted_extensions = '[\"cbz\",\"zip\",\"pdf\",\"cb7\"]' WHERE id = 'comic'",
+        )
+        .execute(&db)
+        .await
+        .unwrap();
+        db.close().await;
+
+        let upgraded = open(dir.path()).await.unwrap();
+        assert_ledger(&upgraded, 10).await;
+        let comic_exts: String =
+            sqlx::query_scalar("SELECT accepted_extensions FROM schemas WHERE id='comic'")
+                .fetch_one(&upgraded)
+                .await
+                .unwrap();
+        assert_eq!(comic_exts, r#"["cbz","zip","pdf","cb7","cbt","tar"]"#);
         upgraded.close().await;
     }
 

@@ -11,13 +11,12 @@ use biblio_core::{
         cache::{CopyState, ExternalOpener},
         category::category_create,
         file::create_replace::{file_create, file_get},
+        schemas::schema_list,
         settings::settings_set,
     },
-    manga_reader::{
-        store::{MangaOpener, MangaReaderState, MangaStore},
-    },
+    manga_reader::store::{MangaOpener, MangaReaderState, MangaStore},
 };
-use biblio_ui::reader::OpenServices;
+use biblio_ui::{import::state::filter_importable, reader::OpenServices};
 use nsh_core::prelude::*;
 use nsh_engine::EngineConfig;
 use nsh_testing::Headless;
@@ -595,6 +594,65 @@ fn opens_rar_cbr_archive_and_navigates_rtl_spreads() -> Result<(), String> {
     let comics = Comics::new(&[("RAR Manga", "volume.cbr", rar)]);
     let mut w = comics.window();
     open(&mut w, "RAR Manga")?;
+    w.wait_for("id:manga-page-1")?;
+    w.press_key("left")?;
+    w.wait_for("id:manga-page-2")?;
+    w.wait_for("id:manga-page-3")?;
+    w.wait_for("id:manga-scrubber >> text:2–3 / 3")?;
+    Ok(())
+}
+
+fn stored_tar(entries: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for (name, data) in entries {
+        let mut hdr = [0u8; 512];
+        let nb = name.as_bytes();
+        hdr[..nb.len()].copy_from_slice(nb);
+        hdr[100..108].copy_from_slice(b"0000644\0");
+        hdr[108..116].copy_from_slice(b"0000000\0");
+        hdr[116..124].copy_from_slice(b"0000000\0");
+        hdr[124..136].copy_from_slice(format!("{:011o}\0", data.len()).as_bytes());
+        hdr[136..148].copy_from_slice(b"00000000000\0");
+        hdr[148..156].copy_from_slice(b"        ");
+        hdr[156] = b'0';
+        hdr[257..263].copy_from_slice(b"ustar\0");
+        hdr[263..265].copy_from_slice(b"00");
+        let sum: u32 = hdr.iter().map(|&b| u32::from(b)).sum();
+        hdr[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
+        out.extend_from_slice(&hdr);
+        out.extend_from_slice(data);
+        let rem = data.len() % 512;
+        if rem != 0 {
+            out.resize(out.len() + (512 - rem), 0);
+        }
+    }
+    out.resize(out.len() + 1024, 0);
+    out
+}
+
+#[test]
+fn imports_and_opens_cbt_cb7_tar_comic_formats() -> Result<(), String> {
+    let p1 = solid_png(60, 90, [200, 120, 60]);
+    let p2 = solid_png(60, 90, [60, 200, 120]);
+    let p3 = solid_png(60, 90, [120, 60, 200]);
+    let tar = stored_tar(&[("002.png", &p2), ("001.png", &p1), ("003.png", &p3)]);
+    let comics = Comics::new(&[("TAR Manga", "volume.cbt", tar)]);
+
+    let schemas = with_db(&comics.profile, async |db| schema_list(db).await.unwrap());
+    let (kept, _, skipped) = filter_importable(
+        &schemas,
+        vec![
+            "/tmp/a.cb7".into(),
+            "/tmp/b.cbt".into(),
+            "/tmp/c.tar".into(),
+        ],
+        &Default::default(),
+    );
+    assert_eq!(skipped, 0);
+    assert_eq!(kept.len(), 3);
+
+    let mut w = comics.window();
+    open(&mut w, "TAR Manga")?;
     w.wait_for("id:manga-page-1")?;
     w.press_key("left")?;
     w.wait_for("id:manga-page-2")?;
