@@ -45,6 +45,7 @@ pub enum TransferStatus {
     Error,
     /// Uploads only.
     Skipped,
+    Cancelled,
 }
 
 impl TransferStatus {
@@ -55,6 +56,7 @@ impl TransferStatus {
             "success" => Some(Self::Success),
             "error" => Some(Self::Error),
             "skipped" => Some(Self::Skipped),
+            "cancelled" => Some(Self::Cancelled),
             other if other == kind.active_status() => Some(Self::Active),
             _ => None,
         }
@@ -74,10 +76,10 @@ pub struct TransferRow {
     pub file_name: String,
     pub status: TransferStatus,
     pub error: Option<String>,
-    /// Upload progress ticks.
+    /// Upload or download progress ticks.
     pub uploaded_bytes: Option<i64>,
     pub total_bytes: Option<i64>,
-    /// `encrypting`, `hashing` or `uploading`.
+    /// `encrypting`, `hashing`, `uploading` or `downloading`.
     pub phase: Option<String>,
     /// The download's absolute cache path, on success.
     pub local_cache_path: Option<String>,
@@ -175,7 +177,7 @@ impl TransferState {
                 TransferStatus::Active => counts.active += 1,
                 TransferStatus::Success => counts.done += 1,
                 TransferStatus::Error => counts.failed += 1,
-                TransferStatus::Skipped => {}
+                TransferStatus::Skipped | TransferStatus::Cancelled => {}
             }
         }
         counts
@@ -242,7 +244,10 @@ impl TransferState {
             if let Some(name) = event["file_name"].as_str().filter(|n| !n.is_empty()) {
                 row.file_name = name.to_owned();
             }
-            if let Some(bytes) = event["uploaded_bytes"].as_i64() {
+            if let Some(bytes) = event["uploaded_bytes"]
+                .as_i64()
+                .or_else(|| event["downloaded_bytes"].as_i64())
+            {
                 row.uploaded_bytes = Some(bytes);
             }
             if let Some(bytes) = event["total_bytes"].as_i64() {
@@ -283,10 +288,12 @@ impl TransferState {
     }
 }
 
-/// The upload panel's per-file speed: only for the network phase, from
-/// successive ticks; a tick without new bytes keeps the last rate.
+/// The panel's per-file speed: only for the network phase (`uploading` or
+/// `downloading`), from successive ticks; a tick without new bytes keeps the
+/// last rate.
 fn sample_speed(row: &mut TransferRow, now_ms: f64) {
-    if !(row.has_progress() && row.phase.as_deref() == Some("uploading")) {
+    let network_phase = matches!(row.phase.as_deref(), Some("uploading" | "downloading"));
+    if !(row.has_progress() && network_phase) {
         row.bytes_per_second = 0.0;
         return;
     }
@@ -442,5 +449,45 @@ mod tests {
         assert_eq!(format_bytes(512.0), "512 B");
         assert_eq!(format_bytes(1536.0), "1.5 KB");
         assert_eq!(format_bytes(4.2 * 1024.0 * 1024.0 * 1024.0), "4.2 GB");
+    }
+
+    #[test]
+    fn tracks_download_progress_speed_and_cancellation() {
+        let mut s = TransferState::default();
+        s.enqueue(&[10, 11], &names(&[(10, "Ten"), (11, "Eleven")]));
+        let tick = |bytes: i64| {
+            json!({
+                "file_id": 10,
+                "file_name": "Ten",
+                "status": "downloading",
+                "downloaded_bytes": bytes,
+                "total_bytes": 10_000,
+                "phase": "downloading"
+            })
+        };
+        assert!(s.apply_event(TransferKind::Download, &tick(2_500), 1000.0));
+        assert_eq!(s.rows[0].percent(), Some(25));
+        assert_eq!(s.rows[0].bytes_per_second, 0.0);
+        assert!(s.apply_event(TransferKind::Download, &tick(7_500), 2000.0));
+        assert_eq!(s.rows[0].percent(), Some(75));
+        assert_eq!(s.rows[0].bytes_per_second, 5000.0);
+
+        assert!(s.apply_event(
+            TransferKind::Download,
+            &json!({"file_id": 10, "status": "cancelled"}),
+            3000.0,
+        ));
+        assert_eq!(s.rows[0].status, TransferStatus::Cancelled);
+        assert_eq!(s.rows[0].bytes_per_second, 0.0);
+        assert!(!s.rows[0].status.in_flight());
+        assert_eq!(s.in_flight_ids(), HashSet::from([11]));
+        let c = s.counts();
+        assert_eq!(
+            (c.pending, c.active, c.done, c.failed, c.total),
+            (1, 0, 0, 0, 2)
+        );
+        s.clear_completed();
+        assert_eq!(s.rows.len(), 1);
+        assert_eq!(s.rows[0].file_id, 11);
     }
 }

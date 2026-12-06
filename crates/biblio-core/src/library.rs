@@ -1,9 +1,17 @@
-use crate::{ProcessingCancel, commands::processing::PreparedCoverCache, database, services::*};
+use crate::{
+    ProcessingCancel, commands::processing::PreparedCoverCache, database,
+    providers::baidu_netdisk::CancelSender, services::*,
+};
 use serde::Serialize;
 use std::{ops::Deref, path::PathBuf, sync::Arc};
-use tokio::sync::mpsc::UnboundedSender;
+use tokio::sync::{Mutex as AsyncMutex, mpsc::UnboundedSender};
 
 type EventSink = dyn Fn(&'static str, serde_json::Value) + Send + Sync;
+
+pub(crate) struct PendingOAuth {
+    pub id: u64,
+    pub cancel: CancelSender,
+}
 
 pub struct ServiceState {
     pub(crate) config_dir: PathBuf,
@@ -13,6 +21,11 @@ pub struct ServiceState {
     pub(crate) cache_access: tokio::sync::RwLock<()>,
     pub(crate) covers: PreparedCoverCache,
     pub(crate) cancel: Arc<ProcessingCancel>,
+    pub(crate) oauth_cancel: AsyncMutex<Option<PendingOAuth>>,
+    pub(crate) oauth_seq: std::sync::atomic::AtomicU64,
+    pub(crate) token_refresh_lock: AsyncMutex<()>,
+    pub(crate) auth_config_lock: AsyncMutex<()>,
+    pub(crate) auth_generation: std::sync::atomic::AtomicU64,
     events: Box<EventSink>,
 }
 
@@ -30,7 +43,7 @@ impl ServiceState {
 }
 
 pub(crate) struct Queues {
-    pub upload: UnboundedSender<upload_worker::UploadJob>,
+    pub upload: upload_worker::UploadQueue,
     pub download: download_worker::DownloadQueue,
     pub delete: UnboundedSender<delete_worker::DeleteJob>,
     pub reencrypt: UnboundedSender<reencrypt_worker::ReencryptJob>,
@@ -73,7 +86,7 @@ impl Library {
             )
         })?;
         let pool = database::open(&config_dir).await?;
-        upload_worker::sweep_stale_upload_temps(&transfer_dir);
+        upload_worker::sweep_stale_upload_temps(&transfer_dir, &pool).await;
         let services = Arc::new(ServiceState {
             pool,
             cache_access: Default::default(),
@@ -83,6 +96,11 @@ impl Library {
             events: Box::new(events),
             covers: PreparedCoverCache::new(),
             cancel: Arc::new(ProcessingCancel::new()),
+            oauth_cancel: AsyncMutex::new(None),
+            oauth_seq: std::sync::atomic::AtomicU64::new(1),
+            token_refresh_lock: AsyncMutex::new(()),
+            auth_config_lock: AsyncMutex::new(()),
+            auth_generation: std::sync::atomic::AtomicU64::new(0),
         });
         let queues = Arc::new(Queues {
             import: import_worker::spawn(services.clone()),
