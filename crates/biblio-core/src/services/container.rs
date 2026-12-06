@@ -26,12 +26,14 @@
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use base64::Engine;
 use chacha20poly1305::{
     Key, KeyInit, XChaCha20Poly1305,
     aead::stream::{DecryptorBE32, EncryptorBE32},
 };
+use md5::{Digest, Md5};
 use rand::{TryRng, rngs::SysRng};
 
 /// Plaintext bytes per AEAD frame. Matches the Baidu uploader's slice size.
@@ -50,17 +52,95 @@ fn fill_random_bytes(dest: &mut [u8]) -> io::Result<()> {
         .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("OS RNG failed: {e}")))
 }
 
-/// Encrypt `src` into the container at `dst`, invoking `on_progress(done,
-/// total)` after each chunk so a long encryption of a multi-GB file can drive
-/// a UI progress bar. `total` is the source file's byte length (stat'd once);
-/// `done` is plaintext bytes consumed so far. Pass `|_, _| {}` when progress
-/// isn't needed.
-pub fn wrap_with_progress(
+/// Output metadata produced by single-pass encrypt+hash container writing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WrapOutput {
+    pub ciphertext_size: u64,
+    pub block_list: Vec<String>,
+}
+
+/// Exact ciphertext byte length produced by wrapping `plaintext_len` bytes into
+/// a single `bbx1` container. Used for pre-flight cloud quota checks without
+/// encrypting first.
+pub fn encrypted_size(plaintext_len: u64) -> u64 {
+    let chunk = CHUNK as u64;
+    let tag = TAG_LEN as u64;
+    let full_frames = plaintext_len / chunk;
+    let remainder = plaintext_len % chunk;
+    NONCE_LEN as u64 + full_frames * (chunk + tag) + remainder + tag
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        out.push_str(&format!("{b:02x}"));
+    }
+    out
+}
+
+struct SliceMd5Writer<W: Write> {
+    inner: W,
+    slice_size: usize,
+    hasher: Md5,
+    in_slice: usize,
+    total_written: u64,
+    hashes: Vec<String>,
+}
+
+impl<W: Write> SliceMd5Writer<W> {
+    fn new(inner: W, slice_size: usize) -> Self {
+        assert!(slice_size > 0, "slice_size must be positive");
+        Self {
+            inner,
+            slice_size,
+            hasher: Md5::new(),
+            in_slice: 0,
+            total_written: 0,
+            hashes: Vec::new(),
+        }
+    }
+
+    fn write_all_hashed(&mut self, mut data: &[u8]) -> io::Result<()> {
+        self.inner.write_all(data)?;
+        self.total_written += data.len() as u64;
+        while !data.is_empty() {
+            let space = self.slice_size - self.in_slice;
+            let take = data.len().min(space);
+            self.hasher.update(&data[..take]);
+            self.in_slice += take;
+            data = &data[take..];
+            if self.in_slice == self.slice_size {
+                let digest = std::mem::replace(&mut self.hasher, Md5::new()).finalize();
+                self.hashes.push(hex_encode(&digest));
+                self.in_slice = 0;
+            }
+        }
+        Ok(())
+    }
+
+    fn finish(mut self) -> io::Result<WrapOutput> {
+        self.inner.flush()?;
+        if self.in_slice > 0 || self.hashes.is_empty() {
+            let digest = self.hasher.finalize();
+            self.hashes.push(hex_encode(&digest));
+        }
+        Ok(WrapOutput {
+            ciphertext_size: self.total_written,
+            block_list: self.hashes,
+        })
+    }
+}
+
+/// Encrypt `src` into `dst` and simultaneously hash the written ciphertext in
+/// `slice_size` blocks to produce Baidu's `block_list` in a single disk pass.
+pub fn wrap_and_hash_with_progress(
     src: &Path,
     dst: &Path,
     key: &[u8; 32],
+    slice_size: usize,
+    cancelled: &AtomicBool,
     on_progress: impl FnMut(u64, u64),
-) -> io::Result<()> {
+) -> io::Result<WrapOutput> {
     let mut nonce = [0u8; NONCE_LEN];
     fill_random_bytes(&mut nonce)?;
 
@@ -69,16 +149,80 @@ pub fn wrap_with_progress(
 
     let mut input = File::open(src)?;
     let total = input.metadata()?.len();
-    let mut output = File::create(dst)?;
-    // Any failure after this point leaves a partial container on disk; remove
-    // it so callers never mistake a truncated file for a valid one.
-    match wrap_frames(&mut input, &mut output, &nonce, enc, total, on_progress) {
-        Ok(()) => Ok(()),
+    let output = File::create(dst)?;
+    match wrap_frames_hashed(
+        &mut input,
+        output,
+        &nonce,
+        enc,
+        total,
+        slice_size,
+        cancelled,
+        on_progress,
+    ) {
+        Ok(out) => Ok(out),
         Err(e) => {
             let _ = std::fs::remove_file(dst);
             Err(e)
         }
     }
+}
+
+/// Encrypt `[offset, offset + len)` of `src` into a standalone `.bbx` at `dst`
+/// while simultaneously computing per-slice MD5s for Baidu `block_list`.
+#[allow(clippy::too_many_arguments)]
+pub fn wrap_range_and_hash_with_progress(
+    src: &Path,
+    dst: &Path,
+    key: &[u8; 32],
+    offset: u64,
+    len: u64,
+    slice_size: usize,
+    cancelled: &AtomicBool,
+    on_progress: impl FnMut(u64, u64),
+) -> io::Result<WrapOutput> {
+    let mut nonce = [0u8; NONCE_LEN];
+    fill_random_bytes(&mut nonce)?;
+
+    let cipher = XChaCha20Poly1305::new(Key::from_slice(key));
+    let enc = EncryptorBE32::from_aead(cipher, nonce.as_ref().into());
+
+    let mut input = File::open(src)?;
+    input.seek(SeekFrom::Start(offset))?;
+    let mut bounded = input.take(len);
+    let output = File::create(dst)?;
+    match wrap_frames_hashed(
+        &mut bounded,
+        output,
+        &nonce,
+        enc,
+        len,
+        slice_size,
+        cancelled,
+        on_progress,
+    ) {
+        Ok(out) => Ok(out),
+        Err(e) => {
+            let _ = std::fs::remove_file(dst);
+            Err(e)
+        }
+    }
+}
+
+/// Encrypt `src` into the container at `dst`, invoking `on_progress(done,
+/// total)` after each chunk so a long encryption of a multi-GB file can drive
+/// a UI progress bar. `total` is the source file's byte length (stat'd once);
+/// `done` is plaintext bytes consumed so far. Pass `|_, _| {}` when progress
+/// isn't needed.
+#[cfg(test)]
+pub fn wrap_with_progress(
+    src: &Path,
+    dst: &Path,
+    key: &[u8; 32],
+    on_progress: impl FnMut(u64, u64),
+) -> io::Result<()> {
+    let cancelled = AtomicBool::new(false);
+    wrap_and_hash_with_progress(src, dst, key, CHUNK, &cancelled, on_progress).map(|_| ())
 }
 
 /// Encrypt the byte range `[offset, offset + len)` of `src` into a standalone
@@ -88,6 +232,7 @@ pub fn wrap_with_progress(
 /// `encrypt_last` final frame), so download just unwraps each part and
 /// concatenates the plaintext. `total`/`done` reported to `on_progress` are
 /// plaintext bytes within this range.
+#[cfg(test)]
 pub fn wrap_range_with_progress(
     src: &Path,
     dst: &Path,
@@ -96,50 +241,40 @@ pub fn wrap_range_with_progress(
     len: u64,
     on_progress: impl FnMut(u64, u64),
 ) -> io::Result<()> {
-    let mut nonce = [0u8; NONCE_LEN];
-    fill_random_bytes(&mut nonce)?;
-
-    let cipher = XChaCha20Poly1305::new(Key::from_slice(key));
-    let enc = EncryptorBE32::from_aead(cipher, nonce.as_ref().into());
-
-    let mut input = File::open(src)?;
-    input.seek(SeekFrom::Start(offset))?;
-    // `take(len)` bounds the frame loop to exactly this part's bytes; the read
-    // hitting the limit looks like EOF, which fires `encrypt_last` — same path
-    // as a whole-file wrap reaching the real EOF.
-    let mut bounded = input.take(len);
-    let mut output = File::create(dst)?;
-    match wrap_frames(&mut bounded, &mut output, &nonce, enc, len, on_progress) {
-        Ok(()) => Ok(()),
-        Err(e) => {
-            let _ = std::fs::remove_file(dst);
-            Err(e)
-        }
-    }
+    let cancelled = AtomicBool::new(false);
+    wrap_range_and_hash_with_progress(src, dst, key, offset, len, CHUNK, &cancelled, on_progress)
+        .map(|_| ())
 }
 
-/// Inner loop of [`wrap`]: write the nonce, then the AEAD frames, then flush.
-/// Split out so [`wrap`] can clean up a partial `dst` on any error. `input` is
-/// a reader (a whole `File`, or a length-bounded `Take<File>` for a part).
-fn wrap_frames(
+#[allow(clippy::too_many_arguments)]
+fn wrap_frames_hashed(
     input: &mut impl Read,
-    output: &mut File,
+    output: File,
     nonce: &[u8; NONCE_LEN],
     mut enc: EncryptorBE32<XChaCha20Poly1305>,
     total: u64,
+    slice_size: usize,
+    cancelled: &AtomicBool,
     mut on_progress: impl FnMut(u64, u64),
-) -> io::Result<()> {
-    output.write_all(nonce)?;
+) -> io::Result<WrapOutput> {
+    let mut writer = SliceMd5Writer::new(output, slice_size);
+    writer.write_all_hashed(nonce)?;
 
     let mut buf = vec![0u8; CHUNK];
     let mut done: u64 = 0;
     loop {
+        if cancelled.load(Ordering::Relaxed) {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "Encryption cancelled",
+            ));
+        }
         let n = read_fill(input, &mut buf)?;
         if n == CHUNK {
             let frame = enc
                 .encrypt_next(&buf[..n])
                 .map_err(|e| io::Error::other(format!("encrypt_next: {e}")))?;
-            output.write_all(&frame)?;
+            writer.write_all_hashed(&frame)?;
             done += n as u64;
             on_progress(done, total);
         } else {
@@ -148,14 +283,13 @@ fn wrap_frames(
             let frame = enc
                 .encrypt_last(&buf[..n])
                 .map_err(|e| io::Error::other(format!("encrypt_last: {e}")))?;
-            output.write_all(&frame)?;
+            writer.write_all_hashed(&frame)?;
             done += n as u64;
             on_progress(done, total);
             break;
         }
     }
-    output.flush()?;
-    Ok(())
+    writer.finish()
 }
 
 /// Decrypt the container at `src` back into the original bytes at `dst`.
@@ -462,5 +596,73 @@ mod tests {
     fn split_roundtrip_single_part_when_data_fits() {
         // Data smaller than the part size → exactly one part, still correct.
         roundtrip_split(b"a small payload that fits in one part", 1024 * 1024);
+    }
+
+    #[test]
+    fn encrypted_size_matches_actual_container_length() {
+        let key = [3u8; 32];
+        for len in [0usize, 11, CHUNK - 1, CHUNK, CHUNK + 1, 2 * CHUNK] {
+            let src = tmp("sz_src");
+            let dst = tmp("sz_dst");
+            std::fs::write(&src, vec![0x5Au8; len]).unwrap();
+            let cancel = AtomicBool::new(false);
+            let out = wrap_and_hash_with_progress(&src, &dst, &key, 1024 * 1024, &cancel, |_, _| {})
+                .unwrap();
+            let actual = std::fs::metadata(&dst).unwrap().len();
+            assert_eq!(out.ciphertext_size, actual);
+            assert_eq!(encrypted_size(len as u64), actual, "len={len}");
+            let _ = std::fs::remove_file(&src);
+            let _ = std::fs::remove_file(&dst);
+        }
+    }
+
+    #[test]
+    fn single_pass_wrap_and_hash_matches_post_wrap_slice_hashing() {
+        let key = [4u8; 32];
+        // Cross multiple 4 MiB AEAD frames and non-multiple 1 MiB / 5 MiB slices.
+        let data: Vec<u8> = (0..(2 * CHUNK + 123_456))
+            .map(|i| ((i * 7) % 251) as u8)
+            .collect();
+        let src = tmp("sph_src");
+        let dst = tmp("sph_dst");
+        std::fs::write(&src, &data).unwrap();
+
+        for slice_size in [1024 * 1024usize, CHUNK, 5 * 1024 * 1024usize] {
+            let cancel = AtomicBool::new(false);
+            let out = wrap_and_hash_with_progress(&src, &dst, &key, slice_size, &cancel, |_, _| {})
+                .unwrap();
+
+            // Independently hash the ciphertext on disk in `slice_size` blocks.
+            let cipher = std::fs::read(&dst).unwrap();
+            assert_eq!(out.ciphertext_size, cipher.len() as u64);
+            let expected: Vec<String> = cipher
+                .chunks(slice_size)
+                .map(|c| {
+                    let mut h = Md5::new();
+                    h.update(c);
+                    hex_encode(&h.finalize())
+                })
+                .collect();
+            assert_eq!(out.block_list, expected, "slice_size={slice_size}");
+        }
+
+        let _ = std::fs::remove_file(&src);
+        let _ = std::fs::remove_file(&dst);
+    }
+
+    #[test]
+    fn wrap_and_hash_cancels_and_removes_partial_output() {
+        let key = [6u8; 32];
+        let src = tmp("canc_src");
+        let dst = tmp("canc_dst");
+        std::fs::write(&src, vec![1u8; CHUNK + 100]).unwrap();
+        let cancel = AtomicBool::new(false);
+        let res = wrap_and_hash_with_progress(&src, &dst, &key, 1024 * 1024, &cancel, |_, _| {
+            cancel.store(true, Ordering::Relaxed);
+        });
+        assert!(res.is_err());
+        assert_eq!(res.unwrap_err().kind(), io::ErrorKind::Interrupted);
+        assert!(!dst.exists(), "partial output must be cleaned up on cancel");
+        let _ = std::fs::remove_file(&src);
     }
 }

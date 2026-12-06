@@ -2,23 +2,40 @@
 //!
 //! Config is persisted in `app_settings` as individual rows rather than a
 //! dedicated table — keeps the settings surface uniform with the rest of
-//! the app (LLM config, storage path, etc). Uses implicit grant OAuth:
-//! the frontend obtains the access_token directly via the authorize URL
-//! redirect and passes it here for storage.
+//! the app (LLM config, storage path, etc). Supports one-click OAuth2 loopback
+//! callback (Implicit Grant or Authorization Code + `refresh_token`) as well
+//! as the manual `oob` token fallback.
 
 use serde::{Deserialize, Serialize};
+use std::sync::{Arc, atomic::Ordering};
+use std::time::Duration;
+use tokio::sync::Mutex as AsyncMutex;
 
+use crate::library::PendingOAuth;
+pub use crate::providers::baidu_netdisk::set_api_base_override;
 use crate::providers::baidu_netdisk::{
-    BaiduError, UploadResult, build_authorize_url, delete_file, upload_file,
+    BaiduError, BoundCallbackServer, CallbackOutcome, CancelSender, CancelToken,
+    DEFAULT_REDIRECT_URI, UploadResult, build_authorize_url, build_callback_authorize_url,
+    delete_files, exchange_authorization_code, get_account_info, get_quota, refresh_access_token,
+    upload_file, upload_file_prehashed,
 };
+
+const OAUTH_TIMEOUT: Duration = Duration::from_secs(300);
 
 #[derive(PartialEq, Debug, Clone, Serialize, Deserialize)]
 pub struct RemoteConfig {
     pub enabled: bool,
     pub app_key: String,
+    pub secret_key: String,
+    pub redirect_uri: String,
     pub access_token: String,
+    pub refresh_token: String,
     pub access_token_expires_at: i64,
     pub app_root: String,
+    pub account_name: String,
+    pub vip_type: Option<i32>,
+    pub quota_total: Option<i64>,
+    pub quota_used: Option<i64>,
 }
 
 impl Default for RemoteConfig {
@@ -26,14 +43,27 @@ impl Default for RemoteConfig {
         Self {
             enabled: false,
             app_key: String::new(),
+            secret_key: String::new(),
+            redirect_uri: DEFAULT_REDIRECT_URI.to_string(),
             access_token: String::new(),
+            refresh_token: String::new(),
             access_token_expires_at: 0,
             app_root: "/apps/biblio".to_string(),
+            account_name: String::new(),
+            vip_type: None,
+            quota_total: None,
+            quota_used: None,
         }
     }
 }
 
-async fn read_setting(pool: &sqlx::SqlitePool, key: &str) -> Option<String> {
+#[derive(PartialEq, Debug, Clone, Serialize, Deserialize)]
+pub struct OAuthStartResult {
+    pub authorize_url: String,
+    pub redirect_uri: String,
+}
+
+pub(crate) async fn read_setting(pool: &sqlx::SqlitePool, key: &str) -> Option<String> {
     let row: Option<(String,)> = sqlx::query_as("SELECT value FROM app_settings WHERE key = ?")
         .bind(key)
         .fetch_optional(pool)
@@ -43,7 +73,11 @@ async fn read_setting(pool: &sqlx::SqlitePool, key: &str) -> Option<String> {
     row.map(|r| r.0)
 }
 
-async fn write_setting(pool: &sqlx::SqlitePool, key: &str, value: &str) -> Result<(), String> {
+pub(crate) async fn write_setting(
+    pool: &sqlx::SqlitePool,
+    key: &str,
+    value: &str,
+) -> Result<(), String> {
     sqlx::query("INSERT OR REPLACE INTO app_settings (key, value) VALUES (?, ?)")
         .bind(key)
         .bind(value)
@@ -61,7 +95,17 @@ pub async fn load_config(pool: &sqlx::SqlitePool) -> RemoteConfig {
     let app_key = read_setting(pool, "remote_app_key")
         .await
         .unwrap_or_default();
+    let secret_key = read_setting(pool, "remote_secret_key")
+        .await
+        .unwrap_or_default();
+    let redirect_uri = read_setting(pool, "remote_redirect_uri")
+        .await
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| DEFAULT_REDIRECT_URI.to_string());
     let access_token = read_setting(pool, "remote_access_token")
+        .await
+        .unwrap_or_default();
+    let refresh_token = read_setting(pool, "remote_refresh_token")
         .await
         .unwrap_or_default();
     let access_token_expires_at = read_setting(pool, "remote_access_token_expires_at")
@@ -70,21 +114,44 @@ pub async fn load_config(pool: &sqlx::SqlitePool) -> RemoteConfig {
         .unwrap_or(0);
     let app_root = read_setting(pool, "remote_app_root")
         .await
+        .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| "/apps/biblio".to_string());
+    let account_name = read_setting(pool, "remote_account_name")
+        .await
+        .unwrap_or_default();
+    let vip_type = read_setting(pool, "remote_vip_type")
+        .await
+        .and_then(|v| v.parse::<i32>().ok());
+    let quota_total = read_setting(pool, "remote_quota_total")
+        .await
+        .and_then(|v| v.parse::<i64>().ok());
+    let quota_used = read_setting(pool, "remote_quota_used")
+        .await
+        .and_then(|v| v.parse::<i64>().ok());
 
     RemoteConfig {
         enabled,
         app_key,
+        secret_key,
+        redirect_uri,
         access_token,
+        refresh_token,
         access_token_expires_at,
         app_root,
+        account_name,
+        vip_type,
+        quota_total,
+        quota_used,
     }
 }
 
 async fn save_config(pool: &sqlx::SqlitePool, cfg: &RemoteConfig) -> Result<(), String> {
     write_setting(pool, "remote_enabled", &cfg.enabled.to_string()).await?;
     write_setting(pool, "remote_app_key", &cfg.app_key).await?;
+    write_setting(pool, "remote_secret_key", &cfg.secret_key).await?;
+    write_setting(pool, "remote_redirect_uri", &cfg.redirect_uri).await?;
     write_setting(pool, "remote_access_token", &cfg.access_token).await?;
+    write_setting(pool, "remote_refresh_token", &cfg.refresh_token).await?;
     write_setting(
         pool,
         "remote_access_token_expires_at",
@@ -92,10 +159,42 @@ async fn save_config(pool: &sqlx::SqlitePool, cfg: &RemoteConfig) -> Result<(), 
     )
     .await?;
     write_setting(pool, "remote_app_root", &cfg.app_root).await?;
+    write_setting(pool, "remote_account_name", &cfg.account_name).await?;
+    write_setting(
+        pool,
+        "remote_vip_type",
+        &cfg.vip_type.map(|v| v.to_string()).unwrap_or_default(),
+    )
+    .await?;
+    write_setting(
+        pool,
+        "remote_quota_total",
+        &cfg.quota_total.map(|v| v.to_string()).unwrap_or_default(),
+    )
+    .await?;
+    write_setting(
+        pool,
+        "remote_quota_used",
+        &cfg.quota_used.map(|v| v.to_string()).unwrap_or_default(),
+    )
+    .await?;
     Ok(())
 }
 
 pub async fn ensure_access_token(pool: &sqlx::SqlitePool) -> Result<String, String> {
+    ensure_access_token_inner(pool, None).await
+}
+
+pub(crate) async fn ensure_access_token_for_service(
+    services: &crate::Services,
+) -> Result<String, String> {
+    ensure_access_token_inner(&services.pool, Some(&services.token_refresh_lock)).await
+}
+
+async fn ensure_access_token_inner(
+    pool: &sqlx::SqlitePool,
+    lock: Option<&AsyncMutex<()>>,
+) -> Result<String, String> {
     let cfg = load_config(pool).await;
     if !cfg.enabled || cfg.access_token.is_empty() {
         return Err("REMOTE_NOT_AUTHENTICATED".into());
@@ -106,7 +205,44 @@ pub async fn ensure_access_token(pool: &sqlx::SqlitePool) -> Result<String, Stri
         return Ok(cfg.access_token);
     }
 
-    Err("ACCESS_TOKEN_EXPIRED".into())
+    if cfg.refresh_token.trim().is_empty()
+        || cfg.secret_key.trim().is_empty()
+        || cfg.app_key.trim().is_empty()
+    {
+        return Err("ACCESS_TOKEN_EXPIRED".into());
+    }
+
+    let _guard = match lock {
+        Some(l) => Some(l.lock().await),
+        None => None,
+    };
+
+    // Re-check under the lock in case a sibling task already refreshed it.
+    let mut cfg = load_config(pool).await;
+    if !cfg.enabled || cfg.access_token.is_empty() {
+        return Err("REMOTE_NOT_AUTHENTICATED".into());
+    }
+    let now = chrono::Utc::now().timestamp();
+    if cfg.access_token_expires_at > now + 60 {
+        return Ok(cfg.access_token);
+    }
+
+    let refreshed = refresh_access_token(&cfg.app_key, &cfg.secret_key, &cfg.refresh_token)
+        .await
+        .map_err(|e| e.to_command_error())?;
+
+    let new_token = refreshed
+        .access_token
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| "ACCESS_TOKEN_EXPIRED".to_string())?;
+    if let Some(new_rt) = refreshed.refresh_token.filter(|s| !s.trim().is_empty()) {
+        cfg.refresh_token = new_rt;
+    }
+    let expires_in = refreshed.expires_in.filter(|&v| v > 0).unwrap_or(2_592_000);
+    cfg.access_token = new_token.clone();
+    cfg.access_token_expires_at = chrono::Utc::now().timestamp() + expires_in;
+    save_config(pool, &cfg).await?;
+    Ok(new_token)
 }
 
 pub async fn remote_config_get(app: crate::Library) -> Result<RemoteConfig, String> {
@@ -115,7 +251,62 @@ pub async fn remote_config_get(app: crate::Library) -> Result<RemoteConfig, Stri
 }
 
 pub async fn remote_get_authorize_url(app_key: String) -> Result<String, String> {
-    build_authorize_url(&app_key).map_err(|e: BaiduError| e.0)
+    build_authorize_url(&app_key).map_err(|e: BaiduError| e.to_command_error())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn verify_and_save_login(
+    pool: &sqlx::SqlitePool,
+    app_key: String,
+    secret_key: Option<String>,
+    redirect_uri: Option<String>,
+    access_token: String,
+    refresh_token: Option<String>,
+    expires_in_secs: i64,
+    app_root: Option<String>,
+) -> Result<RemoteConfig, String> {
+    let app_key = app_key.trim().to_string();
+    if app_key.is_empty() {
+        return Err("AppKey is required".into());
+    }
+    let access_token = access_token.trim().to_string();
+    if access_token.is_empty() {
+        return Err("Access token is required".into());
+    }
+
+    // Verify token online before persisting `enabled = true`.
+    let info = get_account_info(&access_token)
+        .await
+        .map_err(|e| e.to_command_error())?;
+    let quota = get_quota(&access_token).await.ok();
+
+    let mut cfg = load_config(pool).await;
+    cfg.enabled = true;
+    cfg.app_key = app_key;
+    if let Some(sk) = secret_key {
+        cfg.secret_key = sk.trim().to_string();
+    }
+    if let Some(uri) = redirect_uri.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+        cfg.redirect_uri = uri;
+    }
+    cfg.access_token = access_token;
+    cfg.refresh_token = refresh_token.unwrap_or_default();
+    cfg.access_token_expires_at = chrono::Utc::now().timestamp() + expires_in_secs.max(1);
+    if let Some(root) = app_root.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+        cfg.app_root = root;
+    }
+    cfg.account_name = info.display_name().to_string();
+    cfg.vip_type = Some(info.vip_type);
+    if let Some(q) = quota {
+        cfg.quota_total = Some(q.total);
+        cfg.quota_used = Some(q.used);
+    } else {
+        cfg.quota_total = None;
+        cfg.quota_used = None;
+    }
+
+    save_config(pool, &cfg).await?;
+    Ok(cfg)
 }
 
 pub async fn remote_login(
@@ -125,35 +316,236 @@ pub async fn remote_login(
     expires_in_secs: i64,
     app_root: Option<String>,
 ) -> Result<RemoteConfig, String> {
-    if app_key.trim().is_empty() {
-        return Err("AppKey is required".into());
-    }
-    if access_token.trim().is_empty() {
-        return Err("Access token is required".into());
+    verify_and_save_login(
+        &app.pool,
+        app_key,
+        None,
+        None,
+        access_token,
+        None,
+        expires_in_secs,
+        app_root,
+    )
+    .await
+}
+
+/// Start a one-click loopback OAuth2 flow (sign-in or re-authentication).
+/// Binds the local callback HTTP server before returning `authorize_url` so
+/// the browser redirect always finds a listening port, then emits
+/// `remote-auth-status` once the browser completes or fails authorization.
+pub async fn remote_oauth_start(
+    app: crate::Library,
+    app_key: String,
+    secret_key: Option<String>,
+    redirect_uri: Option<String>,
+    app_root: Option<String>,
+) -> Result<OAuthStartResult, String> {
+    if let Some(prev) = app.oauth_cancel.lock().await.take() {
+        prev.cancel.cancel();
     }
 
     let pool = app.pool.clone();
-
     let mut cfg = load_config(&pool).await;
-    cfg.app_key = app_key;
-    cfg.access_token = access_token;
-    cfg.access_token_expires_at = chrono::Utc::now().timestamp() + expires_in_secs;
-    cfg.enabled = true;
-    if let Some(root) = app_root.filter(|s| !s.is_empty()) {
-        cfg.app_root = root;
+    let effective_app_key = if app_key.trim().is_empty() {
+        cfg.app_key.trim().to_string()
+    } else {
+        app_key.trim().to_string()
+    };
+    if effective_app_key.is_empty() {
+        return Err("AppKey is required".into());
     }
+
+    let effective_secret = match secret_key {
+        Some(sk) => sk.trim().to_string(),
+        None => cfg.secret_key.clone(),
+    };
+    let configured_redirect = redirect_uri
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| cfg.redirect_uri.clone());
+    let effective_root = app_root
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| cfg.app_root.clone());
+
+    cfg.app_key = effective_app_key.clone();
+    cfg.secret_key = effective_secret.clone();
+    cfg.redirect_uri = configured_redirect.clone();
+    cfg.app_root = effective_root.clone();
     save_config(&pool, &cfg).await?;
 
+    let server = BoundCallbackServer::bind(&configured_redirect)
+        .await
+        .map_err(|e| e.to_command_error())?;
+    let bound_redirect_uri = server.redirect_uri.clone();
+    let use_code_flow = !effective_secret.is_empty();
+    let state = crate::services::container::random_token();
+    let authorize_url = build_callback_authorize_url(
+        &effective_app_key,
+        &bound_redirect_uri,
+        use_code_flow,
+        &state,
+    )
+    .map_err(|e| e.to_command_error())?;
+
+    let (cancel_tx, cancel_rx) = CancelSender::new();
+    let oauth_id = app.oauth_seq.fetch_add(1, Ordering::Relaxed);
+    *app.oauth_cancel.lock().await = Some(PendingOAuth {
+        id: oauth_id,
+        cancel: cancel_tx,
+    });
+
+    let services = (*app).clone();
+    let bound_for_task = bound_redirect_uri.clone();
+    tokio::spawn(async move {
+        let saved_holder: Arc<AsyncMutex<Option<RemoteConfig>>> = Arc::new(AsyncMutex::new(None));
+        let saved_for_cb = saved_holder.clone();
+        let pool_cb = services.pool.clone();
+        let bound_for_cb = bound_for_task.clone();
+
+        let wait_res = server
+            .wait(
+                state,
+                use_code_flow,
+                OAUTH_TIMEOUT,
+                cancel_rx,
+                move |outcome| {
+                    Box::pin(async move {
+                        let (access_token, refresh_token, expires_in) = match outcome {
+                            CallbackOutcome::Code(code) => {
+                                let resp = exchange_authorization_code(
+                                    &effective_app_key,
+                                    &effective_secret,
+                                    &code,
+                                    &bound_for_cb,
+                                )
+                                .await
+                                .map_err(|e| e.to_command_error())?;
+                                (
+                                    resp.access_token.unwrap_or_default(),
+                                    resp.refresh_token.filter(|s| !s.trim().is_empty()),
+                                    resp.expires_in.unwrap_or(2_592_000),
+                                )
+                            }
+                            CallbackOutcome::Token {
+                                access_token,
+                                expires_in,
+                            } => (access_token, None, expires_in),
+                        };
+
+                        let updated = verify_and_save_login(
+                            &pool_cb,
+                            effective_app_key,
+                            Some(effective_secret),
+                            None,
+                            access_token,
+                            refresh_token,
+                            expires_in,
+                            Some(effective_root),
+                        )
+                        .await?;
+                        *saved_for_cb.lock().await = Some(updated);
+                        Ok(())
+                    })
+                },
+            )
+            .await;
+
+        let is_current = {
+            let mut guard = services.oauth_cancel.lock().await;
+            if guard.as_ref().is_some_and(|p| p.id == oauth_id) {
+                *guard = None;
+                true
+            } else {
+                false
+            }
+        };
+
+        if !is_current {
+            return;
+        }
+
+        match wait_res {
+            Ok(()) => {
+                let cfg = saved_holder.lock().await.clone();
+                let _ = services.emit(
+                    "remote-auth-status",
+                    serde_json::json!({
+                        "status": "connected",
+                        "config": cfg,
+                    }),
+                );
+            }
+            Err(e) if e.is_cancelled() => {
+                let _ = services.emit(
+                    "remote-auth-status",
+                    serde_json::json!({ "status": "cancelled" }),
+                );
+            }
+            Err(e) => {
+                let _ = services.emit(
+                    "remote-auth-status",
+                    serde_json::json!({
+                        "status": "error",
+                        "error": e.to_command_error(),
+                    }),
+                );
+            }
+        }
+    });
+
+    Ok(OAuthStartResult {
+        authorize_url,
+        redirect_uri: bound_redirect_uri,
+    })
+}
+
+pub async fn remote_oauth_cancel(app: crate::Library) -> Result<(), String> {
+    if let Some(pending) = app.oauth_cancel.lock().await.take() {
+        pending.cancel.cancel();
+        let _ = app.emit(
+            "remote-auth-status",
+            serde_json::json!({ "status": "cancelled" }),
+        );
+    }
+    Ok(())
+}
+
+/// Refresh stored account profile (`account_name`, `vip_type`), storage quota,
+/// and (when `refresh_token` is present) expired access tokens.
+pub async fn remote_refresh_account(app: crate::Library) -> Result<RemoteConfig, String> {
+    let token = ensure_access_token_for_service(&app).await?;
+    let info = get_account_info(&token)
+        .await
+        .map_err(|e| e.to_command_error())?;
+    let quota = get_quota(&token).await.ok();
+
+    let mut cfg = load_config(&app.pool).await;
+    cfg.account_name = info.display_name().to_string();
+    cfg.vip_type = Some(info.vip_type);
+    if let Some(q) = quota {
+        cfg.quota_total = Some(q.total);
+        cfg.quota_used = Some(q.used);
+    }
+    save_config(&app.pool, &cfg).await?;
     Ok(cfg)
 }
 
 pub async fn remote_logout(app: crate::Library) -> Result<(), String> {
+    if let Some(pending) = app.oauth_cancel.lock().await.take() {
+        pending.cancel.cancel();
+    }
     let pool = app.pool.clone();
 
     let mut cfg = load_config(&pool).await;
     cfg.enabled = false;
     cfg.access_token = String::new();
+    cfg.refresh_token = String::new();
     cfg.access_token_expires_at = 0;
+    cfg.account_name = String::new();
+    cfg.vip_type = None;
+    cfg.quota_total = None;
+    cfg.quota_used = None;
     save_config(&pool, &cfg).await
 }
 
@@ -168,23 +560,65 @@ pub async fn upload_to_remote(
     let access_token = ensure_access_token(pool).await?;
     upload_file(&access_token, local_path, remote_path, on_progress)
         .await
-        .map_err(|e: BaiduError| e.0)
+        .map_err(|e: BaiduError| e.to_command_error())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn upload_prehashed_to_remote(
+    services: &crate::Services,
+    local_path: &std::path::Path,
+    remote_path: &str,
+    slice_size: usize,
+    block_list: Vec<String>,
+    total_size: i64,
+    cancel: CancelToken,
+    on_upload_id: impl FnMut(&str),
+    on_progress: impl FnMut(crate::providers::baidu_netdisk::UploadPhase, i64, i64),
+) -> Result<UploadResult, BaiduError> {
+    let access_token = ensure_access_token_for_service(services)
+        .await
+        .map_err(|e| {
+            if e == "ACCESS_TOKEN_EXPIRED" {
+                BaiduError::new(crate::providers::baidu_netdisk::BaiduErrorKind::AuthExpired, e)
+            } else {
+                BaiduError::from(e)
+            }
+        })?;
+    upload_file_prehashed(
+        &access_token,
+        local_path,
+        remote_path,
+        slice_size,
+        block_list,
+        total_size,
+        cancel,
+        on_upload_id,
+        on_progress,
+    )
+    .await
 }
 
 pub async fn delete_on_remote(pool: &sqlx::SqlitePool, remote_path: &str) -> Result<(), String> {
+    delete_many_on_remote(pool, &[remote_path.to_string()]).await
+}
+
+pub async fn delete_many_on_remote(
+    pool: &sqlx::SqlitePool,
+    remote_paths: &[String],
+) -> Result<(), String> {
+    if remote_paths.is_empty() {
+        return Ok(());
+    }
     let access_token = ensure_access_token(pool).await?;
-    delete_file(&access_token, remote_path)
+    delete_files(&access_token, remote_paths)
         .await
-        .map_err(|e: BaiduError| e.0)
+        .map_err(|e: BaiduError| e.to_command_error())
 }
 
 /// Delete a file's remote object(s), handling both layouts: a single 'bbx1'
 /// object at `single_remote_path`, or every part object of a 'bbx1-split' file
-/// (looked up from `remote_parts`). Callers pass the already-resolved single
-/// path (for non-split rows) plus the `file_id` so split rows are expanded.
-/// Every part is attempted even if one fails; the first error is returned (so a
-/// caller using strict "delete remote before dropping the row" ordering won't
-/// drop the row while objects remain).
+/// (looked up from `remote_parts`). All part paths are deleted in batches of
+/// up to 100 in `filemanager?opera=delete`.
 pub async fn delete_on_remote_for_file(
     pool: &sqlx::SqlitePool,
     file_id: i64,
@@ -201,50 +635,36 @@ pub async fn delete_on_remote_for_file(
     let access_token = ensure_access_token(pool).await?;
 
     if parts.is_empty() {
-        return delete_file(&access_token, single_remote_path)
+        return delete_files(&access_token, &[single_remote_path.to_string()])
             .await
-            .map_err(|e: BaiduError| e.0);
+            .map_err(|e: BaiduError| e.to_command_error());
     }
 
     let roots = crate::commands::settings::load_path_roots(pool).await?;
     let app_root = roots.app_root.trim_end_matches('/');
-    let mut first_err: Option<String> = None;
-    for (object_name,) in parts {
-        let remote_path = format!("{app_root}/{object_name}");
-        if let Err(e) = delete_file(&access_token, &remote_path).await {
-            if first_err.is_none() {
-                first_err = Some(e.0);
-            }
-        }
-    }
-    match first_err {
-        Some(e) => Err(e),
-        None => Ok(()),
-    }
+    let paths: Vec<String> = parts
+        .into_iter()
+        .map(|(object_name,)| format!("{app_root}/{object_name}"))
+        .collect();
+    delete_files(&access_token, &paths)
+        .await
+        .map_err(|e: BaiduError| e.to_command_error())
 }
 
 /// Push a batch of file IDs into the upload worker queue and return immediately.
-///
-/// Producer-consumer model: the worker drains jobs serially and emits
-/// `remote-upload-progress` events per state transition. The user can call
-/// this again while previous uploads are in flight; new IDs append to the
-/// queue.
 pub async fn file_upload_to_remote(app: crate::Library, file_ids: Vec<i64>) -> Result<(), String> {
-    use crate::services::upload_worker::UploadJob;
-
-    let sender = &app.queues.upload;
     for file_id in file_ids {
-        sender
-            .send(UploadJob { file_id })
-            .map_err(|e| format!("Upload queue is closed: {e}"))?;
+        app.queues.upload.enqueue(file_id)?;
     }
     Ok(())
 }
 
-/// Push a batch of file IDs into the download worker queue. The worker
-/// pulls each remote file's bytes to `<storage_path>/.cache/` and records
-/// the resulting path on the row, leaving the cloud copy in place. Per-file
-/// progress arrives as `remote-download-progress` events.
+/// Cancel a queued or active remote upload.
+pub async fn file_cancel_upload(app: crate::Library, file_id: i64) -> Result<bool, String> {
+    Ok(app.queues.upload.cancel(&app, file_id).await)
+}
+
+/// Push a batch of file IDs into the download worker queue.
 pub async fn file_download_from_remote(
     app: crate::Library,
     file_ids: Vec<i64>,
@@ -255,9 +675,12 @@ pub async fn file_download_from_remote(
     Ok(())
 }
 
-/// Push a batch of file IDs into the delete worker queue. Strict mode
-/// for remote files (a failed cloud delete aborts the row's removal so the
-/// user can retry); fires `remote-delete-progress` events per file.
+/// Cancel a queued or active remote download.
+pub async fn file_cancel_download(app: crate::Library, file_id: i64) -> Result<bool, String> {
+    Ok(app.queues.download.cancel(&app, file_id).await)
+}
+
+/// Push a batch of file IDs into the delete worker queue.
 pub async fn file_delete_via_worker(app: crate::Library, file_ids: Vec<i64>) -> Result<(), String> {
     use crate::services::delete_worker::DeleteJob;
 
@@ -271,9 +694,7 @@ pub async fn file_delete_via_worker(app: crate::Library, file_ids: Vec<i64>) -> 
 }
 
 /// Return the device's container encryption key (base64), generating it on
-/// first call. Surfaced read-only in Settings so the user can back it up:
-/// losing it without a backup makes every encrypted remote file
-/// unrecoverable. Baidu never receives this key.
+/// first call.
 pub async fn remote_recovery_key(app: crate::Library) -> Result<String, String> {
     use base64::Engine;
     let pool = app.pool.clone();
@@ -294,9 +715,8 @@ pub async fn remote_legacy_count(app: crate::Library) -> Result<i64, String> {
     Ok(row.0)
 }
 
-/// Enqueue specific file IDs for re-encryption (download → wrap → re-upload →
-/// delete raw). Ineligible rows are skipped by the worker, so passing a mixed
-/// list is safe. Progress arrives as `remote-reencrypt-progress` events.
+/// Enqueue specific file IDs for re-encryption (download -> wrap -> re-upload ->
+/// delete raw).
 pub async fn file_reencrypt_remote(app: crate::Library, file_ids: Vec<i64>) -> Result<(), String> {
     use crate::services::reencrypt_worker::ReencryptJob;
 
@@ -310,8 +730,7 @@ pub async fn file_reencrypt_remote(app: crate::Library, file_ids: Vec<i64>) -> R
 }
 
 /// Enqueue every raw legacy remote file for re-encryption and return how many
-/// were queued. The selection runs server-side so the frontend only needs a
-/// single call to back-fill the whole library.
+/// were queued.
 pub async fn file_reencrypt_legacy(app: crate::Library) -> Result<i64, String> {
     use crate::services::reencrypt_worker::ReencryptJob;
 

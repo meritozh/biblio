@@ -1,49 +1,63 @@
 //! Baidu Netdisk (xpan Open Platform) client used by biblio's remote
-//! upload path. Auth uses implicit grant OAuth: user visits authorize URL
-//! and extracts access_token from the URL fragment after login.
+//! storage path. Auth uses either a loopback OAuth2 callback (Implicit Grant
+//! or Authorization Code with optional SecretKey auto-refresh) or the manual
+//! `oob` token flow.
 //!
 //! Operations exposed:
-//! - `build_authorize_url` — construct OAuth authorize URL with implicit grant
-//! - `upload_file`         — precreate → slice upload → create
-//! - `delete_file`         — filemanager:delete by path
-//! - `get_download_dlink`  — filemetas to fetch a short-lived download URL
-//! - `download_to`         — stream a dlink to disk with atomic rename
+//! - `auth` / `oauth_callback` — OAuth authorize URLs, code/refresh exchange, local callback server
+//! - `account`                 — `uinfo` profile & VIP tier, `/api/quota` capacity, tier limits
+//! - `upload_file` / `_prehashed` — precreate → `locateupload` → superfile2 slices → create
+//! - `delete_file` / `delete_files` — `filemanager:delete` (single or batch)
+//! - `get_download_dlink`      — `filemetas` to fetch a short-lived download URL
+//! - `download_file_to` / `download_to` — streaming & concurrent `Range` downloader with resume + dlink refresh
 //!
-//! Not implemented: listing, move/rename, rapid-upload by MD5 match.
+//! Not implemented: remote listing, move/rename, rapid-upload by MD5 match.
 
+mod account;
 mod auth;
 mod delete;
 mod download;
+mod http;
+mod oauth_callback;
 mod types;
 mod upload;
 
-pub use auth::build_authorize_url;
-pub use delete::delete_file;
-pub use download::{download_to, get_download_dlink};
-pub use types::{BaiduError, UploadResult};
-pub use upload::{UploadPhase, upload_file};
+pub use account::{UploadTierLimits, get_account_info, get_quota};
+pub use auth::{
+    DEFAULT_REDIRECT_URI, build_authorize_url, build_callback_authorize_url,
+    exchange_authorization_code, refresh_access_token,
+};
+pub use delete::delete_files;
+pub use download::download_file_to;
+pub use http::{CancelSender, CancelToken, set_api_base_override};
+pub use oauth_callback::{BoundCallbackServer, CallbackOutcome};
+pub use types::{BaiduError, BaiduErrorKind, UploadResult};
+pub use upload::{UploadPhase, upload_file, upload_file_prehashed};
 
 use std::time::Duration;
 
+use types::BaiduErrorKind as Kind;
+
 /// Connect-phase timeout shared by every Baidu request. Deliberately scoped to
 /// the connection handshake, NOT total request time: a large file download
-/// buffers the whole body and can legitimately run for minutes, so a total
-/// timeout here would abort big transfers. Per-request total timeouts are
-/// applied locally where appropriate (e.g. the upload slice POSTs).
+/// streams chunks for minutes, so a total timeout here would abort big
+/// transfers. Per-request timeouts or read-idle timeouts are applied locally.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Build a reqwest client preconfigured for Baidu's PCS / xpan endpoints.
 ///
 /// Baidu's `*.pcs.baidu.com` and xpan hosts require the literal
 /// `User-Agent: pan.baidu.com`; other UAs get intermittent 403/500 responses
-/// even with a valid access_token. The download dlink path already learned
-/// this the hard way; routing every call through this helper makes the header
-/// impossible to forget. Returns an error string on the (effectively
-/// impossible) TLS-backend build failure so callers stay `Result`-based.
+/// even with a valid access_token.
 pub(super) fn http_client() -> Result<reqwest::Client, BaiduError> {
     reqwest::Client::builder()
         .user_agent("pan.baidu.com")
         .connect_timeout(CONNECT_TIMEOUT)
         .build()
-        .map_err(|e| BaiduError(format!("Failed to build HTTP client: {}", e.without_url())))
+        .map_err(|e| {
+            BaiduError::new(
+                Kind::Network,
+                format!("Failed to build HTTP client: {}", e.without_url()),
+            )
+        })
 }

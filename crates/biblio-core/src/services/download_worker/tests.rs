@@ -1,7 +1,10 @@
 use super::*;
 use crate::{
     Library,
-    commands::{cache::readable_copy, remote::file_download_from_remote},
+    commands::{
+        cache::readable_copy,
+        remote::{file_cancel_download, file_download_from_remote},
+    },
 };
 use serde_json::{Value, json};
 use std::time::Duration;
@@ -10,38 +13,48 @@ use tokio::time::timeout;
 
 #[test]
 fn download_dispatch_is_by_marker_not_size() {
-    // Only the explicit split marker takes the multi-part path.
     assert!(is_multipart(Some("bbx1-split")));
-    // A single encrypted object stays single REGARDLESS of size — this is
-    // the backward-compat guarantee for >10GB objects uploaded before
-    // splitting existed.
     assert!(!is_multipart(Some("bbx1")));
-    // Legacy raw rows pass through unchanged.
     assert!(!is_multipart(None));
-    // Unknown future markers don't accidentally trigger reassembly.
     assert!(!is_multipart(Some("bbx2")));
 }
 
 struct Fetch {
     id: String,
     response: oneshot::Sender<Result<Vec<u8>, String>>,
+    cancel: CancelToken,
+    progress: ProgressSink,
 }
 
 struct Objects(mpsc::UnboundedSender<Fetch>);
 
 #[async_trait::async_trait]
 impl DownloadObject for Objects {
-    async fn fetch(&self, id: &str, dest: &Path) -> Result<(), String> {
+    async fn fetch(
+        &self,
+        id: &str,
+        dest: &Path,
+        _expected_size: Option<u64>,
+        mut cancel: CancelToken,
+        on_progress: ProgressSink,
+    ) -> Result<(), FetchError> {
         fs::write(dest, b"incomplete").unwrap();
         let (response, receiver) = oneshot::channel();
         self.0
             .send(Fetch {
                 id: id.into(),
                 response,
+                cancel: cancel.clone(),
+                progress: on_progress,
             })
             .unwrap();
-        let bytes = receiver.await.unwrap()?;
-        fs::write(dest, bytes).map_err(|e| e.to_string())
+        tokio::select! {
+            _ = cancel.cancelled() => Err(FetchError::Cancelled),
+            res = receiver => {
+                let bytes = res.unwrap().map_err(FetchError::Failed)?;
+                fs::write(dest, bytes).map_err(|e| FetchError::Failed(e.to_string()))
+            }
+        }
     }
 }
 
@@ -111,13 +124,17 @@ impl Fixture {
             .unwrap()
     }
 
-    async fn fetch(&mut self, id: &str) -> oneshot::Sender<Result<Vec<u8>, String>> {
+    async fn fetch_handle(&mut self, id: &str) -> Fetch {
         let next = timeout(Duration::from_secs(5), self.fetches.recv())
             .await
             .unwrap()
             .unwrap();
         assert_eq!(next.id, id);
-        next.response
+        next
+    }
+
+    async fn fetch(&mut self, id: &str) -> oneshot::Sender<Result<Vec<u8>, String>> {
+        self.fetch_handle(id).await.response
     }
 
     async fn event(&mut self) -> Value {
@@ -205,8 +222,6 @@ async fn uncached_open_joins_download_and_resolves_committed_copy() {
         );
     }
 
-    // A completed file may be explicitly refreshed. Its existing readable
-    // copy stays usable during the transfer and after a transfer failure.
     file_download_from_remote(f.app.clone(), vec![2])
         .await
         .unwrap();
@@ -368,6 +383,46 @@ async fn download_resolves_local_files_without_contacting_the_worker() {
         readable_copy(&f.app, 404).await.unwrap_err(),
         "FILE_NOT_FOUND"
     );
+}
+
+#[tokio::test]
+async fn download_emits_progress_and_supports_cancelling_queued_and_active_jobs() {
+    let mut f = Fixture::new().await;
+    f.remote(1, None, Some("active"), Some(10)).await;
+    f.remote(2, None, Some("queued"), Some(10)).await;
+
+    let active_rx = readable_copy(&f.app, 1).await.unwrap();
+    let fetch = f.fetch_handle("active").await;
+    let queued_rx = readable_copy(&f.app, 2).await.unwrap();
+
+    // Cancel queued job #2 immediately.
+    assert!(file_cancel_download(f.app.clone(), 2).await.unwrap());
+    assert_eq!(
+        terminal(queued_rx).await,
+        CopyState::Failed("Download cancelled".into())
+    );
+
+    // Emit progress tick on active job #1, then cancel it.
+    (fetch.progress)(5, 10);
+    assert!(!fetch.cancel.is_cancelled());
+    assert!(file_cancel_download(f.app.clone(), 1).await.unwrap());
+    assert_eq!(
+        terminal(active_rx).await,
+        CopyState::Failed("Download cancelled".into())
+    );
+
+    let mut seen_statuses = Vec::new();
+    let mut saw_progress = false;
+    while let Ok(ev) = timeout(Duration::from_millis(200), f.events.recv()).await {
+        let Some(ev) = ev else { break };
+        if ev["downloaded_bytes"] == 5 && ev["total_bytes"] == 10 && ev["phase"] == "downloading" {
+            saw_progress = true;
+        }
+        seen_statuses.push((ev["file_id"].as_i64().unwrap(), ev["status"].as_str().unwrap().to_string()));
+    }
+    assert!(saw_progress, "expected progress tick: {seen_statuses:?}");
+    assert!(seen_statuses.contains(&(2, "cancelled".into())));
+    assert!(seen_statuses.contains(&(1, "cancelled".into())));
 }
 
 #[test]

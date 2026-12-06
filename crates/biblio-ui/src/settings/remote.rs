@@ -3,18 +3,22 @@
 
 use super::{ai::connected_badge, error_box, loading, secret_field, small_label};
 use crate::{
+    errors::translate_error,
     runtime::{backend, listen},
+    transfers::format_bytes,
     ui::{self, BtnSize, Icon, Variant, icon_sized, token},
 };
 use biblio_core::commands::remote::{
-    RemoteConfig, file_reencrypt_legacy, remote_config_get, remote_get_authorize_url,
-    remote_legacy_count, remote_login, remote_logout, remote_recovery_key,
+    OAuthStartResult, RemoteConfig, file_reencrypt_legacy, remote_config_get,
+    remote_get_authorize_url, remote_legacy_count, remote_login, remote_logout,
+    remote_oauth_cancel, remote_oauth_start, remote_recovery_key, remote_refresh_account,
 };
 use nsh_base::{button, link, theme};
 use nsh_core::prelude::*;
 use std::time::Duration;
 
 const DEFAULT_APP_ROOT: &str = "/apps/biblio";
+const DEFAULT_REDIRECT_URI: &str = "http://127.0.0.1:18923/callback";
 
 /// v0.10.0's `parseTokenInput` (`src/lib/baidu_oauth.ts`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -101,9 +105,14 @@ pub fn section() -> AnyElement {
     let config = signal_with(None::<RemoteConfig>, SignalEquals::Never);
     let is_loading = signal(true);
     let busy = signal(false);
+    let oauth_pending = signal(false);
+    let refreshing = signal(false);
     let error = signal(None::<String>);
     let success = signal(None::<&'static str>);
     let app_key = signal(String::new());
+    let secret_key = signal(String::new());
+    let show_secret = signal(false);
+    let redirect_uri = signal(DEFAULT_REDIRECT_URI.to_owned());
     let token_input = signal(String::new());
     let app_root = signal(DEFAULT_APP_ROOT.to_owned());
     let show_token = signal(false);
@@ -115,8 +124,15 @@ pub fn section() -> AnyElement {
     backend.run(
         remote_config_get,
         move |cfg: RemoteConfig| {
+            let should_refresh = cfg.enabled;
             batch(|| {
                 app_key.set(cfg.app_key.clone());
+                secret_key.set(cfg.secret_key.clone());
+                redirect_uri.set(if cfg.redirect_uri.is_empty() {
+                    DEFAULT_REDIRECT_URI.to_owned()
+                } else {
+                    cfg.redirect_uri.clone()
+                });
                 app_root.set(if cfg.app_root.is_empty() {
                     DEFAULT_APP_ROOT.to_owned()
                 } else {
@@ -124,7 +140,19 @@ pub fn section() -> AnyElement {
                 });
                 config.set(Some(cfg));
                 is_loading.set(false);
-            })
+            });
+            if should_refresh {
+                backend.run(
+                    remote_refresh_account,
+                    move |fresh| {
+                        batch(|| {
+                            config.set(Some(fresh));
+                            current_epoch_secs.set(now_secs());
+                        })
+                    },
+                    move |e| log::debug!("silent remote_refresh_account failed: {e}"),
+                );
+            }
         },
         move |e| {
             log::warn!("remote_config_get failed: {e}");
@@ -136,6 +164,62 @@ pub fn section() -> AnyElement {
         success.set(Some(message));
         set_timeout(Duration::from_secs(3), move || success.set(None));
     };
+
+    let owner = Owner::current();
+    listen("remote-auth-status", move |payload| {
+        owner.run(|| {
+            let status = payload.get("status").and_then(|s| s.as_str()).unwrap_or("");
+            match status {
+                "connected" => {
+                    let parsed = payload
+                        .get("config")
+                        .cloned()
+                        .and_then(|v| serde_json::from_value::<RemoteConfig>(v).ok());
+                    batch(|| {
+                        if let Some(cfg) = parsed {
+                            app_key.set(cfg.app_key.clone());
+                            secret_key.set(cfg.secret_key.clone());
+                            redirect_uri.set(if cfg.redirect_uri.is_empty() {
+                                DEFAULT_REDIRECT_URI.to_owned()
+                            } else {
+                                cfg.redirect_uri.clone()
+                            });
+                            app_root.set(if cfg.app_root.is_empty() {
+                                DEFAULT_APP_ROOT.to_owned()
+                            } else {
+                                cfg.app_root.clone()
+                            });
+                            config.set(Some(cfg));
+                        }
+                        current_epoch_secs.set(now_secs());
+                        oauth_pending.set(false);
+                        busy.set(false);
+                        error.set(None);
+                    });
+                    flash("Connected — Baidu Pan authorized.");
+                }
+                "cancelled" => {
+                    batch(|| {
+                        oauth_pending.set(false);
+                        busy.set(false);
+                    });
+                }
+                "error" => {
+                    let msg = payload
+                        .get("error")
+                        .and_then(|e| e.as_str())
+                        .unwrap_or("Authorization failed.");
+                    let translated = translate_error(msg);
+                    batch(|| {
+                        oauth_pending.set(false);
+                        busy.set(false);
+                        error.set(Some(translated));
+                    });
+                }
+                _ => {}
+            }
+        })
+    });
 
     let open_auth_url = move || {
         let key = app_key.get_untracked().trim().to_owned();
@@ -153,7 +237,111 @@ pub fn section() -> AnyElement {
                     }
                 });
             },
-            move |e| error.set(Some(e)),
+            move |e| error.set(Some(translate_error(&e))),
+        );
+    };
+
+    let start_oauth = move || {
+        let key = app_key.get_untracked().trim().to_owned();
+        if key.is_empty() {
+            error.set(Some("Enter your AppKey first.".into()));
+            return;
+        }
+        let secret = secret_key.get_untracked().trim().to_owned();
+        let redirect =
+            Some(redirect_uri.get_untracked().trim().to_owned()).filter(|r| !r.is_empty());
+        let root = Some(app_root.get_untracked().trim().to_owned()).filter(|r| !r.is_empty());
+        batch(|| {
+            busy.set(true);
+            error.set(None);
+            success.set(None);
+        });
+        backend.run(
+            move |lib| remote_oauth_start(lib, key, Some(secret), redirect, root),
+            move |res: OAuthStartResult| {
+                batch(|| {
+                    busy.set(false);
+                    oauth_pending.set(true);
+                });
+                let opened = open_url(res.authorize_url);
+                spawn(async move {
+                    if !opened.await {
+                        log::warn!("the authorization page did not open");
+                    }
+                });
+            },
+            move |e| {
+                batch(|| {
+                    busy.set(false);
+                    oauth_pending.set(false);
+                    error.set(Some(translate_error(&e)));
+                })
+            },
+        );
+    };
+
+    let reauth = move || {
+        batch(|| {
+            busy.set(true);
+            error.set(None);
+            success.set(None);
+        });
+        backend.run(
+            move |lib| remote_oauth_start(lib, String::new(), None, None, None),
+            move |res: OAuthStartResult| {
+                batch(|| {
+                    busy.set(false);
+                    oauth_pending.set(true);
+                });
+                let opened = open_url(res.authorize_url);
+                spawn(async move {
+                    if !opened.await {
+                        log::warn!("the authorization page did not open");
+                    }
+                });
+            },
+            move |e| {
+                batch(|| {
+                    busy.set(false);
+                    oauth_pending.set(false);
+                    error.set(Some(translate_error(&e)));
+                })
+            },
+        );
+    };
+
+    let cancel_oauth = move || {
+        batch(|| {
+            oauth_pending.set(false);
+            busy.set(false);
+        });
+        backend.run(
+            remote_oauth_cancel,
+            |()| {},
+            move |e| error.set(Some(translate_error(&e))),
+        );
+    };
+
+    let refresh_account = move || {
+        batch(|| {
+            refreshing.set(true);
+            error.set(None);
+        });
+        backend.run(
+            remote_refresh_account,
+            move |fresh| {
+                batch(|| {
+                    config.set(Some(fresh));
+                    current_epoch_secs.set(now_secs());
+                    refreshing.set(false);
+                });
+            },
+            move |e| {
+                batch(|| {
+                    refreshing.set(false);
+                    error.set(Some(translate_error(&e)));
+                });
+            },
         );
     };
 
@@ -186,6 +374,7 @@ pub fn section() -> AnyElement {
             move |updated| {
                 batch(|| {
                     config.set(Some(updated));
+                    current_epoch_secs.set(now_secs());
                     token_input.set(String::new());
                     busy.set(false);
                 });
@@ -193,7 +382,7 @@ pub fn section() -> AnyElement {
             },
             move |e| {
                 batch(|| {
-                    error.set(Some(e));
+                    error.set(Some(translate_error(&e)));
                     busy.set(false);
                 })
             },
@@ -203,6 +392,7 @@ pub fn section() -> AnyElement {
     let logout = move || {
         batch(|| {
             busy.set(true);
+            oauth_pending.set(false);
             error.set(None);
         });
         backend.run(
@@ -219,7 +409,7 @@ pub fn section() -> AnyElement {
             },
             move |e| {
                 batch(|| {
-                    error.set(Some(e));
+                    error.set(Some(translate_error(&e)));
                     busy.set(false);
                 })
             },
@@ -250,11 +440,35 @@ pub fn section() -> AnyElement {
                     when(is_connected, move || {
                         view()
                             .gap_4()
-                            .child(connection(config, current_epoch_secs, busy, logout))
+                            .child(connection(ConnectionView {
+                                config,
+                                now: current_epoch_secs,
+                                busy,
+                                oauth_pending,
+                                refreshing,
+                                refresh_account,
+                                reauth,
+                                cancel_oauth,
+                                logout,
+                            }))
                             .child(encryption_tools())
                     })
                     .otherwise(move || {
-                        sign_in_form(app_key, token_input, app_root, show_token, busy, open_auth_url, login)
+                        sign_in_form(SignInFormView {
+                            app_key,
+                            secret_key,
+                            show_secret,
+                            redirect_uri,
+                            token_input,
+                            app_root,
+                            show_token,
+                            busy,
+                            oauth_pending,
+                            start_oauth,
+                            cancel_oauth,
+                            open_auth_url,
+                            login,
+                        })
                     }),
                 )
                 .child(when(
@@ -282,14 +496,71 @@ pub fn section() -> AnyElement {
         .into_element()
 }
 
-/// The connected box: the badge, the expiry warnings, Sign out, and the
-/// AppKey, upload root and token lifetime.
-fn connection(
+struct ConnectionView<R, A, C, L> {
     config: Signal<Option<RemoteConfig>>,
     now: Signal<i64>,
     busy: Signal<bool>,
-    logout: impl Fn() + 'static,
-) -> View {
+    oauth_pending: Signal<bool>,
+    refreshing: Signal<bool>,
+    refresh_account: R,
+    reauth: A,
+    cancel_oauth: C,
+    logout: L,
+}
+
+fn vip_badge(vip_type: i32) -> View {
+    let label = match vip_type {
+        2 => "SVIP",
+        1 => "VIP",
+        _ => "Free",
+    };
+    view()
+        .px_2()
+        .py(px(2.0))
+        .rounded_full()
+        .border_1()
+        .border_color(move || match vip_type {
+            2 => theme().primary.opacity(0.35),
+            1 => token("warning").opacity(0.35),
+            _ => theme().border,
+        })
+        .bg(move || match vip_type {
+            2 => theme().primary.opacity(0.15),
+            1 => token("warning").opacity(0.15),
+            _ => theme().secondary,
+        })
+        .child(
+            text(label)
+                .text_size(px(11.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(move || match vip_type {
+                    2 => theme().primary,
+                    1 => token("warning"),
+                    _ => theme().muted_foreground,
+                }),
+        )
+}
+
+/// The connected box: the badge, tier/account/quota summary, expiry warnings,
+/// Re-authenticate / Sign out, and AppKey, upload root, slice size and token lifetime.
+fn connection<R, A, C, L>(cx: ConnectionView<R, A, C, L>) -> View
+where
+    R: Fn() + Copy + 'static,
+    A: Fn() + Copy + 'static,
+    C: Fn() + Copy + 'static,
+    L: Fn() + Copy + 'static,
+{
+    let ConnectionView {
+        config,
+        now,
+        busy,
+        oauth_pending,
+        refreshing,
+        refresh_account,
+        reauth,
+        cancel_oauth,
+        logout,
+    } = cx;
     let field = move |read: fn(&RemoteConfig) -> String| {
         move || config.with(|c| c.as_ref().map(read).unwrap_or_default())
     };
@@ -302,6 +573,21 @@ fn connection(
         })
     };
     let has_time = move || now.get() > 0;
+    let quota = move || {
+        config.with(|c| {
+            c.as_ref().and_then(|c| {
+                let total = c.quota_total?;
+                let used = c.quota_used?;
+                if total <= 0 {
+                    return None;
+                }
+                let used_clamped = used.clamp(0, total);
+                let free = total - used_clamped;
+                let ratio = (used_clamped as f64 / total as f64).clamp(0.0, 1.0) as f32;
+                Some((used_clamped, total, free, ratio))
+            })
+        })
+    };
     view()
         .gap_3()
         .p_3()
@@ -316,10 +602,24 @@ fn connection(
                 .items_center()
                 .justify_between()
                 .gap_2()
-                .child(connected_badge("Connected"))
                 .child(
                     view()
                         .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .child(connected_badge("Connected"))
+                        .child(dynamic(move || {
+                            let vip = config.with(|c| c.as_ref().and_then(|c| c.vip_type));
+                            untracked(move || match vip {
+                                Some(v) => vip_badge(v).into_element(),
+                                None => view().into_element(),
+                            })
+                        })),
+                )
+                .child(
+                    view()
+                        .flex_row()
+                        .flex_wrap()
                         .items_center()
                         .gap_2()
                         .child(when(
@@ -344,17 +644,103 @@ fn connection(
                         ))
                         .child(
                             ui::btn(Variant::Outline, BtnSize::Sm)
-                                .disabled(busy)
+                                .accessibility_label("Refresh account info")
+                                .disabled(move || {
+                                    refreshing.get() || busy.get() || oauth_pending.get()
+                                })
+                                .on_press(refresh_account)
+                                .child(icon_sized(Icon::RefreshCw, 12.0)),
+                        )
+                        .child(
+                            ui::btn(Variant::Outline, BtnSize::Sm)
+                                .disabled(move || busy.get() || oauth_pending.get())
+                                .on_press(reauth)
+                                .child(ui::btn_label("Re-authenticate", BtnSize::Sm)),
+                        )
+                        .child(
+                            ui::btn(Variant::Outline, BtnSize::Sm)
+                                .disabled(move || busy.get() || oauth_pending.get())
                                 .on_press(logout)
                                 .child(icon_sized(Icon::LogOut, 12.0))
                                 .child(ui::btn_label("Sign out", BtnSize::Sm)),
                         ),
                 ),
         )
+        .child(when(oauth_pending, move || {
+            view()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .child(ui::spinner())
+                .child(
+                    text("Waiting for browser authorization…")
+                        .text_xs()
+                        .text_color(move || theme().muted_foreground),
+                )
+                .child(ui::button_with(Variant::Outline, BtnSize::Sm, None, "Cancel").on_press(
+                    move || {
+                        cancel_oauth();
+                    },
+                ))
+        }))
         .child(
             view()
                 .gap(px(2.0))
                 .text_color(move || theme().muted_foreground)
+                .child(when(
+                    move || {
+                        config.with(|c| {
+                            c.as_ref()
+                                .is_some_and(|c| !c.account_name.trim().is_empty())
+                        })
+                    },
+                    move || labelled_mono("Account: ", field(|c| c.account_name.clone())),
+                ))
+                .child(when(
+                    move || quota().is_some(),
+                    move || {
+                        view()
+                            .gap_1()
+                            .py_1()
+                            .child(labelled_mono("Storage: ", move || {
+                                if let Some((used, total, free, _)) = quota() {
+                                    format!(
+                                        "{} / {} ({} free)",
+                                        format_bytes(used as f64),
+                                        format_bytes(total as f64),
+                                        format_bytes(free as f64)
+                                    )
+                                } else {
+                                    String::new()
+                                }
+                            }))
+                            .child(
+                                view()
+                                    .h(px(4.0))
+                                    .w_full()
+                                    .rounded_full()
+                                    .overflow_hidden()
+                                    .bg(move || theme().secondary)
+                                    .child(
+                                        view()
+                                            .h_full()
+                                            .w(move || {
+                                                percentage(quota().map_or(0.0, |(_, _, _, r)| r))
+                                            })
+                                            .bg(move || {
+                                                let r = quota().map_or(0.0, |(_, _, _, r)| r);
+                                                if r >= 0.9 {
+                                                    theme().destructive
+                                                } else if r >= 0.8 {
+                                                    token("warning")
+                                                } else {
+                                                    theme().primary
+                                                }
+                                            }),
+                                    ),
+                            )
+                    },
+                ))
                 .child(labelled_mono(
                     "AppKey: ",
                     field(|c| format!("{}...", c.app_key.chars().take(8).collect::<String>())),
@@ -363,6 +749,13 @@ fn connection(
                     "Upload root: ",
                     field(|c| c.app_root.clone()),
                 ))
+                .child(labelled_mono("Slice size: ", move || {
+                    config.with(|c| match c.as_ref().and_then(|c| c.vip_type) {
+                        Some(2) => "32 MB (SVIP)".to_owned(),
+                        Some(1) => "16 MB (VIP)".to_owned(),
+                        _ => "4 MB (Free)".to_owned(),
+                    })
+                }))
                 .child(
                     text(move || {
                         let human = if has_time() {
@@ -370,7 +763,15 @@ fn connection(
                         } else {
                             "checking...".into()
                         };
-                        format!("Access token: {human}")
+                        let auto = config.with(|c| {
+                            c.as_ref()
+                                .is_some_and(|c| !c.refresh_token.trim().is_empty())
+                        });
+                        if auto {
+                            format!("Access token: {human} · Auto-refresh")
+                        } else {
+                            format!("Access token: {human}")
+                        }
                     })
                     .text_xs(),
                 ),
@@ -402,17 +803,47 @@ fn code(content: &'static str) -> View {
         .child(mono(content).text_xs())
 }
 
-fn sign_in_form(
+struct SignInFormView<S, C, O, L> {
     app_key: Signal<String>,
+    secret_key: Signal<String>,
+    show_secret: Signal<bool>,
+    redirect_uri: Signal<String>,
     token_input: Signal<String>,
     app_root: Signal<String>,
     show_token: Signal<bool>,
     busy: Signal<bool>,
-    open_auth_url: impl Fn() + 'static,
-    login: impl Fn() + 'static,
-) -> View {
+    oauth_pending: Signal<bool>,
+    start_oauth: S,
+    cancel_oauth: C,
+    open_auth_url: O,
+    login: L,
+}
+
+fn sign_in_form<S, C, O, L>(cx: SignInFormView<S, C, O, L>) -> View
+where
+    S: Fn() + Copy + 'static,
+    C: Fn() + Copy + 'static,
+    O: Fn() + Copy + 'static,
+    L: Fn() + Copy + 'static,
+{
+    let SignInFormView {
+        app_key,
+        secret_key,
+        show_secret,
+        redirect_uri,
+        token_input,
+        app_root,
+        show_token,
+        busy,
+        oauth_pending,
+        start_oauth,
+        cancel_oauth,
+        open_auth_url,
+        login,
+    } = cx;
     let key_missing = move || app_key.with(|k| k.trim().is_empty());
     let token_missing = move || token_input.with(|t| t.trim().is_empty());
+    let manual_open = signal(false);
     let hint = |content: &'static str| ui::muted(content).text_xs();
     view()
         .gap_3()
@@ -425,28 +856,31 @@ fn sign_in_form(
             ),
         )
         .child(
-            view().flex_row().child(
-                ui::button_with(Variant::Outline, BtnSize::Sm, None, "Open Authorization Page")
-                    .disabled(key_missing)
-                    .on_press(open_auth_url),
-            ),
+            view()
+                .gap(px(6.0))
+                .child(small_label("SecretKey (optional)"))
+                .child(secret_field(
+                    move || secret_key.get(),
+                    move |next| secret_key.set(next),
+                    "SecretKey (optional)",
+                    show_secret,
+                    "Optional — enables automatic token refresh",
+                    ("Show secret", "Hide secret"),
+                    || false,
+                )),
         )
         .child(
             view()
                 .gap(px(6.0))
-                .child(small_label("Access Token"))
-                .child(secret_field(
-                    move || token_input.get(),
-                    move |next| token_input.set(next),
-                    "Access Token",
-                    show_token,
-                    "Paste the access_token or full redirect URL here",
-                    ("Show token", "Hide token"),
-                    || false,
-                ))
-                .child(hint(
-                    "After authorizing in the browser, copy the access token from the redirect page and paste it here.",
-                )),
+                .child(small_label("Callback URL"))
+                .child(
+                    ui::text_field(redirect_uri)
+                        .label("Callback URL")
+                        .placeholder(DEFAULT_REDIRECT_URI)
+                        .font_family(move || {
+                            theme().font_mono.clone().unwrap_or_else(|| "Menlo".into())
+                        }),
+                ),
         )
         .child(
             view()
@@ -486,18 +920,125 @@ fn sign_in_form(
                 )),
         )
         .child(
-            view().flex_row().child(
-                ui::btn(Variant::Default, BtnSize::Sm)
-                    .accessibility_label("Connect")
-                    .disabled(move || busy.get() || token_missing() || key_missing())
-                    .on_press(login)
-                    .child(when(busy, ui::spinner))
-                    .child(ui::btn_label("Connect", BtnSize::Sm)),
-            ),
+            view()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap_2()
+                .child(
+                    ui::btn(Variant::Default, BtnSize::Sm)
+                        .accessibility_label("Sign in with Baidu")
+                        .disabled(move || busy.get() || oauth_pending.get() || key_missing())
+                        .on_press(start_oauth)
+                        .child(when(move || busy.get() || oauth_pending.get(), ui::spinner))
+                        .child(ui::btn_label("Sign in with Baidu", BtnSize::Sm)),
+                )
+                .child(when(oauth_pending, move || {
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            text("Waiting for browser authorization…")
+                                .text_xs()
+                                .text_color(move || theme().muted_foreground),
+                        )
+                        .child(
+                            ui::button_with(Variant::Outline, BtnSize::Sm, None, "Cancel")
+                                .on_press(move || cancel_oauth()),
+                        )
+                })),
+        )
+        .child(
+            view()
+                .rounded_lg()
+                .border_1()
+                .border_color(move || theme().border)
+                .child(
+                    button()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .w_full()
+                        .p_2p5()
+                        .transition_colors()
+                        .duration(120.0)
+                        .ease_out()
+                        .hover(|s| s.bg(move || theme().secondary))
+                        .on_press(move || manual_open.update(|o| *o = !*o))
+                        .child(
+                            icon_sized(Icon::ChevronRight, 12.0)
+                                .transition_transform()
+                                .duration(120.0)
+                                .ease_out()
+                                .rotate(move || {
+                                    Radians(if manual_open.get() {
+                                        std::f32::consts::FRAC_PI_2
+                                    } else {
+                                        0.0
+                                    })
+                                }),
+                        )
+                        .child(
+                            text("Manual token fallback")
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM),
+                        ),
+                )
+                .child(when(manual_open, move || {
+                    view()
+                        .px_3()
+                        .pb_3()
+                        .gap_3()
+                        .child(
+                            view().flex_row().child(
+                                ui::button_with(
+                                    Variant::Outline,
+                                    BtnSize::Sm,
+                                    None,
+                                    "Open Authorization Page",
+                                )
+                                .disabled(key_missing)
+                                .on_press(move || open_auth_url()),
+                            ),
+                        )
+                        .child(
+                            view()
+                                .gap(px(6.0))
+                                .child(small_label("Access Token"))
+                                .child(secret_field(
+                                    move || token_input.get(),
+                                    move |next| token_input.set(next),
+                                    "Access Token",
+                                    show_token,
+                                    "Paste the access_token or full redirect URL here",
+                                    ("Show token", "Hide token"),
+                                    || false,
+                                ))
+                                .child(hint(
+                                    "After authorizing in the browser, copy the access token from the redirect page and paste it here.",
+                                )),
+                        )
+                        .child(
+                            view().flex_row().child(
+                                ui::btn(Variant::Default, BtnSize::Sm)
+                                    .accessibility_label("Connect")
+                                    .disabled(move || {
+                                        busy.get()
+                                            || oauth_pending.get()
+                                            || token_missing()
+                                            || key_missing()
+                                    })
+                                    .on_press(move || login())
+                                    .child(when(busy, ui::spinner))
+                                    .child(ui::btn_label("Connect", BtnSize::Sm)),
+                            ),
+                        )
+                })),
         )
 }
 
-/// "How to get your AppKey and Access Token", folded by default.
+/// "How to set up Baidu Pan OAuth", folded by default.
 fn collapsible_help() -> View {
     let open = signal(false);
     let step = |n: usize, parts: View| {
@@ -539,7 +1080,7 @@ fn collapsible_help() -> View {
                         }),
                 )
                 .child(
-                    text("How to get your AppKey and Access Token")
+                    text("How to set up Baidu Pan OAuth")
                         .text_xs()
                         .font_weight(FontWeight::MEDIUM),
                 ),
@@ -566,31 +1107,25 @@ fn collapsible_help() -> View {
                 ))
                 .child(step(
                     2,
-                    view().child(words("Copy the AppKey from your app's settings")),
-                ))
-                .child(step(
-                    3,
-                    view().child(words(
-                        "Enter the AppKey below and click \"Open Authorization Page\"",
-                    )),
-                ))
-                .child(step(
-                    4,
-                    view().child(words("Log into Baidu and authorize the app")),
-                ))
-                .child(step(
-                    5,
                     view()
                         .flex_row()
                         .flex_wrap()
                         .items_center()
-                        .child(words("On the redirect page, copy the "))
-                        .child(code("access_token"))
-                        .child(words(" from the URL")),
+                        .child(words("In your app's OAuth settings, add "))
+                        .child(code(DEFAULT_REDIRECT_URI))
+                        .child(words(" as an authorized redirect URI")),
                 ))
                 .child(step(
-                    6,
-                    view().child(words("Paste it in the Access Token field below")),
+                    3,
+                    view().child(words(
+                        "Copy the AppKey (and optionally SecretKey for automatic refresh) from your app's settings",
+                    )),
+                ))
+                .child(step(
+                    4,
+                    view().child(words(
+                        "Click \"Sign in with Baidu\" and approve in your browser",
+                    )),
                 ))
         }))
 }

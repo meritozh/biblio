@@ -69,6 +69,10 @@ const MESSAGES: &[(&str, &str)] = &[
         "ACCESS_TOKEN_EXPIRED",
         "Baidu Pan token expired. Re-authenticate in Settings > Storage.",
     ),
+    (
+        "BAIDU_QUOTA_EXCEEDED",
+        "Not enough Baidu Pan storage space.",
+    ),
 ];
 
 fn lookup(code: &str) -> Option<&'static str> {
@@ -84,8 +88,15 @@ pub fn translate_error(error: &str) -> String {
     if let Some(message) = lookup(error) {
         return message.to_owned();
     }
-    let prefix = error.split(':').next().unwrap_or("").trim();
-    lookup(prefix).map_or_else(|| error.to_owned(), str::to_owned)
+    if let Some((prefix, detail)) = error.split_once(':') {
+        let prefix = prefix.trim();
+        let detail = detail.trim();
+        if prefix == "BAIDU_QUOTA_EXCEEDED" && !detail.is_empty() {
+            return format!("Not enough Baidu Pan storage space ({detail}).");
+        }
+        return lookup(prefix).map_or_else(|| error.to_owned(), str::to_owned);
+    }
+    error.to_owned()
 }
 
 #[cfg(test)]
@@ -105,5 +116,13 @@ mod tests {
         assert_eq!(translate_error("boom"), "boom");
         assert_eq!(translate_error(""), "");
         assert_eq!(translate_error(":x"), ":x");
+        assert_eq!(
+            translate_error("BAIDU_QUOTA_EXCEEDED"),
+            "Not enough Baidu Pan storage space."
+        );
+        assert_eq!(
+            translate_error("BAIDU_QUOTA_EXCEEDED: need 100 bytes, 50 bytes free"),
+            "Not enough Baidu Pan storage space (need 100 bytes, 50 bytes free)."
+        );
     }
 }

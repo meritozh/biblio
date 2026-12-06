@@ -158,6 +158,27 @@ fn get_migrations() -> Vec<Migration> {
             description: "text reader state",
             sql: include_str!("text_reader.sql"),
         },
+        Migration {
+            version: 9,
+            description: "remote upload checkpoints",
+            sql: "CREATE TABLE IF NOT EXISTS remote_upload_checkpoints (\
+                      file_id INTEGER PRIMARY KEY REFERENCES files(id) ON DELETE CASCADE, \
+                      source_size INTEGER NOT NULL, \
+                      source_mtime INTEGER NOT NULL, \
+                      is_split BOOLEAN NOT NULL DEFAULT 0, \
+                      placeholder_path TEXT, \
+                      slice_size INTEGER NOT NULL, \
+                      part_size INTEGER NOT NULL, \
+                      current_part_index INTEGER NOT NULL DEFAULT 0, \
+                      current_object_name TEXT NOT NULL, \
+                      current_temp_file TEXT NOT NULL, \
+                      current_ciphertext_size INTEGER NOT NULL, \
+                      current_block_list_json TEXT NOT NULL, \
+                      current_upload_id TEXT, \
+                      completed_parts_json TEXT NOT NULL DEFAULT '[]', \
+                      updated_at TEXT NOT NULL DEFAULT (datetime('now'))\
+                  );",
+        },
     ]
 }
 
@@ -311,7 +332,7 @@ mod tests {
         populate_legacy_database(dir.path(), 1).await.close().await;
         for _ in 0..2 {
             let pool = open(dir.path()).await.unwrap();
-            assert_ledger(&pool, 8).await;
+            assert_ledger(&pool, 9).await;
             assert_legacy_data(&pool).await;
             let rules: Vec<String> =
                 sqlx::query_scalar("SELECT id FROM reader_rules WHERE kind='builtin' ORDER BY id")
@@ -374,7 +395,7 @@ mod tests {
             .unwrap();
         old.close().await;
         let upgraded = open(dir.path()).await.unwrap();
-        assert_ledger(&upgraded, 8).await;
+        assert_ledger(&upgraded, 9).await;
         assert_legacy_data(&upgraded).await;
         upgraded.close().await;
     }
@@ -507,6 +528,32 @@ mod tests {
                     .collect()
             })
             .collect();
-        assert_eq!(ours, MAIN);
+        assert_eq!(ours.len(), 9);
+        assert_eq!(&ours[..MAIN.len()], &MAIN);
+    }
+
+    #[tokio::test]
+    async fn deleting_file_cascades_to_upload_checkpoint() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = open(dir.path()).await.unwrap();
+        sqlx::raw_sql(
+            "INSERT INTO files(id, path, display_name) VALUES (1, 'a.zip', 'A');
+             INSERT INTO remote_upload_checkpoints(
+                 file_id, source_size, source_mtime, is_split, slice_size, part_size,
+                 current_part_index, current_object_name, current_temp_file,
+                 current_ciphertext_size, current_block_list_json
+             ) VALUES (1, 100, 123, 0, 4194304, 3221225472, 0, 'obj', 'tmp.bbx', 135, '[\"abc\"]');
+             DELETE FROM files WHERE id = 1;",
+        )
+        .execute(&db)
+        .await
+        .unwrap();
+        let remaining: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM remote_upload_checkpoints")
+                .fetch_one(&db)
+                .await
+                .unwrap();
+        assert_eq!(remaining, 0);
+        db.close().await;
     }
 }

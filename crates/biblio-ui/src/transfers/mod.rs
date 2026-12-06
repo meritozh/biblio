@@ -22,7 +22,8 @@ use crate::{
     runtime::{Backend, backend, listen},
 };
 use biblio_core::commands::remote::{
-    file_delete_via_worker, file_download_from_remote, file_upload_to_remote,
+    file_cancel_download, file_cancel_upload, file_delete_via_worker, file_download_from_remote,
+    file_upload_to_remote,
 };
 use nsh_core::prelude::*;
 use std::collections::{HashMap, HashSet};
@@ -123,6 +124,25 @@ impl TransferQueue {
     /// `clearCompleted`.
     pub fn clear_completed(self) {
         self.state.update(TransferState::clear_completed);
+    }
+
+    /// Cancels an active or queued upload/download. No-op for deletes.
+    pub fn cancel(self, file_id: i64) {
+        let kind = self.kind;
+        if kind == TransferKind::Delete {
+            return;
+        }
+        self.backend.run(
+            move |lib| async move {
+                match kind {
+                    TransferKind::Upload => file_cancel_upload(lib, file_id).await.map(|_| ()),
+                    TransferKind::Download => file_cancel_download(lib, file_id).await.map(|_| ()),
+                    TransferKind::Delete => Ok(()),
+                }
+            },
+            |()| {},
+            |_| {},
+        );
     }
 
     fn apply(self, event: &serde_json::Value) {

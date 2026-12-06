@@ -34,7 +34,7 @@ fn copy(kind: TransferKind) -> PanelCopy {
             strip_verb: "downloaded",
             expand_label: "Expand download panel",
             plural: "downloads",
-            row_height: 36.0,
+            row_height: 48.0,
         },
         TransferKind::Delete => PanelCopy {
             title: "Deleting files",
@@ -286,7 +286,7 @@ fn expanded(queue: TransferQueue) -> impl IntoElement {
                 .child(when(
                     move || {
                         let c = counts();
-                        c.done + c.failed > 0
+                        c.total > c.in_flight()
                     },
                     move || {
                         button()
@@ -314,7 +314,7 @@ fn rows(queue: TransferQueue, row_height: f32) -> impl IntoElement {
             })
         };
         let progress_shown = move || {
-            kind == TransferKind::Upload
+            matches!(kind, TransferKind::Upload | TransferKind::Download)
                 && !error_shown()
                 && row.with(|r| r.as_ref().is_some_and(TransferRow::has_progress))
         };
@@ -391,6 +391,26 @@ fn rows(queue: TransferQueue, row_height: f32) -> impl IntoElement {
                 .text_size(px(10.0))
                 .text_color(move || theme().muted_foreground),
             )
+            .child(when(
+                move || {
+                    kind != TransferKind::Delete
+                        && status.get().is_some_and(TransferStatus::in_flight)
+                },
+                move || {
+                    button()
+                        .p(px(2.0))
+                        .rounded_md()
+                        .accessibility_label("Cancel transfer")
+                        .text_color(move || theme().muted_foreground)
+                        .hover(|s| s.text_color(move || theme().destructive))
+                        .on_press(move || {
+                            if let Some(id) = row.with(|r| r.as_ref().map(|r| r.file_id)) {
+                                queue.cancel(id);
+                            }
+                        })
+                        .child(icon_sized(Icon::X, 12.0))
+                },
+            ))
     })
     .keys(move || queue.with(|s| s.rows.iter().map(|r| r.file_id).collect::<Vec<_>>()))
     .estimated_item_size(px(row_height))
@@ -415,6 +435,9 @@ fn status_icon(kind: TransferKind, status: Option<TransferStatus>) -> AnyElement
         Some(TransferStatus::Skipped) => small_icon(Icon::AlertCircle)
             .text_color(move || theme().muted_foreground)
             .into_element(),
+        Some(TransferStatus::Cancelled) => small_icon(Icon::XCircle)
+            .text_color(move || theme().muted_foreground)
+            .into_element(),
     }
 }
 
@@ -434,5 +457,6 @@ fn status_label(kind: TransferKind, row: &TransferRow) -> &'static str {
         TransferStatus::Success => "Done",
         TransferStatus::Error => "Failed",
         TransferStatus::Skipped => "Skipped",
+        TransferStatus::Cancelled => "Cancelled",
     }
 }
