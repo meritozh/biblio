@@ -149,7 +149,9 @@ pub(super) fn list(
                         let active = move || current.get() == Some(pos.index());
                         view()
                             .w_full()
-                            .px_2()
+                            .pl_2()
+                            // Leave room past macOS's 12pt scrollbar grab strip on the right edge.
+                            .pr(px(14.0))
                             .py(px(1.0))
                             .child(
                                 button()

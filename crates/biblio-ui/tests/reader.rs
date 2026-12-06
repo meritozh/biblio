@@ -112,6 +112,22 @@ impl Books {
         .unwrap()
     }
 
+    fn window_with_text_engine<M, F>(&self, text_engine: F) -> Headless
+    where
+        M: nsh_core::TextEngine + 'static,
+        F: FnOnce() -> M + Send + 'static,
+    {
+        let root = biblio_ui::root(&self.profile).unwrap();
+        Headless::start_with_text_engine(
+            EngineConfig {
+                viewport: size(px(1100.), px(760.)),
+                ..EngineConfig::new(root)
+            },
+            text_engine,
+        )
+        .unwrap()
+    }
+
     fn state(&self, book: usize) -> ReaderState {
         with_db(&self.profile, async |db| {
             ReaderStore::new(db)
@@ -827,5 +843,499 @@ fn a_tags_file_list_opens_its_txt_in_the_reader() -> Result<(), String> {
     w.wait_for("id:reader-viewport >> label:The train departed.")?;
     back(&mut w)?;
     w.wait_for("text:Tag: trains")?;
+    Ok(())
+}
+
+#[test]
+fn jumps_across_and_within_overlapping_windows_after_scrolling_deep() -> Result<(), String> {
+    let mut source = String::new();
+    for c in 1..=22 {
+        source.push_str(&format!("第{c}章 卷中记事\n"));
+        for i in 0..180 {
+            source.push_str(&format!(
+                "段落{c:02}-{i:03}。清晨的雾气漫过青石桥畔，岸边停着一叶扁舟，远处的钟声穿过薄雾回荡在山谷与长街之间，行人拾起行囊踏上漫长旅途。\n"
+            ));
+        }
+    }
+    let books = Books::new(&[("Long Journey", source.as_bytes())]);
+    let mut w = books.window();
+    open(&mut w, "Long Journey")?;
+    w.wait_for("text:22 chapters")?;
+    click(&mut w, "Contents")?;
+    w.wait_for("label:/^第12章 卷中记事 ·/")?;
+
+    // Scroll deep first so `vp.offset` is large before jumping.
+    click(&mut w, "/^第12章 卷中记事 ·/")?;
+    w.wait_for("id:reader-viewport >> label:/^段落12-000/")?;
+    w.press("label:Book text")?;
+    for _ in 0..8 {
+        w.press_key("pagedown")?;
+    }
+    w.wait_for_gone("id:reader-viewport >> label:/^段落12-000/", WAIT)?;
+
+    // Jump to a distant later chapter across read windows, then verify it landed
+    // near the top of the viewport and upward scrolling loads the previous window.
+    click(&mut w, "/^第21章 卷中记事 ·/")?;
+    w.wait_for("id:reader-viewport >> label:/^段落21-000/")?;
+    w.wait_until("chapter 21 heading is near viewport top", WAIT, |s| {
+        let Ok(Some(vp)) = s.layout("id:reader-viewport") else {
+            return false;
+        };
+        let Ok(Some(head)) = s.layout("id:reader-viewport >> text:第21章 卷中记事") else {
+            return false;
+        };
+        (head.bounds.origin.y.0 - vp.bounds.origin.y.0).abs() < 60.0
+    })?;
+    w.press("label:Book text")?;
+    w.press_key("pageup")?;
+    w.wait_for("id:reader-viewport >> label:/^段落20-179/")?;
+
+    // Jump backward to an earlier chapter that is ALREADY inside the loaded
+    // overlapping window: reordering keys must not leave the old chapter pinned.
+    click(&mut w, "/^第19章 卷中记事 ·/")?;
+    w.wait_for("id:reader-viewport >> label:/^段落19-000/")?;
+    w.wait_until("chapter 19 heading is near viewport top", WAIT, |s| {
+        let Ok(Some(vp)) = s.layout("id:reader-viewport") else {
+            return false;
+        };
+        let Ok(Some(head)) = s.layout("id:reader-viewport >> text:第19章 卷中记事") else {
+            return false;
+        };
+        (head.bounds.origin.y.0 - vp.bounds.origin.y.0).abs() < 60.0
+    })?;
+
+    // Scroll inside Chapter 19, then click Chapter 19 in Contents a second time.
+    w.press("label:Book text")?;
+    for _ in 0..4 {
+        w.press_key("pagedown")?;
+    }
+    w.wait_for_gone("id:reader-viewport >> text:第19章 卷中记事", WAIT)?;
+    click(&mut w, "/^第19章 卷中记事 ·/")?;
+    w.wait_until("chapter 19 returns to viewport top on second click", WAIT, |s| {
+        let Ok(Some(vp)) = s.layout("id:reader-viewport") else {
+            return false;
+        };
+        let Ok(Some(head)) = s.layout("id:reader-viewport >> text:第19章 卷中记事") else {
+            return false;
+        };
+        (head.bounds.origin.y.0 - vp.bounds.origin.y.0).abs() < 60.0
+    })?;
+    Ok(())
+}
+
+struct MultiLinePrepared {
+    inner: nsh_core::ApproxPrepared,
+    unit_offsets: Vec<u32>,
+    font: Points,
+    line_height: Points,
+    indent: Points,
+    has_newline: bool,
+    no_wrap: bool,
+    max_lines: u32,
+}
+
+impl MultiLinePrepared {
+    fn wrap_ranges(&self, max_width: f32) -> Vec<(usize, usize)> {
+        let char_count = self.unit_offsets.len().saturating_sub(1);
+        let advance = (self.font.0 * 0.55).max(1.0);
+        let mut out = Vec::new();
+        let mut pos = 0_usize;
+        let mut row = 0_u32;
+        while pos < char_count {
+            if self.max_lines > 0 && row >= self.max_lines {
+                break;
+            }
+            let avail = if row == 0 {
+                (max_width - self.indent.0).max(advance)
+            } else {
+                max_width
+            };
+            let take = ((avail / advance).floor() as usize).max(1);
+            let next = (pos + take).min(char_count);
+            out.push((pos, next));
+            pos = next;
+            row += 1;
+        }
+        out
+    }
+
+    fn measure_size(&self, max_width: Option<Points>) -> Size<Points> {
+        if self.has_newline {
+            return nsh_core::TextEngine::measure(
+                &nsh_core::ApproxTextEngine,
+                &self.inner,
+                max_width,
+            );
+        }
+        let char_count = self.unit_offsets.len().saturating_sub(1);
+        if char_count == 0 {
+            return size(Points::ZERO, Points::ZERO);
+        }
+        let advance = (self.font.0 * 0.55).max(1.0);
+        let natural_w = px(char_count as f32 * advance + self.indent.0);
+        let Some(max) = max_width.filter(|w| w.0 > 0.0 && !self.no_wrap) else {
+            return size(natural_w, self.line_height);
+        };
+        let rows = self.wrap_ranges(max.0).len() as u32;
+        let width = if rows <= 1 { natural_w.min(max) } else { max };
+        size(width, self.line_height * rows as f32)
+    }
+}
+
+struct MultiLineLayout {
+    base: nsh_core::TextLayout,
+    lines: Vec<nsh_core::TextLine>,
+}
+
+/// Test engine mirroring macOS CoreText's multi-line `TextLayout` events and
+/// `draws_colors_from_text` layout reuse when only search highlight colors change.
+struct MultiLineTextEngine;
+
+impl nsh_core::TextEngine for MultiLineTextEngine {
+    type Prepared = MultiLinePrepared;
+
+    fn prepare(&self, text: &nsh_core::AttributedText) -> Self::Prepared {
+        self.prepare_with(
+            text,
+            &nsh_core::AttachmentAlignments::default(),
+            &nsh_core::TextOptions::default(),
+        )
+    }
+
+    fn prepare_aligned(
+        &self,
+        text: &nsh_core::AttributedText,
+        alignments: &nsh_core::AttachmentAlignments,
+    ) -> Self::Prepared {
+        self.prepare_with(text, alignments, &nsh_core::TextOptions::default())
+    }
+
+    fn prepare_with(
+        &self,
+        text: &nsh_core::AttributedText,
+        alignments: &nsh_core::AttachmentAlignments,
+        options: &nsh_core::TextOptions,
+    ) -> Self::Prepared {
+        let mut unit_offsets = Vec::new();
+        let mut units = 0_u32;
+        unit_offsets.push(0);
+        for c in text.text.chars() {
+            units += c.len_utf16() as u32;
+            unit_offsets.push(units);
+        }
+        let font = text
+            .paragraph_strut
+            .map(|s| s.font_size)
+            .or_else(|| text.spans.first().map(|s| s.style.font_size))
+            .unwrap_or(px(14.0))
+            .max(px(1.0));
+        let line_height = text
+            .paragraph_strut
+            .map(|s| s.approx_line_height())
+            .or_else(|| text.spans.first().map(|s| s.style.approx_line_height()))
+            .unwrap_or(font * 1.2);
+        MultiLinePrepared {
+            inner: nsh_core::ApproxTextEngine.prepare_with(text, alignments, options),
+            unit_offsets,
+            font,
+            line_height,
+            indent: options.indent.unwrap_or(Points::ZERO),
+            has_newline: text.text.contains('\n'),
+            no_wrap: text.no_wrap,
+            max_lines: text.max_lines,
+        }
+    }
+
+    fn draws_colors_from_text(&self) -> bool {
+        true
+    }
+
+    fn measure(&self, prepared: &Self::Prepared, max_width: Option<Points>) -> Size<Points> {
+        prepared.measure_size(max_width)
+    }
+
+    fn first_baseline(&self, prepared: &Self::Prepared, width: Points) -> Option<Points> {
+        nsh_core::ApproxTextEngine.first_baseline(&prepared.inner, width)
+    }
+
+    fn layout(&self, prepared: &Self::Prepared, size: Size<Points>) -> nsh_core::TextLayout {
+        let base = nsh_core::ApproxTextEngine.layout(&prepared.inner, size);
+        let char_count = prepared.unit_offsets.len().saturating_sub(1);
+        let mut lines = Vec::new();
+        if char_count == 0 {
+            return nsh_core::TextLayout(Arc::new(MultiLineLayout { base, lines }));
+        }
+        if prepared.no_wrap || size.width.0 <= 0.0 {
+            lines.push(nsh_core::TextLine {
+                start: 0,
+                end: *prepared.unit_offsets.last().unwrap_or(&0),
+                x: px(0.0),
+                y: px(0.0),
+                width: size.width,
+                height: prepared.line_height,
+                ..nsh_core::TextLine::default()
+            });
+            return nsh_core::TextLayout(Arc::new(MultiLineLayout { base, lines }));
+        }
+        for (row, (pos, next)) in prepared.wrap_ranges(size.width.0).into_iter().enumerate() {
+            lines.push(nsh_core::TextLine {
+                start: prepared.unit_offsets[pos],
+                end: prepared.unit_offsets[next],
+                x: px(if row == 0 { prepared.indent.0 } else { 0.0 }),
+                y: prepared.line_height * row as f32,
+                width: size.width,
+                height: prepared.line_height,
+                ..nsh_core::TextLine::default()
+            });
+        }
+        nsh_core::TextLayout(Arc::new(MultiLineLayout { base, lines }))
+    }
+
+    fn lines(&self, layout: &nsh_core::TextLayout) -> Vec<nsh_core::TextLine> {
+        layout
+            .downcast::<MultiLineLayout>()
+            .map_or_else(Vec::new, |l| l.lines.clone())
+    }
+
+    fn attachments(&self, layout: &nsh_core::TextLayout) -> Vec<Option<Point<Points>>> {
+        layout
+            .downcast::<MultiLineLayout>()
+            .map_or_else(Vec::new, |l| nsh_core::ApproxTextEngine.attachments(&l.base))
+    }
+}
+
+#[test]
+fn finds_mid_paragraph_matches_within_long_paragraphs_and_keeps_scrolling() -> Result<(), String> {
+    let mut source = "序段。这一行用来将正文推过第一个读取窗口边界，以便验证回溯窗口拼接与跨窗口搜索跳转。\n".repeat(2200);
+    source.push_str("第五章 长段检索\n");
+    source.push_str(
+        &"这是第一部分的长段正文，用来把段落推过很多屏幕高度，方便验证段内换行后的定位坐标是否准确。"
+            .repeat(30),
+    );
+    source.push_str(" 第一处alpha_needle在长段中前段 ");
+    source.push_str(
+        &"中间隔着许多句子，持续换行确保两次命中之间相隔至少两整屏以上，这样才能清楚观测到段内二次跳转是否真正滚过去。"
+            .repeat(40),
+    );
+    source.push_str(" 第二处alpha_needle在长段中后段。");
+    source.push('\n');
+    source.push_str(&"尾随普通段落用于跨窗口滚动验证。\n".repeat(6000));
+    source.push_str("第三处alpha_needle在远端窗口。\n");
+    source.push_str(&"终章之后还有若干段落以便继续翻页。\n".repeat(400));
+
+    let books = Books::new(&[("Tall Para", source.as_bytes())]);
+    let mut w = books.window_with_text_engine(|| MultiLineTextEngine);
+    open(&mut w, "Tall Para")?;
+    w.wait_for("id:reader-viewport")?;
+    w.press_key("mod+f")?;
+    w.wait_for("label:Find text")?;
+    w.type_text("label:Find text", "alpha_needle")?;
+
+    let long_para = "id:reader-viewport >> label:/这是第一部分的长段正文/";
+    w.wait_until("first mid-paragraph match is scrolled into view", WAIT, |s| {
+        let Ok(Some(vp)) = s.layout("id:reader-viewport") else {
+            return false;
+        };
+        let Ok(Some(para)) = s.layout(long_para) else {
+            return false;
+        };
+        let highlighted = s
+            .span_style("label:/这是第一部分的长段正文/ >> text:alpha_needle >> nth=0")
+            .is_ok_and(|st| st.background.is_some());
+        highlighted && para.bounds.origin.y.0 < vp.bounds.origin.y.0 - 200.0
+    })?;
+    let first_y = w.screen().layout(long_para)?.unwrap().bounds.origin.y.0;
+
+    // Next match inside the SAME paragraph must scroll much further down even
+    // when text layout is reused.
+    click(&mut w, "Next match")?;
+    w.wait_until("second match in same paragraph scrolled further down", WAIT, |s| {
+        let Ok(Some(para)) = s.layout(long_para) else {
+            return false;
+        };
+        let highlighted = s
+            .span_style("label:/这是第一部分的长段正文/ >> text:alpha_needle >> nth=1")
+            .is_ok_and(|st| st.background.is_some());
+        highlighted && para.bounds.origin.y.0 < first_y - 500.0
+    })?;
+    let second_y = w.screen().layout(long_para)?.unwrap().bounds.origin.y.0;
+
+    // Previous match returns cleanly to the first match inside the same paragraph.
+    click(&mut w, "Previous match")?;
+    w.wait_until("previous match restores first match line position", WAIT, |s| {
+        let Ok(Some(para)) = s.layout(long_para) else {
+            return false;
+        };
+        (para.bounds.origin.y.0 - first_y).abs() < 40.0 && para.bounds.origin.y.0 > second_y + 500.0
+    })?;
+
+    // Advance to the distant third match, close Find, and confirm scrolling works.
+    click(&mut w, "Next match")?;
+    w.wait_until("at second match again", WAIT, |s| {
+        let Ok(Some(para)) = s.layout(long_para) else {
+            return false;
+        };
+        (para.bounds.origin.y.0 - second_y).abs() < 40.0
+    })?;
+    click(&mut w, "Next match")?;
+    w.wait_for("id:reader-viewport >> label:/^第三处alpha_needle/")?;
+    click(&mut w, "Close find")?;
+    w.wait_for_gone("label:Find text", WAIT)?;
+    w.press("label:Book text")?;
+    for _ in 0..5 {
+        w.press_key("pagedown")?;
+    }
+    w.wait_for_gone("id:reader-viewport >> label:/^第三处alpha_needle/", WAIT)?;
+    Ok(())
+}
+
+#[test]
+fn preserves_mid_paragraph_position_across_narrow_resize_and_multi_segment_scroll()
+-> Result<(), String> {
+    let mut source = String::new();
+    source.push_str(
+        &"甲段铺垫文字用于产生足够多的折行高度以便在缩窄窗口时重排显示行。".repeat(30),
+    );
+    source.push_str(" 段内首处resize_needle定位 ");
+    source.push_str(
+        &"乙段间隔文字继续拉长同一段落使得首尾两处命中相距超过一整屏。".repeat(40),
+    );
+    source.push_str(" 段内次处resize_needle定位。\n");
+
+    source.push_str("长段首片标记。");
+    source.push_str(
+        &"丙段超长单段正文跨过三十二千字节分段边界以验证跨片锚点收敛。".repeat(540),
+    );
+    source.push_str(" 次片远端segment_needle命中 ");
+    source.push_str(&"丁段收尾文字确保第二分段也有足够多行。".repeat(100));
+    source.push('\n');
+    source.push_str(&"尾随普通段落用于保证底部有充足滚动余量。\n".repeat(400));
+
+    let books = Books::new(&[("Resize And Segments", source.as_bytes())]);
+    let mut w = books.window_with_text_engine(|| MultiLineTextEngine);
+    open(&mut w, "Resize And Segments")?;
+    w.wait_for("id:reader-viewport")?;
+    w.press_key("mod+f")?;
+    w.wait_for("label:Find text")?;
+    w.type_text("label:Find text", "resize_needle")?;
+
+    let para_a = "id:reader-viewport >> label:/^甲段铺垫文字/";
+    w.wait_until("first match scrolled into mounted paragraph", WAIT, |s| {
+        let Ok(Some(vp)) = s.layout("id:reader-viewport") else {
+            return false;
+        };
+        let Ok(Some(para)) = s.layout(para_a) else {
+            return false;
+        };
+        let highlighted = s
+            .span_style("label:/^甲段铺垫文字/ >> text:resize_needle >> nth=0")
+            .is_ok_and(|st| st.background.is_some());
+        highlighted && para.bounds.origin.y.0 < vp.bounds.origin.y.0 - 200.0
+    })?;
+    let wide_y = w.screen().layout(para_a)?.unwrap().bounds.origin.y.0;
+
+    // Narrow the viewport below COLUMN_WIDTH + 2 * PAGE_MARGIN so mounted
+    // cells reflow without Passage equality changing.
+    w.set_viewport(size(px(520.), px(760.)))?;
+    w.wait_until("mounted cell reflows deeper on narrow resize", WAIT, |s| {
+        s.layout(para_a)
+            .ok()
+            .flatten()
+            .is_some_and(|para| para.bounds.origin.y.0 < wide_y - 80.0)
+    })?;
+    let narrow_first_y = w.screen().layout(para_a)?.unwrap().bounds.origin.y.0;
+
+    // Next match inside the same mounted cell must still jump to the second line.
+    click(&mut w, "Next match")?;
+    w.wait_until("second match in mounted narrowed cell scrolls down", WAIT, |s| {
+        s.layout(para_a)
+            .ok()
+            .flatten()
+            .is_some_and(|para| para.bounds.origin.y.0 < narrow_first_y - 400.0)
+    })?;
+
+    // Restore viewport width, jump to the second segment of the >32 KiB paragraph,
+    // then scroll upward onto the last display line of the first segment.
+    w.set_viewport(size(px(1100.), px(760.)))?;
+    w.clear("label:Find text")?;
+    w.type_text("label:Find text", "segment_needle")?;
+    let seg0 = "id:reader-viewport >> label:/^长段首片标记/";
+    w.wait_until(
+        "second-segment match highlighted and scrolled past segment 0",
+        WAIT,
+        |s| {
+            let Ok(Some(vp)) = s.layout("id:reader-viewport") else {
+                return false;
+            };
+            let highlighted = s
+                .span_style("text:segment_needle")
+                .is_ok_and(|st| st.background.is_some());
+            let past_seg0 = s.layout(seg0).ok().is_some_and(|opt| {
+                opt.is_none_or(|s0| {
+                    s0.bounds.origin.y.0 + s0.bounds.size.height.0 < vp.bounds.origin.y.0 - 500.0
+                })
+            });
+            highlighted && past_seg0
+        },
+    )?;
+    pause(&mut w);
+    click(&mut w, "Close find")?;
+    w.wait_for_gone("label:Find text", WAIT)?;
+
+    w.press("label:Book text")?;
+    for _ in 0..30 {
+        let vp_top = w.screen().layout("id:reader-viewport")?.unwrap().bounds.origin.y.0;
+        let ready = w.screen().layout(seg0)?.is_some_and(|s0| {
+            s0.bounds.origin.y.0 + s0.bounds.size.height.0 > vp_top + 4.0
+        });
+        if ready {
+            break;
+        }
+        w.press_key("pageup")?;
+    }
+    for _ in 0..40 {
+        let vp_top = w.screen().layout("id:reader-viewport")?.unwrap().bounds.origin.y.0;
+        let Some(s0) = w.screen().layout(seg0)? else {
+            w.press_key("pageup")?;
+            continue;
+        };
+        let delta = s0.bounds.origin.y.0 + s0.bounds.size.height.0 - vp_top;
+        if (2.0..29.0).contains(&delta) {
+            break;
+        }
+        if delta >= 40.0 {
+            w.press_key("down")?;
+        } else if delta >= 29.0 {
+            w.scroll("id:reader-viewport", px(12.0))?;
+        } else {
+            w.press_key("up")?;
+        }
+    }
+    let vp_top = w.screen().layout("id:reader-viewport")?.unwrap().bounds.origin.y.0;
+    let s0 = w
+        .screen()
+        .layout(seg0)?
+        .ok_or("first segment not mounted after scrolling up")?;
+    let delta = s0.bounds.origin.y.0 + s0.bounds.size.height.0 - vp_top;
+    assert!(
+        (2.0..29.0).contains(&delta),
+        "expected viewport top inside last line of segment 0, got delta {delta}"
+    );
+    pause(&mut w);
+
+    // Narrow reflow must stay at the end of segment 0 rather than snapping down
+    // to segment_needle inside segment 1.
+    w.set_viewport(size(px(600.), px(760.)))?;
+    pause(&mut w);
+    let vp_top = w.screen().layout("id:reader-viewport")?.unwrap().bounds.origin.y.0;
+    let s0 = w
+        .screen()
+        .layout(seg0)?
+        .ok_or("first segment lost after narrow reflow (snapped back to segment 1)")?;
+    let bottom = s0.bounds.origin.y.0 + s0.bounds.size.height.0;
+    assert!(
+        (bottom - vp_top).abs() < 250.0,
+        "expected reflow to stay near segment 0 bottom ({vp_top}), got {bottom}"
+    );
     Ok(())
 }
