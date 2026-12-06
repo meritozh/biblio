@@ -6,17 +6,18 @@ use super::{
     archive::{
         ArchiveFormat, MangaSection, build_sections, decode_zip_entry_name, detect_format,
         guess_mime, image_dimensions_from_bytes, image_dimensions_from_file, is_manga_image_path,
-        natural_cmp_path, normalize_archive_path,
+        natural_cmp_path, normalize_archive_path, validate_safe_archive_path,
     },
 };
 use image::{ImageReader, codecs::jpeg::JpegEncoder};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
+    ffi::OsString,
     fs::{self, File},
-    io::{Cursor, Read},
+    io::{BufReader, Cursor, ErrorKind, Read, Write},
     path::{Path, PathBuf},
-    process::Command,
+    process::{Command, Output, Stdio},
     sync::{
         Arc, Condvar, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -28,7 +29,11 @@ use zip::{ZipArchive, result::ZipError};
 
 /// Safety limit on a single decoded manga page (64 MiB).
 const MAX_PAGE_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_META_BYTES: u64 = 1024 * 1024;
+const MAX_STDERR_BYTES: usize = 64 * 1024;
+const MAX_CMD_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
 const RAR_WAIT_SLICE: Duration = Duration::from_millis(50);
+const CMD_CANCEL_POLL: Duration = Duration::from_millis(25);
 
 /// One ordered image page inside a manga volume.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -157,6 +162,7 @@ impl MangaBook {
         match detect_format(path)? {
             ArchiveFormat::Zip => Self::open_zip(path, stamp, cancel),
             ArchiveFormat::Rar => Self::open_rar(path, stamp, cancel),
+            ArchiveFormat::Tar => Self::open_tar_archive(path, stamp, cancel),
             ArchiveFormat::ExternalTar7z => Self::open_external_archive(path, stamp, cancel),
             ArchiveFormat::ImageDir => Self::open_image_dir(path, stamp, cancel),
         }
@@ -537,16 +543,11 @@ impl MangaBook {
         })
     }
 
-    fn open_external_archive(
-        path: &Path,
+    fn finalize_dir_book(
+        temp_dir: Arc<TempDir>,
+        mut collected: Vec<(String, PathBuf)>,
         stamp: MangaSourceStamp,
-        cancel: &CancellationToken,
     ) -> Result<Self, MangaError> {
-        let temp_dir = Arc::new(tempfile::Builder::new().prefix("biblio-arc-").tempdir()?);
-        extract_external_archive(path, temp_dir.path(), cancel)?;
-
-        let mut collected = Vec::new();
-        collect_dir_images(temp_dir.path(), temp_dir.path(), &mut collected, cancel)?;
         if collected.is_empty() {
             return Err(MangaError::Empty);
         }
@@ -571,6 +572,31 @@ impl MangaBook {
                 paths,
             },
         })
+    }
+
+    fn open_tar_archive(
+        path: &Path,
+        stamp: MangaSourceStamp,
+        cancel: &CancellationToken,
+    ) -> Result<Self, MangaError> {
+        if cancel.is_cancelled() {
+            return Err(MangaError::Cancelled);
+        }
+        let temp_dir = Arc::new(tempfile::Builder::new().prefix("biblio-tar-").tempdir()?);
+        let file = File::open(path)?;
+        let mut reader = BufReader::new(file);
+        let collected = extract_tar_stream(&mut reader, temp_dir.path(), cancel)?;
+        Self::finalize_dir_book(temp_dir, collected, stamp)
+    }
+
+    fn open_external_archive(
+        path: &Path,
+        stamp: MangaSourceStamp,
+        cancel: &CancellationToken,
+    ) -> Result<Self, MangaError> {
+        let temp_dir = Arc::new(tempfile::Builder::new().prefix("biblio-arc-").tempdir()?);
+        let collected = extract_external_archive(path, temp_dir.path(), cancel)?;
+        Self::finalize_dir_book(temp_dir, collected, stamp)
     }
 
     fn open_image_dir(
@@ -768,73 +794,767 @@ fn stream_rar_entries(
     cvar.notify_all();
 }
 
+#[derive(Default)]
+struct PaxMeta {
+    path: Option<String>,
+    size: Option<u64>,
+    has_linkpath: bool,
+}
+
+fn read_exact_or_eof(
+    reader: &mut dyn Read,
+    buf: &mut [u8],
+    cancel: &CancellationToken,
+) -> Result<bool, MangaError> {
+    let mut filled = 0;
+    while filled < buf.len() {
+        if cancel.is_cancelled() {
+            return Err(MangaError::Cancelled);
+        }
+        match reader.read(&mut buf[filled..]) {
+            Ok(0) => {
+                return if filled == 0 {
+                    Ok(false)
+                } else {
+                    Err(MangaError::Archive("Unexpected EOF in tar stream".to_owned()))
+                };
+            }
+            Ok(n) => filled += n,
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => return Err(MangaError::Io(e)),
+        }
+    }
+    Ok(true)
+}
+
+fn read_bytes_limited(
+    reader: &mut dyn Read,
+    len: u64,
+    limit: u64,
+    cancel: &CancellationToken,
+) -> Result<Vec<u8>, MangaError> {
+    if len > limit {
+        return Err(MangaError::Archive(format!(
+            "Archive metadata block exceeds limit ({len} > {limit} bytes)"
+        )));
+    }
+    let mut out = vec![0u8; len as usize];
+    let mut offset = 0;
+    while offset < out.len() {
+        if cancel.is_cancelled() {
+            return Err(MangaError::Cancelled);
+        }
+        match reader.read(&mut out[offset..]) {
+            Ok(0) => {
+                return Err(MangaError::Archive(
+                    "Unexpected EOF reading tar entry".to_owned(),
+                ));
+            }
+            Ok(n) => offset += n,
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => return Err(MangaError::Io(e)),
+        }
+    }
+    Ok(out)
+}
+
+fn discard_bytes(
+    reader: &mut dyn Read,
+    mut remaining: u64,
+    cancel: &CancellationToken,
+) -> Result<(), MangaError> {
+    let mut buf = [0u8; 64 * 1024];
+    while remaining > 0 {
+        if cancel.is_cancelled() {
+            return Err(MangaError::Cancelled);
+        }
+        let want = (remaining as usize).min(buf.len());
+        match reader.read(&mut buf[..want]) {
+            Ok(0) => {
+                return Err(MangaError::Archive(
+                    "Unexpected EOF skipping tar entry".to_owned(),
+                ));
+            }
+            Ok(n) => remaining -= n as u64,
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => return Err(MangaError::Io(e)),
+        }
+    }
+    Ok(())
+}
+
+fn copy_to_file_cancellable(
+    reader: &mut dyn Read,
+    dest: &Path,
+    mut remaining: u64,
+    cancel: &CancellationToken,
+) -> Result<(), MangaError> {
+    let mut out = File::create(dest)?;
+    let mut buf = [0u8; 64 * 1024];
+    while remaining > 0 {
+        if cancel.is_cancelled() {
+            return Err(MangaError::Cancelled);
+        }
+        let want = (remaining as usize).min(buf.len());
+        match reader.read(&mut buf[..want]) {
+            Ok(0) => {
+                return Err(MangaError::Archive(
+                    "Unexpected EOF extracting image entry".to_owned(),
+                ));
+            }
+            Ok(n) => {
+                out.write_all(&buf[..n])?;
+                remaining -= n as u64;
+            }
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => return Err(MangaError::Io(e)),
+        }
+    }
+    out.flush()?;
+    Ok(())
+}
+
+fn pad_for(size: u64) -> u64 {
+    (512 - (size % 512)) % 512
+}
+
+fn parse_octal(field: &[u8]) -> Result<u64, MangaError> {
+    let end = field
+        .iter()
+        .position(|&b| b == 0)
+        .unwrap_or(field.len());
+    let s = std::str::from_utf8(&field[..end])
+        .map_err(|_| MangaError::Archive("Invalid octal field in tar header".to_owned()))?
+        .trim();
+    if s.is_empty() {
+        return Ok(0);
+    }
+    u64::from_str_radix(s, 8)
+        .map_err(|_| MangaError::Archive(format!("Invalid tar octal number: {s}")))
+}
+
+fn parse_tar_size(field: &[u8]) -> Result<u64, MangaError> {
+    if !field.is_empty() && (field[0] & 0x80) != 0 {
+        if (field[0] & 0x40) != 0 {
+            return Err(MangaError::Archive(
+                "Negative base-256 size in tar header".to_owned(),
+            ));
+        }
+        let mut val: u128 = u128::from(field[0] & 0x3f);
+        for &b in &field[1..] {
+            val = (val << 8) | u128::from(b);
+        }
+        return u64::try_from(val)
+            .map_err(|_| MangaError::Archive("Tar entry size overflows u64".to_owned()));
+    }
+    parse_octal(field)
+}
+
+fn verify_tar_checksum(hdr: &[u8; 512]) -> Result<(), MangaError> {
+    let stored = parse_octal(&hdr[148..156])?;
+    let mut unsigned: u32 = 0;
+    let mut signed: i32 = 0;
+    for (idx, &b) in hdr.iter().enumerate() {
+        let byte = if (148..156).contains(&idx) { b' ' } else { b };
+        unsigned += u32::from(byte);
+        signed += i32::from(byte as i8);
+    }
+    if u64::from(unsigned) == stored || i64::from(signed) == stored as i64 {
+        Ok(())
+    } else {
+        Err(MangaError::Archive(
+            "Invalid tar header checksum".to_owned(),
+        ))
+    }
+}
+
+fn slice_until_nul(bytes: &[u8]) -> &[u8] {
+    let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+    &bytes[..end]
+}
+
+fn header_entry_name(hdr: &[u8; 512]) -> String {
+    let name = String::from_utf8_lossy(slice_until_nul(&hdr[0..100]));
+    if &hdr[257..263] == b"ustar\0" {
+        let prefix = String::from_utf8_lossy(slice_until_nul(&hdr[345..500]));
+        if !prefix.is_empty() {
+            return format!("{prefix}/{name}");
+        }
+    }
+    name.into_owned()
+}
+
+fn parse_pax_records(data: &[u8], out: &mut PaxMeta) -> Result<(), MangaError> {
+    let mut i = 0;
+    while i < data.len() {
+        let Some(sp_rel) = data[i..].iter().position(|&b| b == b' ') else {
+            return Err(MangaError::Archive("Malformed PAX extended header".to_owned()));
+        };
+        let sp = i + sp_rel;
+        let len_str = std::str::from_utf8(&data[i..sp])
+            .map_err(|_| MangaError::Archive("Invalid PAX record length".to_owned()))?;
+        let rec_len: usize = len_str
+            .parse()
+            .map_err(|_| MangaError::Archive("Invalid PAX record length".to_owned()))?;
+        if rec_len <= (sp - i) + 1 || i + rec_len > data.len() || data[i + rec_len - 1] != b'\n' {
+            return Err(MangaError::Archive("Truncated PAX record".to_owned()));
+        }
+        let body = &data[sp + 1..i + rec_len - 1];
+        if let Some(eq) = body.iter().position(|&b| b == b'=') {
+            let key = &body[..eq];
+            let val = &body[eq + 1..];
+            if key == b"path" {
+                out.path = Some(String::from_utf8_lossy(val).into_owned());
+            } else if key == b"linkpath" {
+                out.has_linkpath = true;
+            } else if key == b"size"
+                && let Ok(s) = std::str::from_utf8(val)
+                && let Ok(sz) = s.parse::<u64>()
+            {
+                out.size = Some(sz);
+            }
+        }
+        i += rec_len;
+    }
+    Ok(())
+}
+
+fn safe_image_ext(path: &str) -> &'static str {
+    let lower = path.to_ascii_lowercase();
+    if lower.ends_with(".png") {
+        "png"
+    } else if lower.ends_with(".webp") {
+        "webp"
+    } else if lower.ends_with(".gif") {
+        "gif"
+    } else if lower.ends_with(".avif") {
+        "avif"
+    } else if lower.ends_with(".bmp") {
+        "bmp"
+    } else if lower.ends_with(".jpeg") {
+        "jpeg"
+    } else if lower.ends_with(".jpg") {
+        "jpg"
+    } else {
+        "img"
+    }
+}
+
+/// Reads a PAX/USTAR/GNU-tar byte stream, validating entry paths and rejecting
+/// symlinks/hardlinks before writing allowed image payloads only to flat
+/// generated filenames inside `temp_dir`.
+fn extract_tar_stream(
+    reader: &mut dyn Read,
+    temp_dir: &Path,
+    cancel: &CancellationToken,
+) -> Result<Vec<(String, PathBuf)>, MangaError> {
+    let mut collected = Vec::new();
+    let mut pax_global = PaxMeta::default();
+    let mut pax_next = PaxMeta::default();
+    let mut gnu_long_name: Option<String> = None;
+    let mut seq = 0usize;
+
+    while let Some(hdr) = {
+        let mut block = [0u8; 512];
+        if read_exact_or_eof(reader, &mut block, cancel)? {
+            Some(block)
+        } else {
+            None
+        }
+    } {
+        if hdr.iter().all(|&b| b == 0) {
+            break;
+        }
+        verify_tar_checksum(&hdr)?;
+
+        let typeflag = hdr[156];
+        let hdr_size = parse_tar_size(&hdr[124..136])?;
+
+        match typeflag {
+            b'x' | b'X' => {
+                let data = read_bytes_limited(reader, hdr_size, MAX_META_BYTES, cancel)?;
+                discard_bytes(reader, pad_for(hdr_size), cancel)?;
+                parse_pax_records(&data, &mut pax_next)?;
+                continue;
+            }
+            b'g' => {
+                let data = read_bytes_limited(reader, hdr_size, MAX_META_BYTES, cancel)?;
+                discard_bytes(reader, pad_for(hdr_size), cancel)?;
+                parse_pax_records(&data, &mut pax_global)?;
+                continue;
+            }
+            b'L' => {
+                let data = read_bytes_limited(reader, hdr_size, MAX_META_BYTES, cancel)?;
+                discard_bytes(reader, pad_for(hdr_size), cancel)?;
+                gnu_long_name = Some(String::from_utf8_lossy(slice_until_nul(&data)).into_owned());
+                continue;
+            }
+            b'K' => {
+                discard_bytes(reader, hdr_size + pad_for(hdr_size), cancel)?;
+                continue;
+            }
+            _ => {}
+        }
+
+        let next_pax = std::mem::take(&mut pax_next);
+        let next_gnu_name = gnu_long_name.take();
+        let raw_path = next_pax
+            .path
+            .or_else(|| pax_global.path.clone())
+            .or(next_gnu_name)
+            .unwrap_or_else(|| header_entry_name(&hdr));
+        let effective_size = next_pax.size.or(pax_global.size).unwrap_or(hdr_size);
+        let has_linkpath = next_pax.has_linkpath || pax_global.has_linkpath;
+
+        if matches!(typeflag, b'1' | b'2') || has_linkpath {
+            return Err(MangaError::Archive(
+                "Archive contains unsupported symlink or hardlink entry".to_owned(),
+            ));
+        }
+        if matches!(typeflag, b'3' | b'4' | b'6') {
+            return Err(MangaError::Archive(
+                "Archive contains unsupported special entry".to_owned(),
+            ));
+        }
+
+        if typeflag == b'5' {
+            let _ = validate_safe_archive_path(&raw_path)?;
+            discard_bytes(reader, effective_size + pad_for(effective_size), cancel)?;
+            continue;
+        }
+
+        if matches!(typeflag, b'0' | 0 | b'7') {
+            let normalized = validate_safe_archive_path(&raw_path)?;
+            if !is_manga_image_path(&normalized) {
+                discard_bytes(reader, effective_size + pad_for(effective_size), cancel)?;
+                continue;
+            }
+            if effective_size > MAX_PAGE_BYTES {
+                return Err(MangaError::Archive(format!(
+                    "Page '{normalized}' exceeds size limit ({effective_size} bytes)"
+                )));
+            }
+            seq += 1;
+            let ext = safe_image_ext(&normalized);
+            let dest = temp_dir.join(format!("p_{seq:06}.{ext}"));
+            copy_to_file_cancellable(reader, &dest, effective_size, cancel)?;
+            discard_bytes(reader, pad_for(effective_size), cancel)?;
+            collected.push((normalized, dest));
+        } else {
+            discard_bytes(reader, effective_size + pad_for(effective_size), cancel)?;
+        }
+    }
+
+    Ok(collected)
+}
+
+fn read_pipe_bounded(pipe: impl Read, limit: usize) -> Vec<u8> {
+    let mut reader = BufReader::new(pipe);
+    let mut out = Vec::new();
+    let mut buf = [0u8; 8192];
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                if out.len() < limit {
+                    let take = (limit - out.len()).min(n);
+                    out.extend_from_slice(&buf[..take]);
+                }
+            }
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    out
+}
+
+enum CommandRunError {
+    NotFound,
+    Cancelled,
+    Io(String),
+}
+
+fn run_cancellable_command(
+    bin: &str,
+    args: &[OsString],
+    cancel: &CancellationToken,
+) -> Result<Output, CommandRunError> {
+    if cancel.is_cancelled() {
+        return Err(CommandRunError::Cancelled);
+    }
+    let mut child = match Command::new(bin)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Err(CommandRunError::NotFound),
+        Err(e) => return Err(CommandRunError::Io(format!("{bin}: {e}"))),
+    };
+
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let out_thread =
+        std::thread::spawn(move || stdout_pipe.map(|p| read_pipe_bounded(p, MAX_CMD_OUTPUT_BYTES)).unwrap_or_default());
+    let err_thread =
+        std::thread::spawn(move || stderr_pipe.map(|p| read_pipe_bounded(p, MAX_STDERR_BYTES)).unwrap_or_default());
+
+    let status = loop {
+        if cancel.is_cancelled() {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = out_thread.join();
+            let _ = err_thread.join();
+            return Err(CommandRunError::Cancelled);
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => std::thread::sleep(CMD_CANCEL_POLL),
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = out_thread.join();
+                let _ = err_thread.join();
+                return Err(CommandRunError::Io(format!("{bin}: {e}")));
+            }
+        }
+    };
+
+    let stdout = out_thread.join().unwrap_or_default();
+    let stderr = err_thread.join().unwrap_or_default();
+    Ok(Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
+fn is_encrypted_output(stdout: &[u8], stderr: &[u8]) -> bool {
+    let out_l = String::from_utf8_lossy(stdout).to_ascii_lowercase();
+    let err_l = String::from_utf8_lossy(stderr).to_ascii_lowercase();
+    for text in [&out_l, &err_l] {
+        if text.contains("passphrase")
+            || text.contains("wrong password")
+            || text.contains("can not open encrypted archive")
+            || text.contains("encrypted")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Validates every member in `7z l -slt` output before any disk extraction runs.
+fn validate_7z_slt_listing(listing: &str) -> Result<usize, MangaError> {
+    let mut saw_separator = false;
+    let mut image_count = 0usize;
+    let mut block: Vec<(&str, &str)> = Vec::new();
+
+    let flush_block = |fields: &mut Vec<(&str, &str)>, images: &mut usize| -> Result<(), MangaError> {
+        if fields.is_empty() {
+            return Ok(());
+        }
+        let entries = std::mem::take(fields);
+        let mut path: Option<&str> = None;
+        let mut folder: Option<&str> = None;
+        let mut size: Option<u64> = None;
+        let mut attrs: Option<&str> = None;
+        let mut mode: Option<&str> = None;
+        let mut sym_link: Option<&str> = None;
+        let mut hard_link: Option<&str> = None;
+        let mut encrypted: Option<&str> = None;
+
+        for (k, v) in entries {
+            match k {
+                "Path" => path = Some(v),
+                "Folder" => folder = Some(v),
+                "Size" => size = v.parse::<u64>().ok(),
+                "Attributes" => attrs = Some(v),
+                "Mode" => mode = Some(v),
+                "Symbolic Link" => sym_link = Some(v),
+                "Hard Link" => hard_link = Some(v),
+                "Encrypted" => encrypted = Some(v),
+                _ => {}
+            }
+        }
+
+        let Some(raw_path) = path else {
+            return Err(MangaError::Archive(
+                "Malformed 7z listing entry without Path".to_owned(),
+            ));
+        };
+        if sym_link.is_some_and(|s| !s.trim().is_empty())
+            || hard_link.is_some_and(|s| !s.trim().is_empty())
+            || attrs.is_some_and(|a| {
+                a.contains('L') || a.split_whitespace().any(|t| t.len() >= 10 && t.starts_with('l'))
+            })
+            || mode.is_some_and(|m| m.trim_start().starts_with('l'))
+        {
+            return Err(MangaError::Archive(format!(
+                "Archive contains unsupported link entry: {raw_path}"
+            )));
+        }
+
+        let normalized = validate_safe_archive_path(raw_path)?;
+        let is_dir = folder == Some("+")
+            || attrs.is_some_and(|a| {
+                a.split_whitespace()
+                    .next()
+                    .is_some_and(|first| first.starts_with('D'))
+            });
+
+        if !is_dir && is_manga_image_path(&normalized) {
+            if encrypted == Some("+") {
+                return Err(MangaError::Encrypted);
+            }
+            if let Some(sz) = size
+                && sz > MAX_PAGE_BYTES
+            {
+                return Err(MangaError::Archive(format!(
+                    "Page '{normalized}' exceeds size limit ({sz} bytes)"
+                )));
+            }
+            *images += 1;
+        }
+        Ok(())
+    };
+
+    for line in listing.lines() {
+        let trimmed = line.trim();
+        if !saw_separator {
+            if trimmed == "----------" {
+                saw_separator = true;
+            }
+            continue;
+        }
+        if trimmed.is_empty() {
+            flush_block(&mut block, &mut image_count)?;
+            continue;
+        }
+        if let Some((k, v)) = line.split_once('=') {
+            let key = k.trim();
+            let val = v.strip_prefix(' ').unwrap_or(v);
+            block.push((key, val));
+        }
+    }
+    if saw_separator {
+        flush_block(&mut block, &mut image_count)?;
+    }
+
+    if !saw_separator {
+        return Err(MangaError::Archive(
+            "Unexpected 7z archive listing output".to_owned(),
+        ));
+    }
+    if image_count == 0 {
+        return Err(MangaError::Empty);
+    }
+    Ok(image_count)
+}
+
+fn try_bsdtar_pax_stream(
+    abs_archive: &Path,
+    dest_dir: &Path,
+    cancel: &CancellationToken,
+) -> Option<Result<Vec<(String, PathBuf)>, MangaError>> {
+    let bin = if Path::new("/usr/bin/bsdtar").exists() {
+        "/usr/bin/bsdtar"
+    } else {
+        "bsdtar"
+    };
+    let mut at_arg = OsString::from("@");
+    at_arg.push(abs_archive.as_os_str());
+    let mut child = match Command::new(bin)
+        .args([OsString::from("--format"), OsString::from("pax"), OsString::from("-cf"), OsString::from("-"), at_arg])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(e) if e.kind() == ErrorKind::NotFound => return None,
+        Err(e) => return Some(Err(MangaError::Archive(format!("{bin}: {e}")))),
+    };
+
+    let mut stdout = match child.stdout.take() {
+        Some(s) => s,
+        None => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Some(Err(MangaError::Archive(
+                "Missing bsdtar stdout stream".to_owned(),
+            )));
+        }
+    };
+    let stderr_pipe = child.stderr.take();
+    let stderr_thread =
+        std::thread::spawn(move || stderr_pipe.map(|p| read_pipe_bounded(p, MAX_STDERR_BYTES)).unwrap_or_default());
+
+    let shared_child = Arc::new(Mutex::new(Some(child)));
+    let watcher_child = Arc::clone(&shared_child);
+    let done = Arc::new(AtomicBool::new(false));
+    let watcher_done = Arc::clone(&done);
+    let watcher_cancel = cancel.clone();
+    let cancel_thread = std::thread::spawn(move || {
+        while !watcher_done.load(Ordering::Acquire) {
+            if watcher_cancel.is_cancelled() {
+                if let Some(c) = watcher_child.lock().unwrap().as_mut() {
+                    let _ = c.kill();
+                }
+                break;
+            }
+            std::thread::sleep(CMD_CANCEL_POLL);
+        }
+    });
+
+    let extract_res = extract_tar_stream(&mut stdout, dest_dir, cancel);
+    if extract_res.is_ok() {
+        let mut drain = [0u8; 8192];
+        while !cancel.is_cancelled() {
+            match stdout.read(&mut drain) {
+                Ok(0) => break,
+                Ok(_) => continue,
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+    }
+    drop(stdout);
+    if (extract_res.is_err() || cancel.is_cancelled())
+        && let Some(c) = shared_child.lock().unwrap().as_mut()
+    {
+        let _ = c.kill();
+    }
+
+    done.store(true, Ordering::Release);
+    let _ = cancel_thread.join();
+
+    let wait_res = shared_child
+        .lock()
+        .unwrap()
+        .take()
+        .expect("child present before wait")
+        .wait();
+    let stderr = stderr_thread.join().unwrap_or_default();
+
+    if cancel.is_cancelled() {
+        return Some(Err(MangaError::Cancelled));
+    }
+    if extract_res.is_err() && is_encrypted_output(&[], &stderr) {
+        return Some(Err(MangaError::Encrypted));
+    }
+    match extract_res {
+        Err(e) => return Some(Err(e)),
+        Ok(collected) => match wait_res {
+            Ok(status) if status.success() => Some(Ok(collected)),
+            Ok(status) => {
+                if is_encrypted_output(&[], &stderr) {
+                    Some(Err(MangaError::Encrypted))
+                } else {
+                    Some(Err(MangaError::Archive(format!(
+                        "{bin} exited with {status}: {}",
+                        String::from_utf8_lossy(&stderr).trim()
+                    ))))
+                }
+            }
+            Err(e) => Some(Err(MangaError::Io(e))),
+        },
+    }
+}
+
 fn extract_external_archive(
     archive_path: &Path,
     dest_dir: &Path,
     cancel: &CancellationToken,
-) -> Result<(), MangaError> {
+) -> Result<Vec<(String, PathBuf)>, MangaError> {
     if cancel.is_cancelled() {
         return Err(MangaError::Cancelled);
     }
+    let abs_archive = archive_path.canonicalize()?;
 
-    let candidates: [(&str, Vec<String>); 3] = [
-        (
-            if Path::new("/usr/bin/bsdtar").exists() {
-                "/usr/bin/bsdtar"
-            } else {
-                "bsdtar"
-            },
-            vec![
-                "-xf".into(),
-                archive_path.to_string_lossy().into_owned(),
-                "-C".into(),
-                dest_dir.to_string_lossy().into_owned(),
-            ],
-        ),
-        (
-            "7zz",
-            vec![
-                "x".into(),
-                "-y".into(),
-                "-p".into(),
-                format!("-o{}", dest_dir.display()),
-                archive_path.to_string_lossy().into_owned(),
-            ],
-        ),
-        (
-            "7z",
-            vec![
-                "x".into(),
-                "-y".into(),
-                "-p".into(),
-                format!("-o{}", dest_dir.display()),
-                archive_path.to_string_lossy().into_owned(),
-            ],
-        ),
-    ];
-
-    let mut last_err = None;
-    for (bin, args) in candidates {
-        match Command::new(bin).args(&args).output() {
-            Ok(out) if out.status.success() => return Ok(()),
-            Ok(out) => {
-                let stderr = String::from_utf8_lossy(&out.stderr);
-                let lower = stderr.to_ascii_lowercase();
-                if lower.contains("passphrase") || lower.contains("wrong password") {
-                    return Err(MangaError::Encrypted);
-                }
-                last_err = Some(format!("{bin} exited with {}: {}", out.status, stderr.trim()));
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(e) => {
-                last_err = Some(format!("{bin}: {e}"));
-            }
-        }
+    if let Some(res) = try_bsdtar_pax_stream(&abs_archive, dest_dir, cancel) {
+        return res;
     }
 
-    Err(MangaError::Archive(last_err.unwrap_or_else(|| {
-        "No archive extractor (bsdtar / 7zz / 7z) found".to_owned()
-    })))
+    // `bsdtar` was unavailable; fall back to `7zz`/`7z` only after strict `-slt`
+    // preflight validation (no symlinks/hardlinks/traversal), and never fall
+    // through on a non-zero exit from a chosen binary.
+    for bin in ["7zz", "7z"] {
+        let list_args = vec![
+            OsString::from("l"),
+            OsString::from("-slt"),
+            OsString::from("-p"),
+            OsString::from("--"),
+            abs_archive.as_os_str().to_os_string(),
+        ];
+        let listed = match run_cancellable_command(bin, &list_args, cancel) {
+            Ok(out) => out,
+            Err(CommandRunError::NotFound) => continue,
+            Err(CommandRunError::Cancelled) => return Err(MangaError::Cancelled),
+            Err(CommandRunError::Io(msg)) => return Err(MangaError::Archive(msg)),
+        };
+
+        if !listed.status.success() {
+            if is_encrypted_output(&listed.stdout, &listed.stderr) {
+                return Err(MangaError::Encrypted);
+            }
+            return Err(MangaError::Archive(format!(
+                "{bin} exited with {}: {}",
+                listed.status,
+                String::from_utf8_lossy(&listed.stderr).trim()
+            )));
+        }
+
+        if listed.stdout.len() >= MAX_CMD_OUTPUT_BYTES {
+            return Err(MangaError::Archive(
+                "Archive listing exceeded safety limit".to_owned(),
+            ));
+        }
+
+        let listing_str = String::from_utf8_lossy(&listed.stdout);
+        validate_7z_slt_listing(&listing_str)?;
+
+        let mut out_arg = OsString::from("-o");
+        out_arg.push(dest_dir.as_os_str());
+        let extract_args = vec![
+            OsString::from("x"),
+            OsString::from("-p"),
+            OsString::from("-aos"),
+            OsString::from("-bd"),
+            out_arg,
+            OsString::from("--"),
+            abs_archive.as_os_str().to_os_string(),
+        ];
+        let extracted = match run_cancellable_command(bin, &extract_args, cancel) {
+            Ok(out) => out,
+            Err(CommandRunError::NotFound) => {
+                return Err(MangaError::Archive(format!("{bin} disappeared during extract")));
+            }
+            Err(CommandRunError::Cancelled) => return Err(MangaError::Cancelled),
+            Err(CommandRunError::Io(msg)) => return Err(MangaError::Archive(msg)),
+        };
+
+        if !extracted.status.success() {
+            if is_encrypted_output(&extracted.stdout, &extracted.stderr) {
+                return Err(MangaError::Encrypted);
+            }
+            return Err(MangaError::Archive(format!(
+                "{bin} exited with {}: {}",
+                extracted.status,
+                String::from_utf8_lossy(&extracted.stderr).trim()
+            )));
+        }
+
+        let mut collected = Vec::new();
+        collect_dir_images(dest_dir, dest_dir, &mut collected, cancel)?;
+        return Ok(collected);
+    }
+
+    Err(MangaError::Archive(
+        "No archive extractor (bsdtar / 7zz / 7z) found".to_owned(),
+    ))
 }
 
 fn collect_dir_images(
@@ -1104,5 +1824,200 @@ mod tests {
             MangaBook::open(&corrupt, &cancel),
             Err(MangaError::Archive(_))
         ));
+    }
+
+    enum TarTestKind<'a> {
+        File(&'a [u8]),
+        Symlink(&'a str),
+        Hardlink(&'a str),
+    }
+
+    fn build_tar_archive(entries: &[(&str, TarTestKind<'_>)]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for (name, kind) in entries {
+            let mut hdr = [0u8; 512];
+            let name_bytes = name.as_bytes();
+            let copy_len = name_bytes.len().min(100);
+            hdr[..copy_len].copy_from_slice(&name_bytes[..copy_len]);
+            hdr[100..108].copy_from_slice(b"0000644\0");
+            hdr[108..116].copy_from_slice(b"0000000\0");
+            hdr[116..124].copy_from_slice(b"0000000\0");
+            let data: &[u8] = match kind {
+                TarTestKind::File(d) => {
+                    hdr[156] = b'0';
+                    d
+                }
+                TarTestKind::Symlink(target) => {
+                    hdr[156] = b'2';
+                    let tb = target.as_bytes();
+                    let l = tb.len().min(100);
+                    hdr[157..157 + l].copy_from_slice(&tb[..l]);
+                    &[]
+                }
+                TarTestKind::Hardlink(target) => {
+                    hdr[156] = b'1';
+                    let tb = target.as_bytes();
+                    let l = tb.len().min(100);
+                    hdr[157..157 + l].copy_from_slice(&tb[..l]);
+                    &[]
+                }
+            };
+            let size_str = format!("{:011o}\0", data.len());
+            hdr[124..136].copy_from_slice(size_str.as_bytes());
+            hdr[136..148].copy_from_slice(b"00000000000\0");
+            hdr[148..156].copy_from_slice(b"        ");
+            hdr[257..263].copy_from_slice(b"ustar\0");
+            hdr[263..265].copy_from_slice(b"00");
+            let sum: u32 = hdr.iter().map(|&b| u32::from(b)).sum();
+            let cksum = format!("{sum:06o}\0 ");
+            hdr[148..156].copy_from_slice(cksum.as_bytes());
+            out.extend_from_slice(&hdr);
+            if !data.is_empty() {
+                out.extend_from_slice(data);
+                let rem = data.len() % 512;
+                if rem != 0 {
+                    out.resize(out.len() + (512 - rem), 0);
+                }
+            }
+        }
+        out.resize(out.len() + 1024, 0);
+        out
+    }
+
+    #[test]
+    fn opens_tar_and_7z_archives_safely_with_japanese_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let p1 = png_bytes(60, 90);
+        let p2 = png_bytes(160, 90);
+        let p3 = png_bytes(60, 90);
+
+        let tar_path = dir.path().join("jp_manga.cbt");
+        let tar_bytes = build_tar_archive(&[
+            ("Vol1/第１話/001.png", TarTestKind::File(&p1)),
+            ("Vol1/第１話/002.png", TarTestKind::File(&p2)),
+            ("Vol1/第２話/001.png", TarTestKind::File(&p3)),
+        ]);
+        std::fs::write(&tar_path, tar_bytes).unwrap();
+
+        let cancel = CancellationToken::new();
+        let tar_book = MangaBook::open(&tar_path, &cancel).unwrap();
+        assert_eq!(tar_book.page_count(), 3);
+        assert_eq!(tar_book.sections().len(), 2);
+        assert_eq!(tar_book.sections()[0].title, "第１話");
+        assert_eq!(tar_book.sections()[1].title, "第２話");
+        let loaded = tar_book.read_page(1, &cancel).unwrap();
+        assert_eq!(loaded.dimensions, Some((160, 90)));
+
+        if Path::new("/usr/bin/bsdtar").exists() {
+            let src_dir = dir.path().join("src7z");
+            std::fs::create_dir_all(src_dir.join("第１話")).unwrap();
+            std::fs::create_dir_all(src_dir.join("第２話")).unwrap();
+            std::fs::write(src_dir.join("第１話/001.png"), &p1).unwrap();
+            std::fs::write(src_dir.join("第２話/001.png"), &p3).unwrap();
+            let cb7_path = dir.path().join("vol.cb7");
+            let status = Command::new("/usr/bin/bsdtar")
+                .args([
+                    "--format",
+                    "7zip",
+                    "-cf",
+                    cb7_path.to_str().unwrap(),
+                    "-C",
+                    src_dir.to_str().unwrap(),
+                    "第１話",
+                    "第２話",
+                ])
+                .status()
+                .unwrap();
+            assert!(status.success());
+            let book7z = MangaBook::open(&cb7_path, &cancel).unwrap();
+            assert_eq!(book7z.page_count(), 2);
+            assert_eq!(book7z.sections().len(), 2);
+            assert_eq!(book7z.read_page(0, &cancel).unwrap().dimensions, Some((60, 90)));
+        }
+    }
+
+    #[test]
+    fn rejects_unsafe_tar_and_7z_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = dir.path().join("pwned.png");
+        let img = png_bytes(40, 60);
+        let cancel = CancellationToken::new();
+
+        for (filename, entries) in [
+            (
+                "traversal.cbt",
+                build_tar_archive(&[("../pwned.png", TarTestKind::File(&img))]),
+            ),
+            (
+                "absolute.cbt",
+                build_tar_archive(&[(outside.to_str().unwrap(), TarTestKind::File(&img))]),
+            ),
+            (
+                "symlink.cbt",
+                build_tar_archive(&[("link.png", TarTestKind::Symlink("/etc/passwd"))]),
+            ),
+            (
+                "hardlink.cbt",
+                build_tar_archive(&[("hlink.png", TarTestKind::Hardlink("../pwned.png"))]),
+            ),
+        ] {
+            let p = dir.path().join(filename);
+            std::fs::write(&p, entries).unwrap();
+            assert!(
+                matches!(MangaBook::open(&p, &cancel), Err(MangaError::Archive(_))),
+                "{filename} must be rejected"
+            );
+            assert!(!outside.exists(), "{filename} wrote outside archive dir");
+        }
+
+        let p = dir.path().join("corrupt.cb7");
+        std::fs::write(&p, b"7z\xBC\xAF\x27\x1Cnot-a-valid-7z").unwrap();
+        assert!(
+            matches!(MangaBook::open(&p, &cancel), Err(MangaError::Archive(_))),
+            "corrupt .cb7 must fail cleanly"
+        );
+
+        let safe_slt = "\
+----------
+Path = ch1
+Folder = +
+
+Path = ch1/001.png
+Size = 1024
+Folder = -
+Attributes = A -rw-r--r--
+";
+        assert_eq!(validate_7z_slt_listing(safe_slt).unwrap(), 1);
+
+        for bad_slt in [
+            "----------\nPath = ../evil.png\nSize = 10\n",
+            "----------\nPath = /etc/passwd.png\nSize = 10\n",
+            "----------\nPath = sym.png\nSymbolic Link = /etc/passwd\nSize = 10\n",
+            "----------\nPath = hard.png\nHard Link = ../a\nSize = 10\n",
+            "----------\nPath = link.png\nAttributes = L _ lrwxrwxrwx\nSize = 10\n",
+        ] {
+            assert!(
+                matches!(
+                    validate_7z_slt_listing(bad_slt),
+                    Err(MangaError::Archive(_))
+                ),
+                "malicious -slt listing must be rejected:\n{bad_slt}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cancels_external_command_and_terminates_child() {
+        let cancel = CancellationToken::new();
+        let bg = cancel.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(60));
+            bg.cancel();
+        });
+        let started = std::time::Instant::now();
+        let res = run_cancellable_command("/bin/sleep", &[OsString::from("30")], &cancel);
+        assert!(matches!(res, Err(CommandRunError::Cancelled)));
+        assert!(started.elapsed() < Duration::from_secs(3));
     }
 }

@@ -25,6 +25,7 @@ pub struct MangaSection {
 pub enum ArchiveFormat {
     Zip,
     Rar,
+    Tar,
     ExternalTar7z,
     ImageDir,
 }
@@ -59,7 +60,7 @@ pub fn detect_format(path: &Path) -> Result<ArchiveFormat, MangaError> {
             return Ok(ArchiveFormat::ExternalTar7z);
         }
         if head.len() >= 262 && &head[257..262] == b"ustar" {
-            return Ok(ArchiveFormat::ExternalTar7z);
+            return Ok(ArchiveFormat::Tar);
         }
     }
 
@@ -74,6 +75,34 @@ pub fn detect_format(path: &Path) -> Result<ArchiveFormat, MangaError> {
         "7z" | "cb7" | "tar" | "cbt" => Ok(ArchiveFormat::ExternalTar7z),
         other => Err(MangaError::UnsupportedFormat(other.to_owned())),
     }
+}
+
+/// Rejects NUL bytes, absolute/UNC paths, Windows drive prefixes, and `..`
+/// traversal components before normalizing separators and relative prefixes.
+pub fn validate_safe_archive_path(raw: &str) -> Result<String, MangaError> {
+    if raw.contains('\0') {
+        return Err(MangaError::Archive(
+            "Archive entry path contains NUL byte".to_owned(),
+        ));
+    }
+    let slash = raw.replace('\\', "/");
+    if slash.starts_with('/') {
+        return Err(MangaError::Archive(format!(
+            "Archive entry uses an absolute path: {raw}"
+        )));
+    }
+    let bytes = slash.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return Err(MangaError::Archive(format!(
+            "Archive entry uses a drive-prefixed path: {raw}"
+        )));
+    }
+    if slash.split('/').any(|seg| seg == "..") {
+        return Err(MangaError::Archive(format!(
+            "Archive entry attempts path traversal: {raw}"
+        )));
+    }
+    Ok(normalize_archive_path(&slash))
 }
 
 /// Normalizes archive-internal path separators (`\` → `/`) and trims leading `./`
@@ -453,9 +482,31 @@ mod tests {
         tar_header[257..262].copy_from_slice(b"ustar");
         let fake_tar = dir.path().join("renamed.cbz");
         std::fs::write(&fake_tar, tar_header).unwrap();
+        assert_eq!(detect_format(&fake_tar).unwrap(), ArchiveFormat::Tar);
+    }
+
+    #[test]
+    fn validate_safe_archive_path_rejects_traversal_and_absolute_paths() {
+        for bad in [
+            "../a.png",
+            "a/../../b.png",
+            "/etc/passwd",
+            r"\\server\a.png",
+            r"C:\evil.png",
+            "a\0b.png",
+        ] {
+            assert!(
+                validate_safe_archive_path(bad).is_err(),
+                "{bad:?} must be rejected"
+            );
+        }
         assert_eq!(
-            detect_format(&fake_tar).unwrap(),
-            ArchiveFormat::ExternalTar7z
+            validate_safe_archive_path("./ch1/001.png").unwrap(),
+            "ch1/001.png"
+        );
+        assert_eq!(
+            validate_safe_archive_path(r"ch1\001.png").unwrap(),
+            "ch1/001.png"
         );
     }
 
