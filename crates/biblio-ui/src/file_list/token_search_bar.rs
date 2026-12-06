@@ -13,7 +13,7 @@ use super::{Callback, Reader};
 use crate::{
     model::{
         filters::{Condition, describe_condition},
-        search_tokens::SearchSuggestion,
+        search_tokens::{SearchSuggestion, SuggestionPage},
         token_search::{SearchEffect, SearchInputs, SearchKey, TokenSearch},
     },
     ui::{BtnSize, Icon, Variant, btn, icon_sized, token},
@@ -25,6 +25,10 @@ use std::{collections::HashMap, rc::Rc, time::Duration};
 
 /// How long typing must pause before the text commits.
 const DEBOUNCE: Duration = Duration::from_millis(300);
+
+const SUGGESTION_ROW_HEIGHT: f32 = 32.0;
+const SUGGESTION_LIST_PAD: f32 = 4.0;
+const SUGGESTION_LIST_MAX_HEIGHT: f32 = 240.0;
 
 /// What the bar reads and reports. The conditions are the ones the filter
 /// popover edits; the bar adds and removes chips through
@@ -51,6 +55,8 @@ struct Bar {
     props: Stored<TokenSearchBarProps>,
     field: ElementRef,
     composing: Signal<bool>,
+    reveal: Signal<Option<(u64, usize)>>,
+    reveal_seq: Stored<u64>,
 }
 
 impl Bar {
@@ -73,6 +79,9 @@ impl Bar {
             },
         );
         batch(|| {
+            if !state.open || state.highlight.is_none() {
+                self.reveal.set(None);
+            }
             self.state.set(state);
             for effect in effects {
                 match effect {
@@ -90,11 +99,22 @@ impl Bar {
             return false;
         }
         let mut taken = false;
+        let mut reveal = None;
         self.act(|state, inputs| {
             let effects = state.key(key, inputs);
             taken = effects.is_some();
+            if taken && matches!(key, SearchKey::ArrowDown | SearchKey::ArrowUp) {
+                reveal = state.highlight;
+            }
             effects.unwrap_or_default()
         });
+        if let Some(index) = reveal {
+            let seq = self.reveal_seq.with(|n| {
+                *n += 1;
+                *n
+            });
+            self.reveal.set(Some((seq, index)));
+        }
         taken
     }
 
@@ -104,15 +124,33 @@ impl Bar {
         self.field.focus();
     }
 
-    /// The suggestion rows (tracked).
-    fn rows(self) -> Vec<SearchSuggestion> {
+    /// Appends the next page of suggestions when more remain.
+    fn load_more(self) {
+        let props = self.props.get();
+        let text = self.text.get_untracked();
+        let conditions = untracked(|| (props.conditions)());
+        let tags = untracked(|| (props.tags)());
+        let authors = untracked(|| (props.authors)());
+        let mut state = self.state.get_untracked();
+        if state.load_more(SearchInputs {
+            text: &text,
+            conditions: &conditions,
+            tags: &tags,
+            authors: &authors,
+        }) {
+            self.state.set(state);
+        }
+    }
+
+    /// The current suggestion page (tracked).
+    fn suggestion_page(self) -> SuggestionPage {
         let props = self.props.get();
         let conditions = (props.conditions)();
         let tags = (props.tags)();
         let authors = (props.authors)();
         self.text.with(|text| {
             self.state.with(|state| {
-                state.suggestions(SearchInputs {
+                state.suggestion_page(SearchInputs {
                     text,
                     conditions: &conditions,
                     tags: &tags,
@@ -131,24 +169,30 @@ pub fn token_search_bar(props: TokenSearchBarProps) -> View {
         props: stored(props.clone()),
         field: element_ref(),
         composing: signal(false),
+        reveal: signal(None),
+        reveal_seq: stored(0),
     };
     follow_debounce(props.text, props.on_commit.clone());
 
     let anchor = element_ref();
     let width = signal(None::<Points>);
     let focused = signal(false);
-    let rows = computed(move || bar.rows());
+    let page = computed(move || bar.suggestion_page());
     let highlighted = computed(move || {
-        let len = rows.with(Vec::len);
+        let len = page.with(|p| p.rows.len());
         bar.state.with(|s| s.highlighted(len))
     });
-    bind_keys(bar, focused, rows);
+    bind_keys(bar, focused, page);
     on_key("mod+k", move |_| {
         let settings_open =
             use_context::<crate::store::AppState>().is_some_and(|s| s.settings_open.get_untracked());
         let reader_open =
             use_context::<crate::reader::ReaderNav>().is_some_and(|r| r.is_open());
         if !settings_open && !reader_open {
+            batch(|| {
+                bar.reveal.set(None);
+                bar.state.update(TokenSearch::focus);
+            });
             bar.field.focus();
         }
     });
@@ -185,6 +229,7 @@ pub fn token_search_bar(props: TokenSearchBarProps) -> View {
         .w_full()
         .child(
             view()
+                .test_id("token-search-bar")
                 .element_ref(&anchor)
                 .on_layout(move |frame: &Bounds<Points>| width.set(Some(frame.size.width)))
                 .flex_row()
@@ -194,7 +239,7 @@ pub fn token_search_bar(props: TokenSearchBarProps) -> View {
                 .min_h(px(36.0))
                 .w_full()
                 .px_2p5()
-                .py_1()
+                .py(px(5.0))
                 .rounded_lg()
                 .border_1()
                 .border_color(move || {
@@ -227,7 +272,7 @@ pub fn token_search_bar(props: TokenSearchBarProps) -> View {
                         .element_ref(&bar.field)
                         .flex_1()
                         .min_w(px(128.0))
-                        .py_1()
+                        .h_6()
                         .text_size(px(13.0))
                         .text_color(move || theme().foreground)
                         .placeholder_color(|| color(theme().muted_foreground.opacity(0.8)))
@@ -241,7 +286,7 @@ pub fn token_search_bar(props: TokenSearchBarProps) -> View {
                         .role(AccessibilityRole::Combobox)
                         .label("Search files and filters")
                         .accessibility_state(move || AccessibilityState {
-                            expanded: Some(rows.with(|r| !r.is_empty())),
+                            expanded: Some(page.with(|p| !p.rows.is_empty())),
                             has_popup: true,
                             ..AccessibilityState::default()
                         })
@@ -253,13 +298,17 @@ pub fn token_search_bar(props: TokenSearchBarProps) -> View {
                         .on_change(move |next: &str| {
                             let next = next.to_owned();
                             batch(|| {
+                                bar.reveal.set(None);
                                 bar.text.set(next.clone());
                                 bar.state.update(|s| s.text_changed(&next));
                             });
                         })
                         .on_focus(move || {
                             focused.set(true);
-                            bar.state.update(TokenSearch::focus);
+                            batch(|| {
+                                bar.reveal.set(None);
+                                bar.state.update(TokenSearch::focus);
+                            });
                         })
                         .on_blur(move || focused.set(false))
                         .on_composition_change(move |c: &Composition| {
@@ -278,19 +327,22 @@ pub fn token_search_bar(props: TokenSearchBarProps) -> View {
                 .child(
                     when(shows_clear, move || {
                         btn(Variant::Ghost, BtnSize::Icon)
-                            .size_7()
+                            .size_6()
+                            .rounded_md()
                             .flex_shrink_0()
                             .accessibility_label("Clear search")
                             .on_press(move || {
                                 bar.act(|state, _| state.clear());
                                 bar.field.focus();
                             })
-                            .child(icon_sized(Icon::X, 16.0))
+                            .child(icon_sized(Icon::X, 14.0))
                     })
                     .otherwise(|| {
                         view()
+                            .h(px(22.0))
+                            .items_center()
+                            .justify_center()
                             .px(px(6.0))
-                            .py(px(2.0))
                             .flex_shrink_0()
                             .rounded_md()
                             .border_1()
@@ -305,7 +357,7 @@ pub fn token_search_bar(props: TokenSearchBarProps) -> View {
                 ),
         )
         .child(when(
-            move || rows.with(|r| !r.is_empty()),
+            move || page.with(|p| !p.rows.is_empty()),
             move || {
                 overlay()
                     .anchor(&anchor)
@@ -313,9 +365,12 @@ pub fn token_search_bar(props: TokenSearchBarProps) -> View {
                     .align(Align::Start)
                     .offset(px(4.0))
                     .on_press_outside(move |_: &Point<Points>| {
-                        bar.state.update(TokenSearch::press_outside)
+                        batch(|| {
+                            bar.reveal.set(None);
+                            bar.state.update(TokenSearch::press_outside);
+                        });
                     })
-                    .child(list(bar, rows, highlighted, width))
+                    .child(list(bar, page, highlighted, width))
             },
         ))
 }
@@ -340,16 +395,17 @@ fn follow_debounce(text: Signal<String>, on_commit: Callback<String>) {
 /// The arrows, Escape and Tab while the box has the keyboard. Return and
 /// Backspace come through the input itself. Tab is bound only while it
 /// accepts a row, so otherwise it moves the focus on.
-fn bind_keys(bar: Bar, focused: Signal<bool>, rows: Memo<Vec<SearchSuggestion>>) {
+fn bind_keys(bar: Bar, focused: Signal<bool>, page: Memo<SuggestionPage>) {
     effect(move || {
         if !focused.get() {
             return;
         }
-        let has_rows = rows.with(|r| !r.is_empty());
+        let len = page.with(|p| p.rows.len());
+        let has_rows = len > 0;
         let (open, pending) = bar.state.with(|s| (s.open, s.pending_field.is_some()));
         let tab = bar
             .state
-            .with(|s| s.open && s.highlight_chosen && s.highlighted(rows.with(Vec::len)).is_some());
+            .with(|s| s.open && s.highlight_chosen && s.highlighted(len).is_some());
         let options = || KeyOptions {
             when: When::Always,
             repeat: true,
@@ -435,18 +491,57 @@ fn pending_chip(bar: Bar) -> View {
         )
 }
 
+fn suggestion_key(index: usize, row: &SearchSuggestion) -> String {
+    match row {
+        SearchSuggestion::Field(f) => format!("{index}:field:{}", f.field.as_str()),
+        SearchSuggestion::Value(v) => format!(
+            "{index}:value:{}:{}:{}:{}",
+            v.field.as_str(),
+            v.condition.tag_id.unwrap_or_default(),
+            v.condition.author_id.unwrap_or_default(),
+            v.label
+        ),
+    }
+}
+
 /// The suggestion list, as wide as the bar.
 fn list(
     bar: Bar,
-    rows: Memo<Vec<SearchSuggestion>>,
+    page: Memo<SuggestionPage>,
     highlighted: Memo<Option<usize>>,
     width: Signal<Option<Points>>,
 ) -> View {
+    let list_ref = element_ref();
+    let pending_field = computed(move || bar.state.with(|s| s.pending_field));
+    let first_scroll_reset = stored(true);
+    effect(move || {
+        bar.text.with(|_| ());
+        pending_field.with(|_| ());
+        if first_scroll_reset.replace(false) {
+            return;
+        }
+        untracked(|| list_ref.scroll_to_offset(px(0.0), false));
+    });
+    effect(move || {
+        let Some((seq, index)) = bar.reveal.get() else {
+            return;
+        };
+        spawn(async move {
+            next_frame().await;
+            if bar.reveal.get_untracked() == Some((seq, index))
+                && bar
+                    .state
+                    .with_untracked(|s| s.open && s.highlight == Some(index))
+            {
+                list_ref.scroll_to_index(index as u32, Percentage(0.5), px(0.0), false);
+            }
+        });
+    });
+
     view()
         .test_id("token-search-list")
         .role(AccessibilityRole::List)
         .w(move || width.get().map_or(px(320.0), |w| w))
-        .max_h(px(280.0))
         .rounded_xl()
         .border_1()
         .border_color(move || theme().border)
@@ -455,55 +550,103 @@ fn list(
         .shadow_lg()
         .overflow_hidden()
         .child(
-            scroll()
-                .flex_shrink(1.0)
-                .min_h(px(0.0))
-                .max_h(px(240.0))
-                .child(view().p_1().child(each(
-                    move || rows.get().into_iter().enumerate().collect::<Vec<_>>(),
-                    |(index, row): &(usize, SearchSuggestion)| format!("{index}:{}", row.label()),
-                    move |row, _| {
-                        let (index, suggestion) = row.get_untracked();
-                        let selected = move || highlighted.get() == Some(index);
-                        let hint = suggestion.hint();
-                        let label: SharedString = suggestion.label().to_owned().into();
-                        button()
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .w_full()
-                            .px(px(10.0))
-                            .py_1p5()
-                            .rounded_lg()
-                            .transition_colors()
-                            .duration(120.0)
-                            .ease_out()
-                            .style_when(selected, |s| {
-                                s.bg(move || theme().secondary)
-                                    .text_color(move || theme().foreground)
+            virtual_list(
+                move || page.with(|p| p.rows.len()),
+                move |at: Position| {
+                    let item = computed(move || page.with(|p| p.rows.get(at.index()).cloned()));
+                    let selected = move || highlighted.get() == Some(at.index());
+                    button()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .w_full()
+                        .h(px(SUGGESTION_ROW_HEIGHT))
+                        .px(px(10.0))
+                        .rounded_lg()
+                        .transition_colors()
+                        .duration(120.0)
+                        .ease_out()
+                        .text_color(move || theme().popover_foreground)
+                        .style_when(selected, |s| {
+                            s.bg(move || theme().secondary)
+                                .text_color(move || theme().foreground)
+                        })
+                        .hover(|s| s.bg(move || theme().secondary.opacity(0.7)))
+                        .accessibility_label(move || -> Option<SharedString> {
+                            item.with(|s| {
+                                s.as_ref()
+                                    .map(|s| SharedString::from(s.label().to_owned()))
                             })
-                            .hover(|s| s.bg(move || theme().secondary.opacity(0.7)))
-                            .accessibility_label(label.clone())
-                            .selected(selected)
-                            .on_mouse_enter(move |_: &MouseEvent| {
-                                bar.state.update(|s| s.hover(index))
+                        })
+                        .selected(selected)
+                        .on_mouse_enter(move |_: &MouseEvent| {
+                            if bar.reveal.with_untracked(Option::is_some) {
+                                bar.reveal.set(None);
+                            }
+                            bar.state.update(|s| s.hover(untracked(|| at.index())));
+                        })
+                        .on_press(move || {
+                            if let Some(suggestion) = item.get_untracked() {
+                                bar.choose(suggestion);
+                            }
+                        })
+                        .child(
+                            text(move || {
+                                item.with(|s| {
+                                    s.as_ref()
+                                        .map(|s| s.label().to_owned())
+                                        .unwrap_or_default()
+                                })
                             })
-                            .on_press(move || bar.choose(suggestion.clone()))
-                            .child(
-                                text(label)
-                                    .text_sm()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .number_of_lines(1u32),
-                            )
-                            .child(hint.map(|hint| {
-                                crate::ui::mono(hint)
-                                    .ml_2()
-                                    .flex_shrink_0()
-                                    .text_size(px(11.0))
-                                    .text_color(move || theme().muted_foreground)
-                            }))
-                    },
-                ))),
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .text_sm()
+                            .font_weight(FontWeight::MEDIUM)
+                            .number_of_lines(1u32),
+                        )
+                        .child(
+                            crate::ui::mono(move || {
+                                SharedString::from(
+                                    item.with(|s| {
+                                        s.as_ref().and_then(SearchSuggestion::hint).unwrap_or("")
+                                    }),
+                                )
+                            })
+                            .ml_2()
+                            .flex_shrink_0()
+                            .text_size(px(11.0))
+                            .text_color(move || theme().muted_foreground)
+                            .style_when(
+                                move || {
+                                    item.with(|s| {
+                                        s.as_ref().and_then(SearchSuggestion::hint).is_none()
+                                    })
+                                },
+                                |s| s.hidden(),
+                            ),
+                        )
+                },
+            )
+            .element_ref(&list_ref)
+            .test_id("token-search-scroll")
+            .keys(move || {
+                page.with(|p| {
+                    p.rows
+                        .iter()
+                        .enumerate()
+                        .map(|(index, row)| suggestion_key(index, row))
+                        .collect::<Vec<_>>()
+                })
+            })
+            .estimated_item_size(px(SUGGESTION_ROW_HEIGHT))
+            .content_padding(px(SUGGESTION_LIST_PAD))
+            .on_load_more(move || bar.load_more())
+            .w_full()
+            .h(move || {
+                px((page.with(|p| p.rows.len()) as f32 * SUGGESTION_ROW_HEIGHT
+                    + SUGGESTION_LIST_PAD * 2.0)
+                    .min(SUGGESTION_LIST_MAX_HEIGHT))
+            }),
         )
         .child(
             view()

@@ -144,29 +144,84 @@ const CONCRETE_FIELDS: [Field; 6] = [
     Field::StorageKind,
 ];
 
+/// How many matching values per concrete field appear ahead of field
+/// drill-in rows in free-text mode, keeping field rows visible when many
+/// tags or authors match a keyword.
+const MIXED_FIELD_HEAD: usize = 8;
+
+/// Default row cap for [`suggest_search_list`].
+const MIXED_DEFAULT_LIMIT: usize = 12;
+
+/// A page of autocomplete suggestions and whether more matches remain.
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct SuggestionPage {
+    pub rows: Vec<SearchSuggestion>,
+    pub has_more: bool,
+}
+
 /// `suggestSearchList`: the free-text autocomplete. Concrete values (a tag,
 /// an author, Favorited, …) come first so Arrow+Enter applies a finished
 /// filter; field rows are the drill-in when the query only matches a
 /// keyword. At most 12 rows.
 pub fn suggest_search_list(query: &str, tags: &[Tag], authors: &[Author]) -> Vec<SearchSuggestion> {
-    let concrete: Vec<SearchSuggestion> = if normalize(query).is_empty() {
-        Vec::new()
-    } else {
-        CONCRETE_FIELDS
-            .iter()
-            .flat_map(|&field| suggest_field_values(field, query, tags, authors))
-            .map(SearchSuggestion::Value)
-            .collect()
-    };
-    concrete
-        .into_iter()
-        .chain(
+    suggest_search_list_page(query, tags, authors, MIXED_DEFAULT_LIMIT).rows
+}
+
+/// Paginated free-text autocomplete: surfaces up to [`MIXED_FIELD_HEAD`]
+/// concrete hits per field ahead of matching field drill-in rows, followed
+/// by any remaining concrete matches.
+pub fn suggest_search_list_page(
+    query: &str,
+    tags: &[Tag],
+    authors: &[Author],
+    limit: usize,
+) -> SuggestionPage {
+    if normalize(query).is_empty() {
+        let (rows, has_more) = slice_iter(
             suggest_fields(query)
                 .into_iter()
                 .map(SearchSuggestion::Field),
-        )
-        .take(12)
-        .collect()
+            0,
+            Some(limit),
+        );
+        return SuggestionPage { rows, has_more };
+    }
+
+    let cap = limit.saturating_add(1);
+    let mut rows = Vec::new();
+
+    for &field in &CONCRETE_FIELDS {
+        if rows.len() >= cap {
+            break;
+        }
+        let take = MIXED_FIELD_HEAD.min(cap - rows.len());
+        let (head, _) = field_values_slice(field, query, tags, authors, 0, Some(take));
+        rows.extend(head.into_iter().map(SearchSuggestion::Value));
+    }
+
+    if rows.len() < cap {
+        let remaining = cap - rows.len();
+        rows.extend(
+            suggest_fields(query)
+                .into_iter()
+                .map(SearchSuggestion::Field)
+                .take(remaining),
+        );
+    }
+
+    for &field in &CONCRETE_FIELDS {
+        if rows.len() >= cap {
+            break;
+        }
+        let remaining = cap - rows.len();
+        let (tail, _) =
+            field_values_slice(field, query, tags, authors, MIXED_FIELD_HEAD, Some(remaining));
+        rows.extend(tail.into_iter().map(SearchSuggestion::Value));
+    }
+
+    let has_more = rows.len() > limit;
+    rows.truncate(limit);
+    SuggestionPage { rows, has_more }
 }
 
 /// `matchFieldKeyword`: the field whose alias or label is exactly `query`.
@@ -188,6 +243,116 @@ fn value(field: Field, label: impl Into<String>, condition: Condition) -> ValueS
     }
 }
 
+/// Slices `iter` starting at `offset`, returning at most `limit` items and
+/// whether any additional items exist beyond `limit`.
+fn slice_iter<T>(
+    iter: impl Iterator<Item = T>,
+    offset: usize,
+    limit: Option<usize>,
+) -> (Vec<T>, bool) {
+    let skipped = iter.skip(offset);
+    match limit {
+        Some(max) => {
+            let mut items: Vec<T> = skipped.take(max.saturating_add(1)).collect();
+            let has_more = items.len() > max;
+            items.truncate(max);
+            (items, has_more)
+        }
+        None => (skipped.collect(), false),
+    }
+}
+
+fn field_values_slice(
+    field: Field,
+    query: &str,
+    tags: &[Tag],
+    authors: &[Author],
+    offset: usize,
+    limit: Option<usize>,
+) -> (Vec<ValueSuggestion>, bool) {
+    let q = normalize(query);
+    let hit = |label: &str| q.is_empty() || label.to_lowercase().contains(q.as_str());
+    match field {
+        Field::Authors => slice_iter(
+            authors.iter().filter(|a| hit(&a.name)).map(|a| {
+                let condition = Condition {
+                    author_id: Some(a.id),
+                    ..Condition::bare("", Field::Authors, Op::Includes)
+                };
+                value(field, a.name.clone(), condition)
+            }),
+            offset,
+            limit,
+        ),
+        Field::Tags => slice_iter(
+            tags.iter().filter(|t| hit(&t.name)).map(|t| {
+                let condition = Condition {
+                    tag_id: Some(t.id),
+                    ..Condition::bare("", Field::Tags, Op::Includes)
+                };
+                value(field, t.name.clone(), condition)
+            }),
+            offset,
+            limit,
+        ),
+        Field::LocalCache => slice_iter(
+            [("Cached", Op::NotEmpty), ("Not cached", Op::Empty)]
+                .into_iter()
+                .filter(|(label, _)| hit(label))
+                .map(|(label, op)| value(field, label, Condition::bare("", field, op))),
+            offset,
+            limit,
+        ),
+        Field::FileStatus | Field::StorageKind => {
+            let options: &[(&str, &str)] = if field == Field::FileStatus {
+                &FILE_STATUS_OPTIONS
+            } else {
+                &STORAGE_KIND_OPTIONS
+            };
+            slice_iter(
+                options
+                    .iter()
+                    .filter(|(v, label)| hit(label) || v.contains(q.as_str()))
+                    .map(|(v, label)| {
+                        let condition = Condition {
+                            value: Some(ConditionValue::Text((*v).to_owned())),
+                            ..Condition::bare("", field, Op::Is)
+                        };
+                        value(field, *label, condition)
+                    }),
+                offset,
+                limit,
+            )
+        }
+        Field::Favorite => slice_iter(
+            FAVORITE_OPTIONS
+                .iter()
+                .filter(|(_, label)| hit(label))
+                .map(|(v, label)| {
+                    let condition = Condition {
+                        value: Some(ConditionValue::Bool(*v)),
+                        ..Condition::bare("", field, Op::Is)
+                    };
+                    value(field, *label, condition)
+                }),
+            offset,
+            limit,
+        ),
+        Field::Progress => slice_iter(
+            progress_contains_condition(query).into_iter().map(|condition| {
+                value(
+                    field,
+                    format!("Progress contains “{}”", query.trim()),
+                    condition,
+                )
+            }),
+            offset,
+            limit,
+        ),
+        Field::DisplayName | Field::Custom => (Vec::new(), false),
+    }
+}
+
 /// `suggestFieldValues`: the values of `field` that `query` matches (all of
 /// them for an empty query, except progress, which needs text).
 pub fn suggest_field_values(
@@ -196,76 +361,22 @@ pub fn suggest_field_values(
     tags: &[Tag],
     authors: &[Author],
 ) -> Vec<ValueSuggestion> {
-    let q = normalize(query);
-    let hit = |label: &str| q.is_empty() || label.to_lowercase().contains(q.as_str());
-    match field {
-        Field::Authors => authors
-            .iter()
-            .filter(|a| hit(&a.name))
-            .take(8)
-            .map(|a| {
-                let condition = Condition {
-                    author_id: Some(a.id),
-                    ..Condition::bare("", Field::Authors, Op::Includes)
-                };
-                value(field, a.name.clone(), condition)
-            })
-            .collect(),
-        Field::Tags => tags
-            .iter()
-            .filter(|t| hit(&t.name))
-            .take(8)
-            .map(|t| {
-                let condition = Condition {
-                    tag_id: Some(t.id),
-                    ..Condition::bare("", Field::Tags, Op::Includes)
-                };
-                value(field, t.name.clone(), condition)
-            })
-            .collect(),
-        Field::LocalCache => [("Cached", Op::NotEmpty), ("Not cached", Op::Empty)]
-            .into_iter()
-            .filter(|(label, _)| hit(label))
-            .map(|(label, op)| value(field, label, Condition::bare("", field, op)))
-            .collect(),
-        Field::FileStatus | Field::StorageKind => {
-            let options: &[(&str, &str)] = if field == Field::FileStatus {
-                &FILE_STATUS_OPTIONS
-            } else {
-                &STORAGE_KIND_OPTIONS
-            };
-            options
-                .iter()
-                .filter(|(v, label)| hit(label) || v.contains(q.as_str()))
-                .map(|(v, label)| {
-                    let condition = Condition {
-                        value: Some(ConditionValue::Text((*v).to_owned())),
-                        ..Condition::bare("", field, Op::Is)
-                    };
-                    value(field, *label, condition)
-                })
-                .collect()
-        }
-        Field::Favorite => FAVORITE_OPTIONS
-            .iter()
-            .filter(|(_, label)| hit(label))
-            .map(|(v, label)| {
-                let condition = Condition {
-                    value: Some(ConditionValue::Bool(*v)),
-                    ..Condition::bare("", field, Op::Is)
-                };
-                value(field, *label, condition)
-            })
-            .collect(),
-        Field::Progress => match progress_contains_condition(query) {
-            Some(condition) => vec![value(
-                field,
-                format!("Progress contains “{}”", query.trim()),
-                condition,
-            )],
-            None => Vec::new(),
-        },
-        Field::DisplayName | Field::Custom => Vec::new(),
+    field_values_slice(field, query, tags, authors, 0, None).0
+}
+
+/// Paginated `suggestFieldValues`: up to `limit` matching values of `field`,
+/// with `has_more` indicating whether additional matches exist.
+pub fn suggest_field_values_page(
+    field: Field,
+    query: &str,
+    tags: &[Tag],
+    authors: &[Author],
+    limit: usize,
+) -> SuggestionPage {
+    let (values, has_more) = field_values_slice(field, query, tags, authors, 0, Some(limit));
+    SuggestionPage {
+        rows: values.into_iter().map(SearchSuggestion::Value).collect(),
+        has_more,
     }
 }
 
@@ -405,5 +516,83 @@ mod tests {
         );
         assert!(is_search_field(Field::Progress));
         assert!(!is_search_field(Field::DisplayName));
+    }
+
+    fn many_tags(count: usize) -> Vec<Tag> {
+        (1..=count)
+            .map(|n| Tag {
+                id: n as i64,
+                name: format!("Tag {n:03}"),
+                color: None,
+                created_at: "2026-01-01T00:00:00Z".into(),
+            })
+            .collect()
+    }
+
+    fn many_authors(count: usize) -> Vec<Author> {
+        (1..=count)
+            .map(|n| Author {
+                id: n as i64,
+                name: format!("Author {n:03}"),
+                created_at: "2026-01-01T00:00:00Z".into(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn suggest_field_values_returns_all_matching_tags_and_authors() {
+        let tags = many_tags(25);
+        let authors = many_authors(25);
+
+        let tag_hits = suggest_field_values(Field::Tags, "", &tags, &authors);
+        assert_eq!(tag_hits.len(), 25);
+        assert_eq!(tag_hits[24].label, "Tag 025");
+
+        let author_hits = suggest_field_values(Field::Authors, "", &tags, &authors);
+        assert_eq!(author_hits.len(), 25);
+        assert_eq!(author_hits[24].label, "Author 025");
+    }
+
+    #[test]
+    fn suggest_field_values_page_paginates_and_tracks_has_more() {
+        let tags = many_tags(25);
+
+        let first = suggest_field_values_page(Field::Tags, "", &tags, &[], 10);
+        assert_eq!(first.rows.len(), 10);
+        assert!(first.has_more);
+        assert_eq!(first.rows[0].label(), "Tag 001");
+        assert_eq!(first.rows[9].label(), "Tag 010");
+
+        let exact = suggest_field_values_page(Field::Tags, "", &tags, &[], 25);
+        assert_eq!(exact.rows.len(), 25);
+        assert!(!exact.has_more);
+
+        let over = suggest_field_values_page(Field::Tags, "", &tags, &[], 50);
+        assert_eq!(over.rows.len(), 25);
+        assert!(!over.has_more);
+    }
+
+    #[test]
+    fn suggest_search_list_page_keeps_field_row_ahead_of_tail_tags() {
+        let tags = many_tags(15);
+
+        let page1 = suggest_search_list_page("tag", &tags, &[], 10);
+        assert_eq!(page1.rows.len(), 10);
+        assert!(page1.has_more);
+        assert!(
+            page1.rows[..8]
+                .iter()
+                .all(|r| matches!(r, SearchSuggestion::Value(_)))
+        );
+        assert!(matches!(
+            &page1.rows[8],
+            SearchSuggestion::Field(f) if f.field == Field::Tags
+        ));
+        assert_eq!(page1.rows[9].label(), "Tag 009");
+
+        let page2 = suggest_search_list_page("tag", &tags, &[], 20);
+        assert!(!page2.has_more);
+        assert_eq!(page2.rows.len(), 16);
+        assert_eq!(page2.rows.last().unwrap().label(), "Tag 015");
     }
 }
