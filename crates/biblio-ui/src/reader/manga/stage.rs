@@ -209,26 +209,38 @@ fn vertical_view(session: MangaSession, vp_size: Signal<(f32, f32)>) -> AnyEleme
     let count = session.page_count();
 
     let seen_seq = stored(0_u64);
+    let jump_gen = stored(0_u64);
+    let suppress_sample = stored(true);
     effect(move || {
         let (target, seq) = session.vertical_jump.get();
         if seen_seq.with(|s| std::mem::replace(s, seq) != seq) || seq == 0 {
+            let my_gen = jump_gen.with(|g| {
+                *g += 1;
+                *g
+            });
+            suppress_sample.replace(true);
             if list_ref.node().is_some() {
                 list_ref.scroll_to_index(target as u32, Percentage(0.), px(0.), false);
-            } else {
-                spawn(async move {
+            }
+            spawn(async move {
+                if list_ref.node().is_none() {
                     next_frame().await;
                     if list_ref.node().is_some() {
                         list_ref.scroll_to_index(target as u32, Percentage(0.), px(0.), false);
                     }
-                });
-            }
+                }
+                next_frame().await;
+                if jump_gen.get() == my_gen {
+                    suppress_sample.replace(false);
+                }
+            });
         }
     });
 
     let sampling = stored(false);
     let dirty = stored(false);
     let sample_visible = move || {
-        if list_ref.node().is_none() {
+        if suppress_sample.get() || list_ref.node().is_none() {
             return;
         }
         dirty.replace(true);
