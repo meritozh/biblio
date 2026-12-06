@@ -1,13 +1,14 @@
 use super::http::{REQUEST_TIMEOUT, RETRY_BASE_DELAY, RequestError, oauth_api_base, retry_loop};
 use super::types::{BaiduError, BaiduErrorKind, OAuthTokenResponse};
 
-pub const DEFAULT_REDIRECT_URI: &str = "http://127.0.0.1:18923/callback";
+pub const DEFAULT_REDIRECT_URI: &str = "http://localhost:18923/callback";
+pub(crate) const LEGACY_IP_REDIRECT_URI: &str = "http://127.0.0.1:18923/callback";
 
-const OOB_AUTHORIZE_TEMPLATE: &str = "/oauth/2.0/authorize?response_type=token&redirect_uri=oob&scope=basic,netdisk&client_id=";
-
-/// Manual `oob` implicit-grant authorize URL (fallback when loopback callback
-/// is not used).
-pub fn build_authorize_url(app_key: &str) -> Result<String, BaiduError> {
+/// Manual `oob` authorize URL (no callback URL registration needed).
+/// Uses `response_type=code` when `use_code_flow` is true (SecretKey provided,
+/// enabling `refresh_token`), or `response_type=token` (AppKey-only Implicit
+/// Grant).
+pub fn build_oob_authorize_url(app_key: &str, use_code_flow: bool) -> Result<String, BaiduError> {
     let key = app_key.trim();
     if key.is_empty() {
         return Err(BaiduError::new(
@@ -15,11 +16,18 @@ pub fn build_authorize_url(app_key: &str) -> Result<String, BaiduError> {
             "AppKey is required",
         ));
     }
+    let response_type = if use_code_flow { "code" } else { "token" };
     let base = oauth_api_base();
     Ok(format!(
-        "{base}{OOB_AUTHORIZE_TEMPLATE}{}",
+        "{base}/oauth/2.0/authorize?response_type={response_type}&client_id={}&redirect_uri=oob&scope=basic,netdisk",
         urlencoding::encode(key)
     ))
+}
+
+/// Manual `oob` implicit-grant authorize URL (fallback when loopback callback
+/// is not used).
+pub fn build_authorize_url(app_key: &str) -> Result<String, BaiduError> {
+    build_oob_authorize_url(app_key, false)
 }
 
 /// Build an OAuth2 authorize URL targeting the local loopback callback server.
@@ -193,7 +201,7 @@ mod tests {
     fn builds_callback_urls_for_implicit_and_code_flows() {
         let url_tok = build_callback_authorize_url(
             "my-key",
-            "http://127.0.0.1:18923/callback",
+            "http://localhost:18923/callback",
             false,
             "st-1",
         )
@@ -201,17 +209,35 @@ mod tests {
         assert!(url_tok.contains("response_type=token"));
         assert!(url_tok.contains("client_id=my-key"));
         assert!(url_tok.contains("state=st-1"));
-        assert!(url_tok.contains("http%3A%2F%2F127.0.0.1%3A18923%2Fcallback"));
+        assert!(url_tok.contains("http%3A%2F%2Flocalhost%3A18923%2Fcallback"));
 
         let url_code = build_callback_authorize_url(
             "my-key",
-            "http://127.0.0.1:18923/callback",
+            "http://localhost:18923/callback",
             true,
             "st-2",
         )
         .unwrap();
         assert!(url_code.contains("response_type=code"));
         assert!(url_code.contains("state=st-2"));
+    }
+
+    #[test]
+    fn builds_oob_urls_for_implicit_and_code_flows() {
+        let oob_tok = build_oob_authorize_url("my-key", false).unwrap();
+        assert!(oob_tok.contains("response_type=token"));
+        assert!(oob_tok.contains("redirect_uri=oob"));
+        assert!(oob_tok.contains("client_id=my-key"));
+        assert!(oob_tok.contains("scope=basic,netdisk"));
+
+        let oob_code = build_oob_authorize_url("my-key", true).unwrap();
+        assert!(oob_code.contains("response_type=code"));
+        assert!(oob_code.contains("redirect_uri=oob"));
+        assert!(oob_code.contains("client_id=my-key"));
+        assert!(oob_code.contains("scope=basic,netdisk"));
+
+        assert_eq!(build_authorize_url("my-key").unwrap(), oob_tok);
+        assert!(build_oob_authorize_url("   ", true).is_err());
     }
 
     #[tokio::test]
@@ -224,10 +250,17 @@ mod tests {
                 let n = stream.read(&mut buf).await.unwrap_or(0);
                 let req = String::from_utf8_lossy(&buf[..n]);
                 let (status, body) = if req.contains("grant_type=authorization_code") {
-                    (
-                        "200 OK",
-                        r#"{"access_token":"at-1","refresh_token":"rt-1","expires_in":2592000}"#,
-                    )
+                    if req.contains("redirect_uri=oob") {
+                        (
+                            "200 OK",
+                            r#"{"access_token":"at-oob","refresh_token":"rt-oob","expires_in":2592000}"#,
+                        )
+                    } else {
+                        (
+                            "200 OK",
+                            r#"{"access_token":"at-1","refresh_token":"rt-1","expires_in":2592000}"#,
+                        )
+                    }
                 } else if req.contains("refresh_token=bad") {
                     (
                         "400 Bad Request",
@@ -252,13 +285,20 @@ mod tests {
             "ak",
             "sk",
             "code1",
-            "http://127.0.0.1:18923/callback",
+            "http://localhost:18923/callback",
             &base,
         )
         .await
         .unwrap();
         assert_eq!(tok.access_token.as_deref(), Some("at-1"));
         assert_eq!(tok.refresh_token.as_deref(), Some("rt-1"));
+
+        let tok_oob =
+            exchange_authorization_code_with_base("ak", "sk", "code1", "oob", &base)
+                .await
+                .unwrap();
+        assert_eq!(tok_oob.access_token.as_deref(), Some("at-oob"));
+        assert_eq!(tok_oob.refresh_token.as_deref(), Some("rt-oob"));
 
         let refreshed = refresh_access_token_with_base("ak", "sk", "rt-1", &base)
             .await

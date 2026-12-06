@@ -25,14 +25,15 @@ mod upload;
 pub use account::{UploadTierLimits, get_account_info, get_quota};
 pub use auth::{
     DEFAULT_REDIRECT_URI, build_authorize_url, build_callback_authorize_url,
-    exchange_authorization_code, refresh_access_token,
+    build_oob_authorize_url, exchange_authorization_code, refresh_access_token,
 };
+pub(crate) use auth::LEGACY_IP_REDIRECT_URI;
 #[cfg(test)]
 pub(crate) use auth::refresh_access_token_with_base;
 pub use delete::delete_files;
 pub use download::download_file_to;
 pub use http::{CancelSender, CancelToken, set_api_base_override};
-pub use oauth_callback::{BoundCallbackServer, CallbackOutcome};
+pub use oauth_callback::{BoundCallbackServer, CallbackOutcome, is_ip_callback_url};
 pub use types::{BaiduError, BaiduErrorKind, UploadResult};
 pub use upload::{UploadPhase, upload_file, upload_file_prehashed};
 

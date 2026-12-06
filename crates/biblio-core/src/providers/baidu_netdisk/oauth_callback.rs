@@ -83,9 +83,10 @@ struct BridgeTokenPayload {
 }
 
 impl BoundCallbackServer {
-    /// Validate `configured_redirect_uri` (must be `http://127.0.0.1:<port>/...`
-    /// or `http://localhost:<port>/...`) and bind the local TCP listener(s)
-    /// before the browser opens the authorize URL.
+    /// Validate `configured_redirect_uri` (must be `http://<loopback-host>:<port>/...`
+    /// such as `http://localhost:18923/callback`, rejecting IP hosts because Baidu
+    /// Pan does not allow IP hosts in OAuth callback URLs) and bind the local TCP
+    /// listener(s) before the browser opens the authorize URL.
     pub async fn bind(configured_redirect_uri: &str) -> Result<Self, BaiduError> {
         let raw = configured_redirect_uri.trim();
         let target = if raw.is_empty() {
@@ -95,27 +96,41 @@ impl BoundCallbackServer {
         };
         let (host, port, callback_path) = parse_loopback_redirect_uri(target)?;
 
-        let bind_host = match host.as_str() {
-            "localhost" | "127.0.0.1" => "127.0.0.1",
-            "[::1]" | "::1" => "::1",
-            _ => unreachable!("validated loopback host"),
-        };
+        if !is_builtin_loopback_host(&host) {
+            let addrs: Vec<_> = tokio::net::lookup_host((host.as_str(), port))
+                .await
+                .map_err(|e| {
+                    BaiduError::new(
+                        BaiduErrorKind::InvalidParam,
+                        format!(
+                            "Callback URL host '{host}' could not be resolved ({e}). Use localhost or a hostname mapped to 127.0.0.1."
+                        ),
+                    )
+                })?
+                .collect();
+            if addrs.is_empty() || addrs.iter().any(|addr| !addr.ip().is_loopback()) {
+                return Err(BaiduError::new(
+                    BaiduErrorKind::InvalidParam,
+                    format!(
+                        "Callback URL host '{host}' must resolve only to loopback (127.0.0.1 or ::1)."
+                    ),
+                ));
+            }
+        }
 
-        let primary = TcpListener::bind((bind_host, port)).await.map_err(|e| {
+        let primary = TcpListener::bind(("127.0.0.1", port)).await.map_err(|e| {
             BaiduError::new(
                 BaiduErrorKind::Other,
-                format!("Failed to bind OAuth callback server on {bind_host}:{port}: {e}"),
+                format!("Failed to bind OAuth callback server on 127.0.0.1:{port}: {e}"),
             )
         })?;
         let actual_port = primary.local_addr()?.port();
         let mut listeners = vec![primary];
 
-        // On macOS/Linux, browsers often resolve `localhost` to `[::1]` before
-        // `127.0.0.1`. Bind IPv6 loopback best-effort alongside IPv4 when `localhost`
-        // is configured so either stack succeeds.
-        if host == "localhost"
-            && let Ok(v6) = TcpListener::bind(("::1", actual_port)).await
-        {
+        // On macOS/Linux, browsers often resolve `localhost` (or loopback
+        // domains) to `[::1]` before `127.0.0.1`. Bind IPv6 loopback best-effort
+        // alongside IPv4 so either stack succeeds.
+        if let Ok(v6) = TcpListener::bind(("::1", actual_port)).await {
             listeners.push(v6);
         }
 
@@ -465,11 +480,79 @@ async fn read_http_request(stream: &mut TcpStream) -> Result<ParsedRequest, ()> 
     })
 }
 
+fn is_ip_host(host: &str) -> bool {
+    if host.starts_with('[') || host.ends_with(']') || host.contains(':') {
+        return true;
+    }
+    if host.parse::<std::net::IpAddr>().is_ok() {
+        return true;
+    }
+    let trimmed = host.trim_end_matches('.');
+    !trimmed.is_empty()
+        && trimmed.split('.').all(|label| {
+            !label.is_empty()
+                && (label.bytes().all(|b| b.is_ascii_digit())
+                    || label
+                        .strip_prefix("0x")
+                        .or_else(|| label.strip_prefix("0X"))
+                        .is_some_and(|hex| {
+                            !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit())
+                        }))
+        })
+}
+
+/// Return true if `raw` looks like a callback URL whose host is a literal IP
+/// address (e.g. `127.0.0.1` or `[::1]`), which Baidu Pan rejects.
+pub fn is_ip_callback_url(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    let rest = if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("http://") {
+        &trimmed[7..]
+    } else if trimmed.len() >= 8 && trimmed[..8].eq_ignore_ascii_case("https://") {
+        &trimmed[8..]
+    } else {
+        trimmed
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let authority = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+    let host = if authority.starts_with('[') || authority.matches(':').count() > 1 {
+        authority
+    } else {
+        authority.split(':').next().unwrap_or("")
+    };
+    let host_lower = host.to_ascii_lowercase();
+    !host_lower.is_empty() && is_ip_host(&host_lower)
+}
+
+fn is_valid_hostname(host: &str) -> bool {
+    !host.is_empty()
+        && host.len() <= 253
+        && host.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && label.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
+                && label.as_bytes().last().is_some_and(u8::is_ascii_alphanumeric)
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        })
+}
+
+fn is_builtin_loopback_host(host: &str) -> bool {
+    host == "localhost" || host.ends_with(".localhost")
+}
+
 fn parse_loopback_redirect_uri(raw: &str) -> Result<(String, u16, String), BaiduError> {
+    if raw.eq_ignore_ascii_case("oob") {
+        return Err(BaiduError::new(
+            BaiduErrorKind::InvalidParam,
+            "To use redirect_uri=oob (no callback URL), expand the Manual fallback (oob) section below.",
+        ));
+    }
+
     let rest = raw.strip_prefix("http://").ok_or_else(|| {
         BaiduError::new(
             BaiduErrorKind::InvalidParam,
-            "Callback URL must start with http:// (e.g. http://127.0.0.1:18923/callback)",
+            "Callback URL must start with http:// (e.g. http://localhost:18923/callback)",
         )
     })?;
 
@@ -484,30 +567,32 @@ fn parse_loopback_redirect_uri(raw: &str) -> Result<(String, u16, String), Baidu
         .unwrap_or("/")
         .to_string();
 
-    let (host, port_str) = if let Some(after_bracket) = authority.strip_prefix("[::1]") {
-        let port = after_bracket.strip_prefix(':').ok_or_else(|| {
-            BaiduError::new(
-                BaiduErrorKind::InvalidParam,
-                "Callback URL must include a port (e.g. http://127.0.0.1:18923/callback)",
-            )
-        })?;
-        ("[::1]".to_string(), port)
-    } else {
-        let (h, p) = authority.split_once(':').ok_or_else(|| {
-            BaiduError::new(
-                BaiduErrorKind::InvalidParam,
-                "Callback URL must include a port (e.g. http://127.0.0.1:18923/callback)",
-            )
-        })?;
-        (h.to_ascii_lowercase(), p)
-    };
-
-    if !matches!(host.as_str(), "127.0.0.1" | "localhost" | "[::1]") {
+    if authority.starts_with('[') || authority.matches(':').count() > 1 {
         return Err(BaiduError::new(
             BaiduErrorKind::InvalidParam,
-            "Callback URL host must be 127.0.0.1 or localhost",
+            "Baidu Pan does not support IP hosts in Callback URL (e.g. 127.0.0.1). Use http://localhost:18923/callback or a domain pointing to 127.0.0.1.",
         ));
     }
+
+    let (host_part, port_opt) = match authority.split_once(':') {
+        Some((h, p)) => (h, Some(p)),
+        None => (authority, None),
+    };
+    let host_lower = host_part.to_ascii_lowercase();
+
+    if !host_lower.is_empty() && is_ip_host(&host_lower) {
+        return Err(BaiduError::new(
+            BaiduErrorKind::InvalidParam,
+            "Baidu Pan does not support IP hosts in Callback URL (e.g. 127.0.0.1). Use http://localhost:18923/callback or a domain pointing to 127.0.0.1.",
+        ));
+    }
+
+    let port_str = port_opt.ok_or_else(|| {
+        BaiduError::new(
+            BaiduErrorKind::InvalidParam,
+            "Callback URL must include a port (e.g. http://localhost:18923/callback)",
+        )
+    })?;
 
     let port: u16 = port_str.parse().map_err(|_| {
         BaiduError::new(
@@ -516,7 +601,14 @@ fn parse_loopback_redirect_uri(raw: &str) -> Result<(String, u16, String), Baidu
         )
     })?;
 
-    Ok((host, port, path))
+    if !is_valid_hostname(&host_lower) {
+        return Err(BaiduError::new(
+            BaiduErrorKind::InvalidParam,
+            "Callback URL has an invalid host",
+        ));
+    }
+
+    Ok((host_lower, port, path))
 }
 
 fn escape_html(s: &str) -> String {
@@ -664,21 +756,71 @@ mod tests {
     #[test]
     fn validates_loopback_redirect_uris() {
         assert_eq!(
-            parse_loopback_redirect_uri("http://127.0.0.1:18923/callback").unwrap(),
-            ("127.0.0.1".into(), 18923, "/callback".into())
+            parse_loopback_redirect_uri("http://localhost:18923/callback").unwrap(),
+            ("localhost".into(), 18923, "/callback".into())
         );
         assert_eq!(
-            parse_loopback_redirect_uri("http://localhost:0/cb").unwrap(),
-            ("localhost".into(), 0, "/cb".into())
+            parse_loopback_redirect_uri("http://biblio.localhost:0/cb").unwrap(),
+            ("biblio.localhost".into(), 0, "/cb".into())
         );
-        assert!(parse_loopback_redirect_uri("https://127.0.0.1:18923/callback").is_err());
-        assert!(parse_loopback_redirect_uri("http://example.com:8080/callback").is_err());
-        assert!(parse_loopback_redirect_uri("http://127.0.0.1/callback").is_err());
+        assert_eq!(
+            parse_loopback_redirect_uri("http://dev.local:8080/callback").unwrap(),
+            ("dev.local".into(), 8080, "/callback".into())
+        );
+
+        assert!(parse_loopback_redirect_uri("http://127.0.0.1:18923/callback").is_err());
+        assert!(parse_loopback_redirect_uri("http://[::1]:18923/callback").is_err());
+        assert!(parse_loopback_redirect_uri("http://192.168.1.2:8080/callback").is_err());
+        assert!(parse_loopback_redirect_uri("http://127.1:18923/callback").is_err());
+        assert!(parse_loopback_redirect_uri("oob").is_err());
+        assert!(parse_loopback_redirect_uri("https://localhost:18923/callback").is_err());
+        assert!(parse_loopback_redirect_uri("http://localhost/callback").is_err());
+    }
+
+    #[test]
+    fn detects_ip_callback_urls() {
+        assert!(is_ip_callback_url("http://127.0.0.1:18923/callback"));
+        assert!(is_ip_callback_url("https://192.168.1.2/cb"));
+        assert!(is_ip_callback_url("http://[::1]:18923/callback"));
+        assert!(is_ip_callback_url("http://127.1:18923/callback"));
+        assert!(is_ip_callback_url("http://2130706433:18923/callback"));
+        assert!(is_ip_callback_url("http://0x7f000001:18923/callback"));
+        assert!(!is_ip_callback_url("http://localhost:18923/callback"));
+        assert!(!is_ip_callback_url("http://biblio.localhost:18923/callback"));
+        assert!(!is_ip_callback_url("http://dev.local:18923/callback"));
+        assert!(!is_ip_callback_url("oob"));
+        assert!(!is_ip_callback_url(""));
+    }
+
+    #[tokio::test]
+    async fn binds_loopback_hostnames_and_rejects_ip_or_unresolvable_hosts() {
+        let srv_localhost = BoundCallbackServer::bind("http://localhost:0/callback")
+            .await
+            .unwrap();
+        assert!(srv_localhost.redirect_uri.starts_with("http://localhost:"));
+
+        let srv_sub = BoundCallbackServer::bind("http://biblio.localhost:0/callback")
+            .await
+            .unwrap();
+        assert!(srv_sub.redirect_uri.starts_with("http://biblio.localhost:"));
+
+        let err_ip = BoundCallbackServer::bind("http://127.0.0.1:0/callback")
+            .await
+            .err()
+            .expect("127.0.0.1 must be rejected");
+        assert!(err_ip.message.contains("IP hosts"), "{}", err_ip.message);
+
+        let err_unresolvable =
+            BoundCallbackServer::bind("http://nonexistent.invalid:18923/callback")
+                .await
+                .err()
+                .expect("unresolvable domain must be rejected");
+        assert_eq!(err_unresolvable.kind, BaiduErrorKind::InvalidParam);
     }
 
     #[tokio::test]
     async fn handles_implicit_bridge_flow_with_state_check_and_favicon() {
-        let server = BoundCallbackServer::bind("http://127.0.0.1:0/callback")
+        let server = BoundCallbackServer::bind("http://localhost:0/callback")
             .await
             .unwrap();
         let redirect_uri = server.redirect_uri.clone();
@@ -754,7 +896,7 @@ mod tests {
 
     #[tokio::test]
     async fn handles_authorization_code_flow() {
-        let server = BoundCallbackServer::bind("http://127.0.0.1:0/callback")
+        let server = BoundCallbackServer::bind("http://localhost:0/callback")
             .await
             .unwrap();
         let redirect_uri = server.redirect_uri.clone();
@@ -796,7 +938,7 @@ mod tests {
 
     #[tokio::test]
     async fn handles_oauth_error_redirect_and_cancellation() {
-        let server = BoundCallbackServer::bind("http://127.0.0.1:0/callback")
+        let server = BoundCallbackServer::bind("http://localhost:0/callback")
             .await
             .unwrap();
         let redirect_uri = server.redirect_uri.clone();
@@ -820,7 +962,7 @@ mod tests {
         let err = srv_handle.await.unwrap().unwrap_err();
         assert!(err.is_auth_expired());
 
-        let server2 = BoundCallbackServer::bind("http://127.0.0.1:0/callback")
+        let server2 = BoundCallbackServer::bind("http://localhost:0/callback")
             .await
             .unwrap();
         let (tx, tok) = CancelSender::new();

@@ -412,7 +412,7 @@ fn signs_in_to_baidu_shows_the_recovery_key_and_signs_out() -> Result<(), String
     let mut app = open_settings(dir.path(), "Storage")?;
     app.wait_for("text:Remote Storage (Baidu Pan)")?;
 
-    app.press("role:button[Manual token fallback]")?;
+    app.press("role:button[Manual fallback (oob)]")?;
     app.wait_for("role:button[Open Authorization Page]")?;
     assert!(
         !app.screen()
@@ -525,7 +525,7 @@ fn signs_in_and_reauthenticates_via_oauth_callback() -> Result<(), String> {
 
     app.type_text("label:AppKey", "appkey-oauth-1")?;
     app.clear("label:Callback URL")?;
-    app.type_text("label:Callback URL", "http://127.0.0.1:0/callback")?;
+    app.type_text("label:Callback URL", "http://localhost:0/callback")?;
     app.press("role:button[Sign in with Baidu]")?;
 
     app.wait_until("oauth browser URL", Duration::from_secs(5), |screen| {
@@ -534,6 +534,9 @@ fn signs_in_and_reauthenticates_via_oauth_callback() -> Result<(), String> {
     let auth_url = app.screen().opened_urls()[0].clone();
     assert!(auth_url.contains("response_type=token"), "{auth_url}");
     assert!(auth_url.contains("appkey-oauth-1"), "{auth_url}");
+    let redirect_uri = query_param(&auth_url, "redirect_uri");
+    assert!(redirect_uri.contains("localhost"), "{redirect_uri}");
+    assert!(!redirect_uri.contains("127.0.0.1"), "{redirect_uri}");
 
     let (host_port, callback_path) = redirect_host_port(&auth_url);
     let state = query_param(&auth_url, "state");
@@ -585,7 +588,7 @@ fn signs_in_via_authorization_code_callback() -> Result<(), String> {
     app.type_text("label:AppKey", "appkey-code-1")?;
     app.type_text("label:SecretKey (optional)", "secret-code-1")?;
     app.clear("label:Callback URL")?;
-    app.type_text("label:Callback URL", "http://127.0.0.1:0/callback")?;
+    app.type_text("label:Callback URL", "http://localhost:0/callback")?;
     app.press("role:button[Sign in with Baidu]")?;
 
     app.wait_until("oauth code browser URL", Duration::from_secs(5), |screen| {
@@ -593,6 +596,9 @@ fn signs_in_via_authorization_code_callback() -> Result<(), String> {
     })?;
     let auth_url = app.screen().opened_urls()[0].clone();
     assert!(auth_url.contains("response_type=code"), "{auth_url}");
+    let redirect_uri = query_param(&auth_url, "redirect_uri");
+    assert!(redirect_uri.contains("localhost"), "{redirect_uri}");
+    assert!(!redirect_uri.contains("127.0.0.1"), "{redirect_uri}");
 
     let (host_port, callback_path) = redirect_host_port(&auth_url);
     let state = query_param(&auth_url, "state");
@@ -610,6 +616,70 @@ fn signs_in_via_authorization_code_callback() -> Result<(), String> {
     assert_eq!(config.refresh_token, "ref-code-1");
     assert_eq!(config.vip_type, Some(2));
     assert_eq!(config.account_name, "VaultUser");
+    Ok(())
+}
+
+#[test]
+fn rejects_ip_host_callback_url_with_warning_and_error() -> Result<(), String> {
+    install_fake_baidu();
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = open_settings(dir.path(), "Storage")?;
+    app.wait_for("text:Remote Storage (Baidu Pan)")?;
+
+    app.type_text("label:AppKey", "appkey-ip-test")?;
+    app.clear("label:Callback URL")?;
+    app.type_text("label:Callback URL", "http://127.0.0.1:18923/callback")?;
+    wait_shows(
+        &mut app,
+        "Baidu Pan does not support IP hosts in Callback URL — use localhost or a loopback domain",
+    )?;
+
+    app.press("role:button[Sign in with Baidu]")?;
+    wait_shows(
+        &mut app,
+        "Baidu Pan does not support IP hosts in Callback URL (e.g. 127.0.0.1). Use http://localhost:18923/callback or a domain pointing to 127.0.0.1.",
+    )?;
+    assert!(app.screen().opened_urls().is_empty());
+    Ok(())
+}
+
+#[test]
+fn signs_in_via_manual_oob_authorization_code() -> Result<(), String> {
+    install_fake_baidu();
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = open_settings(dir.path(), "Storage")?;
+    app.wait_for("text:Remote Storage (Baidu Pan)")?;
+
+    app.type_text("label:AppKey", "appkey-oob-1")?;
+    app.type_text("label:SecretKey (optional)", "secret-oob-1")?;
+    app.press("role:button[Manual fallback (oob)]")?;
+    app.wait_for("role:button[Open Authorization Page]")?;
+    app.press("role:button[Open Authorization Page]")?;
+
+    app.wait_until("oob code browser URL", Duration::from_secs(5), |screen| {
+        !screen.opened_urls().is_empty()
+    })?;
+    let auth_url = app.screen().opened_urls()[0].clone();
+    assert!(auth_url.contains("response_type=code"), "{auth_url}");
+    assert!(auth_url.contains("redirect_uri=oob"), "{auth_url}");
+
+    app.wait_for("label:Authorization Code")?;
+    app.type_text(
+        "label:Authorization Code",
+        "https://openapi.baidu.com/oauth/2.0/login_success?code=oob-code-1",
+    )?;
+    app.press("label:Connect")?;
+
+    app.wait_for("text:Connected — Baidu Pan authorized.")?;
+    app.wait_for("text:/^Access token: (29d 23h|30d 0h) · Auto-refresh$/")?;
+    drop(app);
+
+    let config = with_library(dir.path(), commands::remote::remote_config_get);
+    assert!(config.enabled);
+    assert_eq!(config.access_token, "tok-code-1");
+    assert_eq!(config.refresh_token, "ref-code-1");
+    assert_eq!(config.secret_key, "secret-oob-1");
+    assert_eq!(config.redirect_uri, "http://localhost:18923/callback");
     Ok(())
 }
 
