@@ -503,8 +503,28 @@ fn section_title(title: &'static str) -> Text {
         .text_color(move || theme().foreground)
 }
 
-/// Settings › Reader: the same controls, without a book.
+/// Settings › Reader: Text Reader and Manga Reader sections.
 pub(crate) fn settings_section() -> AnyElement {
+    let tab = signal("text");
+    view()
+        .gap_6()
+        .child(ui::segmented(
+            "Reader type",
+            vec![
+                Segment::new("text", "Text"),
+                Segment::new("manga", "Manga"),
+            ],
+            move || tab.get(),
+            move |key| tab.set(key),
+        ))
+        .child(dynamic(move || match tab.get() {
+            "manga" => untracked(super::manga::settings_section),
+            _ => untracked(text_settings_section),
+        }))
+        .into_element()
+}
+
+fn text_settings_section() -> AnyElement {
     let nav = super::reader_nav();
     let store = ReaderStore::new(nav.library());
     let rx = nav

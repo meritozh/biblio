@@ -1,5 +1,6 @@
 use super::*;
 use crate::commands::cache::{cache_open, cache_open_with};
+use crate::manga_reader::store::{MangaOpener, MangaPreferenceEdit, MangaStore};
 use crate::text_reader::store::Preference;
 use std::{cell::RefCell, fs, path::PathBuf};
 
@@ -204,4 +205,80 @@ async fn external_txt_reports_system_launch_failure_for_a_missing_program() {
     assert_eq!(path, source);
     let error = SystemOpener.launch(&path, Some(&program)).unwrap_err();
     assert!(error.starts_with("Failed to open:"), "{error}");
+}
+
+#[tokio::test]
+async fn routes_comic_archives_by_extension_and_schema_while_isolating_galgame() {
+    let profile = tempfile::tempdir().unwrap();
+    let db = library(profile.path()).await;
+    sqlx::raw_sql(
+        r#"
+        INSERT INTO schemas (id, name, pipeline_template)
+        VALUES ('doujin', 'Doujinshi', 'comic');
+        INSERT INTO categories (id, name, schema_slug) VALUES
+            (201, 'Comics', 'comic'),
+            (202, 'Doujin', 'doujin'),
+            (203, 'Games', 'galgame');
+        INSERT INTO files (id, category_id, display_name, path, storage_kind,
+                           remote_container, original_path, local_cache_path) VALUES
+            (10, 100, 'Book CBZ', 'field/book.CBZ', 'local', NULL, NULL, NULL),
+            (11, 203, 'Book CBR', 'games/book.cbr', 'local', NULL, NULL, NULL),
+            (12, 201, 'Vol 1', 'comics/vol1.zip', 'local', NULL, NULL, NULL),
+            (13, 201, 'Vol 2', 'opaque_rar', 'remote', 'bbx1', 'orig/vol2.RAR', NULL),
+            (14, 202, 'Custom Comic', 'doujin/c.7z', 'local', NULL, NULL, NULL),
+            (15, 203, 'Galgame Zip', 'games/game.zip', 'local', NULL, NULL, NULL),
+            (16, 203, 'Galgame Rar', 'games/game.rar', 'local', NULL, NULL, NULL),
+            (17, 100, 'Other Zip', 'field/archive.zip', 'local', NULL, NULL, NULL);
+        "#,
+    )
+    .execute(&db.pool)
+    .await
+    .unwrap();
+
+    for entry in [Entry::Shelf, Entry::DetailOpen] {
+        for id in 10..=14 {
+            assert_eq!(
+                target(&db, id, entry).await.unwrap(),
+                OpenTarget::MangaReader(id),
+                "expected MangaReader for id {id}"
+            );
+        }
+        for id in 15..=17 {
+            let expected = match entry {
+                Entry::Shelf => OpenTarget::Details(id),
+                Entry::DetailOpen => OpenTarget::CategoryFile(id),
+            };
+            assert_eq!(
+                target(&db, id, entry).await.unwrap(),
+                expected,
+                "expected non-manga target for id {id}"
+            );
+        }
+    }
+
+    let manga_store = MangaStore::new(db.clone());
+    manga_store
+        .edit_preference(MangaPreferenceEdit::Opener(MangaOpener::External(
+            "Simple Comic".into(),
+        )))
+        .await
+        .unwrap();
+    for id in [10, 13] {
+        assert_eq!(
+            target(&db, id, Entry::Shelf).await.unwrap(),
+            OpenTarget::ExternalManga {
+                id,
+                program: "Simple Comic".into(),
+            }
+        );
+    }
+
+    manga_store
+        .edit_preference(MangaPreferenceEdit::Opener(MangaOpener::BuiltIn))
+        .await
+        .unwrap();
+    assert_eq!(
+        target(&db, 10, Entry::Shelf).await.unwrap(),
+        OpenTarget::MangaReader(10)
+    );
 }

@@ -182,7 +182,7 @@ pub fn builtin_fallback() -> &'static [SchemaDefinition] {
             definition(
                 "comic",
                 "Comic",
-                r#"["cbz","zip","cbr","rar"]"#,
+                r#"["cbz","zip","cbr","rar","cb7","cbt","tar"]"#,
                 1,
                 vec![
                     field(-6, "comic", "display_name", "Display Name", false, 0),
@@ -549,7 +549,13 @@ mod tests {
         );
         // zip is in comic (1) and galgame (2): comic wins.
         assert_eq!(schema_for_path(none, Some("x.zip")).unwrap().slug, "comic");
+        assert_eq!(schema_for_path(none, Some("x.cb7")).unwrap().slug, "comic");
+        assert_eq!(schema_for_path(none, Some("x.cbt")).unwrap().slug, "comic");
+        assert_eq!(schema_for_path(none, Some("x.tar")).unwrap().slug, "comic");
         assert_eq!(schema_for_path(none, Some("x.7z")).unwrap().slug, "galgame");
+        assert!(is_importable(none, Some("x.cb7")));
+        assert!(is_importable(none, Some("x.cbt")));
+        assert!(is_importable(none, Some("x.tar")));
         assert!(!is_importable(none, Some("x.pdf")));
         assert!(!is_importable(none, None));
         assert!(is_importable(none, Some("txt")));

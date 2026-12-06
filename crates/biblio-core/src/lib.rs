@@ -1,6 +1,7 @@
 pub mod commands;
 pub mod database;
-mod library;
+pub mod library;
+pub mod manga_reader;
 pub use library::{Library, Services};
 mod path_resolve;
 mod pipeline;

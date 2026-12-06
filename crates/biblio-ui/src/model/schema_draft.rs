@@ -256,12 +256,15 @@ mod tests {
         let def = &builtin_fallback()[1];
         let draft = draft_from_definition(def);
         assert_eq!(draft.id, "comic");
-        assert_eq!(draft.extensions_text, "cbz, zip, cbr, rar");
+        assert_eq!(draft.extensions_text, "cbz, zip, cbr, rar, cb7, cbt, tar");
         assert_eq!(draft.icon, "");
         assert_eq!(draft.steps.len(), 3);
 
         let payload = draft_to_payload(&draft);
-        assert_eq!(payload.accepted_extensions, ["cbz", "zip", "cbr", "rar"]);
+        assert_eq!(
+            payload.accepted_extensions,
+            ["cbz", "zip", "cbr", "rar", "cb7", "cbt", "tar"]
+        );
         assert_eq!(payload.icon, None);
         assert_eq!(payload.fields.len(), def.fields.len());
         assert_eq!(

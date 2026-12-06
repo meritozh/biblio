@@ -160,6 +160,37 @@ fn get_migrations() -> Vec<Migration> {
         },
         Migration {
             version: 9,
+            description: "manga reader state",
+            sql: include_str!("manga_reader.sql"),
+        },
+        Migration {
+            version: 10,
+            description: "extend comic accepted extensions",
+            sql: "UPDATE schemas
+                  SET accepted_extensions = (
+                      SELECT json_group_array(ext)
+                      FROM (
+                          SELECT value AS ext, key AS ord, 0 AS grp
+                          FROM json_each(schemas.accepted_extensions)
+                          UNION ALL
+                          SELECT v.ext, v.ord, 1 AS grp
+                          FROM (
+                              SELECT 'cb7' AS ext, 0 AS ord
+                              UNION ALL SELECT 'cbt', 1
+                              UNION ALL SELECT 'tar', 2
+                          ) AS v
+                          WHERE NOT EXISTS (
+                              SELECT 1
+                              FROM json_each(schemas.accepted_extensions) AS e
+                              WHERE lower(e.value) = v.ext
+                          )
+                          ORDER BY grp, ord
+                      )
+                  )
+                  WHERE id = 'comic' AND is_builtin = 1 AND json_valid(accepted_extensions);",
+        },
+        Migration {
+            version: 11,
             description: "remote upload checkpoints",
             sql: "CREATE TABLE IF NOT EXISTS remote_upload_checkpoints (\
                       file_id INTEGER PRIMARY KEY REFERENCES files(id) ON DELETE CASCADE, \
@@ -332,8 +363,17 @@ mod tests {
         populate_legacy_database(dir.path(), 1).await.close().await;
         for _ in 0..2 {
             let pool = open(dir.path()).await.unwrap();
-            assert_ledger(&pool, 9).await;
+            assert_ledger(&pool, 11).await;
             assert_legacy_data(&pool).await;
+            let comic_exts: String =
+                sqlx::query_scalar("SELECT accepted_extensions FROM schemas WHERE id='comic'")
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+            assert_eq!(
+                comic_exts,
+                r#"["cbz","zip","cbr","rar","cb7","cbt","tar"]"#
+            );
             let rules: Vec<String> =
                 sqlx::query_scalar("SELECT id FROM reader_rules WHERE kind='builtin' ORDER BY id")
                     .fetch_all(&pool)
@@ -361,6 +401,29 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(books, 0);
+            let manga_defaults: (Option<String>, String, String, String, bool, i64, String) =
+                sqlx::query_as("SELECT external_app,page_mode,direction,fit_mode,first_page_single,page_gap,background
+                                FROM manga_preferences WHERE id=1")
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+            assert_eq!(
+                manga_defaults,
+                (
+                    None,
+                    "double".into(),
+                    "rtl".into(),
+                    "contain".into(),
+                    true,
+                    0,
+                    "theme".into()
+                )
+            );
+            let manga_books: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM manga_books")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+            assert_eq!(manga_books, 0);
             pool.close().await;
         }
     }
@@ -395,8 +458,31 @@ mod tests {
             .unwrap();
         old.close().await;
         let upgraded = open(dir.path()).await.unwrap();
-        assert_ledger(&upgraded, 9).await;
+        assert_ledger(&upgraded, 11).await;
         assert_legacy_data(&upgraded).await;
+        upgraded.close().await;
+    }
+
+    #[tokio::test]
+    async fn migration_v10_preserves_custom_comic_extensions_without_duplicates() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = populate_legacy_database(dir.path(), 7).await;
+        sqlx::query(
+            "UPDATE schemas SET accepted_extensions = '[\"cbz\",\"zip\",\"pdf\",\"cb7\"]' WHERE id = 'comic'",
+        )
+        .execute(&db)
+        .await
+        .unwrap();
+        db.close().await;
+
+        let upgraded = open(dir.path()).await.unwrap();
+        assert_ledger(&upgraded, 11).await;
+        let comic_exts: String =
+            sqlx::query_scalar("SELECT accepted_extensions FROM schemas WHERE id='comic'")
+                .fetch_one(&upgraded)
+                .await
+                .unwrap();
+        assert_eq!(comic_exts, r#"["cbz","zip","pdf","cb7","cbt","tar"]"#);
         upgraded.close().await;
     }
 
@@ -443,6 +529,28 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(remaining, [2, 3]);
+        db.close().await;
+    }
+
+    #[tokio::test]
+    async fn deleting_files_cascades_to_manga_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = open(dir.path()).await.unwrap();
+        sqlx::raw_sql(
+            "INSERT INTO files(id,path,display_name) VALUES (1,'a.cbz','A'),(2,'b.cbz','B');
+             INSERT INTO manga_books(file_id,page_index,page_count,page_mode,direction,first_page_single)
+                 VALUES (1,5,20,'double','rtl',1),(2,3,12,'single','ltr',0);
+             DELETE FROM files WHERE id=1;",
+        )
+        .execute(&db)
+        .await
+        .unwrap();
+        let remaining: Vec<(i64, i64)> =
+            sqlx::query_as("SELECT file_id, page_index FROM manga_books ORDER BY file_id")
+                .fetch_all(&db)
+                .await
+                .unwrap();
+        assert_eq!(remaining, [(2, 3)]);
         db.close().await;
     }
 
@@ -528,8 +636,8 @@ mod tests {
                     .collect()
             })
             .collect();
-        assert_eq!(ours.len(), 9);
-        assert_eq!(&ours[..MAIN.len()], &MAIN);
+        assert_eq!(ours.len(), 11);
+        assert_eq!(&ours[..MAIN.len()], &MAIN[..]);
     }
 
     #[tokio::test]

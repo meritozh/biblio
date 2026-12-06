@@ -22,6 +22,7 @@ mod encoding;
 mod fonts;
 mod kit;
 mod lane;
+mod manga;
 mod navigation;
 mod rule_manager;
 mod session;
