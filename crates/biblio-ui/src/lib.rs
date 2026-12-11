@@ -71,6 +71,11 @@ pub fn App() -> impl IntoElement {
         }
         async {}
     });
+    // Check for newer releases quietly in the background on packaged desktop
+    // builds; no-op in dev runs where no updater host is installed.
+    spawn(nsh_core::runtime::prompt_for_update(
+        nsh_core::runtime::UpdatePromptOptions::default().quiet(true),
+    ));
     // Unified 52pt hidden title bar: the app draws up to the top edge, and
     // macOS traffic lights sit at (16, 18) inside the 52pt band.
     let mut bar = TitleBarOptions::default();

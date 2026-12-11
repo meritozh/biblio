@@ -7,6 +7,9 @@ use nsh_core::prelude::*;
 
 #[native_module("biblio/native")]
 fn native(registry: &mut Registry) {
+    // Registers TextView and NSH's built-in Sparkle-style update prompt window
+    // (`nsh_base::updater_prompt::install`) for `prompt_for_update`.
+    nsh_base::parts::text_view(registry);
     registry.register::<App>();
     registry.assets(biblio_ui::assets());
 }

@@ -11,5 +11,8 @@
   "root": "App",
   "rust": ".",
   "theme": "crates/biblio-ui/resources/theme.json",
+  "updater": {
+    "github": "meritozh/biblio"
+  },
   "version": "1.5.3"
 }

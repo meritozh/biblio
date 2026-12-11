@@ -4,7 +4,7 @@ use super::heading;
 use crate::{
     appearance::{ThemeChoice, set_theme_choice, theme_choice},
     store::app,
-    ui::{self, Icon},
+    ui::{self, BtnSize, Icon, Variant},
 };
 use nsh_base::{button, theme};
 use nsh_core::prelude::*;
@@ -15,13 +15,15 @@ const CHOICES: [(ThemeChoice, &str, Icon); 3] = [
     (ThemeChoice::System, "System", Icon::Monitor),
 ];
 
-/// General settings: Appearance and Privacy Mode.
+/// General settings: Appearance, Privacy Mode, and Software Updates.
 pub fn section() -> AnyElement {
     view()
         .gap_6()
         .child(appearance_block())
         .child(ui::separator())
         .child(privacy_block())
+        .child(ui::separator())
+        .child(updates_block())
         .into_element()
 }
 
@@ -108,5 +110,39 @@ fn privacy_block() -> View {
                         .accessibility_label("Privacy Mode")
                         .on_change(move |on: &bool| state.set_privacy_mode(*on)),
                 ),
+        )
+}
+
+/// Software Updates: current version and manual update check via nsh-updater.
+fn updates_block() -> View {
+    const VERSION_HINT: &str = concat!(
+        "Biblio v",
+        env!("CARGO_PKG_VERSION"),
+        " · Check GitHub Releases for newer versions"
+    );
+    view()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap_4()
+        .child(
+            view()
+                .flex_1()
+                .min_w(px(0.0))
+                .child(heading("Updates", VERSION_HINT)),
+        )
+        .child(
+            ui::button_with(
+                Variant::Outline,
+                BtnSize::Sm,
+                Some(Icon::RefreshCw),
+                "Check for Updates…",
+            )
+            .flex_shrink_0()
+            .on_press(|| {
+                spawn(nsh_core::runtime::prompt_for_update(
+                    nsh_core::runtime::UpdatePromptOptions::default(),
+                ));
+            }),
         )
 }

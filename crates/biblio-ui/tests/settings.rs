@@ -83,6 +83,8 @@ fn switches_between_the_sections() -> Result<(), String> {
     app.wait_for("text:Files are moved into storage. The original is removed.")?;
     app.press("role:button[General]")?;
     app.wait_for("text:Appearance")?;
+    app.wait_for("text:Updates")?;
+    app.wait_for("role:button[Check for Updates…]")?;
     Ok(())
 }
 
