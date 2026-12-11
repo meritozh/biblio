@@ -1,5 +1,5 @@
 {
-  "build": 11,
+  "build": 12,
   "icon": "assets/app-icon.png",
   "id": "io.augite.biblio",
   "macos": {
@@ -11,5 +11,5 @@
   "root": "App",
   "rust": ".",
   "theme": "crates/biblio-ui/resources/theme.json",
-  "version": "1.5.1"
+  "version": "1.5.2"
 }
