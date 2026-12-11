@@ -120,7 +120,7 @@ pub(super) fn list(
     session: ReaderSession,
     contents: Signal<Option<Rc<Contents>>>,
     navigate: Option<Signal<bool>>,
-) -> VirtualList {
+) -> List {
     let current = computed(move || {
         let at = session.anchor.get().unwrap_or_default().paragraph;
         contents.with(|c| {
@@ -130,7 +130,7 @@ pub(super) fn list(
                 .checked_sub(1)
         })
     });
-    virtual_list(
+    nsh_core::prelude::list(
         move || contents.with(|c| c.as_ref().map_or(0, |c| c.entries.len())),
         move |pos| {
             dynamic(move || {

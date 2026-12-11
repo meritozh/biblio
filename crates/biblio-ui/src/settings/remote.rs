@@ -1427,7 +1427,7 @@ fn encryption_tools() -> View {
         err.set(None);
         let put = move |key: String| {
             recovery_key.set(Some(key.clone()));
-            drop(set_clipboard(key));
+            drop(set_clipboard_text(key));
             copied.set(true);
             set_timeout(Duration::from_secs(2), move || copied.set(false));
         };

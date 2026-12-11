@@ -803,7 +803,7 @@ pub fn viewport(session: ReaderSession, list: ElementRef) -> AnyElement {
             );
         }
     });
-    let list = virtual_list(
+    let list = nsh_core::prelude::list(
         move || layout.with(|l| l.rows.len()),
         move |at| {
             let item = computed(move || {

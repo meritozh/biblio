@@ -129,7 +129,7 @@ pub(crate) fn file_context_menu_with_style(
     };
     let copy_path = move || {
         if let Some(f) = current() {
-            let _ = set_clipboard(f.path);
+            let _ = set_clipboard_text(f.path);
         }
     };
     let toggle_favorite = move || {

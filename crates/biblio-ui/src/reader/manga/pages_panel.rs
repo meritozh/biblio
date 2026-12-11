@@ -43,7 +43,7 @@ fn chapters_list(
     sections: Vec<biblio_core::manga_reader::archive::MangaSection>,
 ) -> AnyElement {
     let count = sections.len();
-    virtual_list(
+    list(
         move || count,
         move |at| {
             let sec = sections[at.index()].clone();
@@ -108,7 +108,7 @@ fn thumbnails_grid(session: MangaSession) -> AnyElement {
     let total = session.page_count();
     let row_count = total.div_ceil(2);
 
-    virtual_list(
+    list(
         move || row_count,
         move |at| {
             let first = at.index() * 2;

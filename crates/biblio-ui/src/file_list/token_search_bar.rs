@@ -550,7 +550,7 @@ fn list(
         .shadow_lg()
         .overflow_hidden()
         .child(
-            virtual_list(
+            nsh_core::prelude::list(
                 move || page.with(|p| p.rows.len()),
                 move |at: Position| {
                     let item = computed(move || page.with(|p| p.rows.get(at.index()).cloned()));

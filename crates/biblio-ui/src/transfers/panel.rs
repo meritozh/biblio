@@ -301,7 +301,7 @@ fn expanded(queue: TransferQueue) -> impl IntoElement {
 fn rows(queue: TransferQueue, row_height: f32) -> impl IntoElement {
     let kind = queue.kind();
     let count = move || queue.with(|s| s.rows.len());
-    virtual_list(count, move |at| {
+    list(count, move |at| {
         let row = computed(move || queue.with(|s| s.rows.get(at.index()).cloned()));
         let field = move |f: fn(&TransferRow) -> String| {
             move || row.with(|r| r.as_ref().map(f).unwrap_or_default())

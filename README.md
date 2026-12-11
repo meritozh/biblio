@@ -60,7 +60,7 @@ packaging/    the Developer ID entitlements
 
 ## Development
 
-Prerequisites: Rust (edition 2024) and the [nsh CLI](https://nsh.dev) on the `nsh-*` crates' minor series (0.8.x).
+Prerequisites: Rust (edition 2024) and the [nsh CLI](https://nsh.dev) on the `nsh-*` crates' minor series (0.9.x).
 
 ```bash
 BIBLIO_CONFIG_DIR=$TMPDIR/biblio-dev cargo run --locked

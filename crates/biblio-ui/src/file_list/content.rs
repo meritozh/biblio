@@ -73,7 +73,7 @@ pub(crate) fn content(c: Controller) -> impl IntoElement {
         )
 }
 
-fn grid_layout(list: VirtualList, columns: Memo<u32>, col_gap: Memo<Points>) -> VirtualList {
+fn grid_layout(list: List, columns: Memo<u32>, col_gap: Memo<Points>) -> List {
     list.columns(columns)
         .estimated_item_size(px(CARD_HEIGHT))
         .content_padding(px(GRID_PAD))
@@ -90,7 +90,7 @@ fn empty_message(message: impl Fn() -> &'static str + 'static) -> View {
     )
 }
 
-fn file_grid(c: Controller, columns: Memo<u32>, col_gap: Memo<Points>) -> VirtualList {
+fn file_grid(c: Controller, columns: Memo<u32>, col_gap: Memo<Points>) -> List {
     let has_more = move || {
         let loaded = c.read(|p| &p.ids).len() as i64;
         loaded < c.read(|p| &p.total).unwrap_or(0)
@@ -98,7 +98,7 @@ fn file_grid(c: Controller, columns: Memo<u32>, col_gap: Memo<Points>) -> Virtua
     let loading_more = move || c.read(|p| &p.loading_more);
     let on_edit = c.prop(|p| p.on_file_edit.clone());
     let on_delete = c.prop(|p| p.on_file_delete.clone());
-    let list = virtual_list(
+    let list = list(
         move || c.visible.with(|v| v.ids.len()),
         move |at| {
             let id = computed(move || c.visible.with(|v| v.ids.get(at.index()).copied()));
@@ -165,9 +165,9 @@ fn collection_grid(
     collections: Memo<Vec<Collection>>,
     columns: Memo<u32>,
     col_gap: Memo<Points>,
-) -> VirtualList {
+) -> List {
     let on_open = c.prop(|p| p.on_open_collection.clone());
-    let list = virtual_list(
+    let list = list(
         move || collections.with(Vec::len),
         move |at| {
             let on_open = on_open.clone();

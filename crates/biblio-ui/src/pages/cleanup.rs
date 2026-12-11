@@ -534,7 +534,7 @@ fn similar_names_section(page: Page) -> impl IntoElement {
 /// The groups as a list inside the page's scroll, each card measured.
 fn groups_list(page: Page) -> impl IntoElement {
     let visible = page.visible;
-    virtual_list(
+    list(
         move || visible.with(Vec::len),
         move |at| {
             let group = computed(move || visible.with(|g| g.get(at.index()).cloned()));

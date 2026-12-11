@@ -583,7 +583,7 @@ fn rows_table(table: Table) -> View {
                 .child(column_title("Actions").w(px(ACTIONS_WIDTH))),
         )
         .child(
-            virtual_list(move || rows.with(Vec::len), move |at| row_cell(table, at))
+            list(move || rows.with(Vec::len), move |at| row_cell(table, at))
                 .keys(move || rows.with(|all| all.iter().map(|r| r.id).collect::<Vec<_>>()))
                 .estimated_item_size(px(ROW_HEIGHT))
                 .on_load_more(move || table.load_more())

@@ -381,6 +381,8 @@ fn the_form_creates_and_assigns_a_tag() -> Result<(), String> {
     app.wait_for("role:button[Tag 002]")?;
     app.press("role:button[Tag 002]")?;
     wait_shows(&mut app, "form tags: [Cyberpunk, Tag 002]")?;
+    // Close the tag picker popover before pressing the chip underneath it.
+    app.press_key("escape")?;
     app.press("label:Remove tag Cyberpunk")?;
     wait_shows(&mut app, "form tags: [Tag 002]")?;
     Ok(())

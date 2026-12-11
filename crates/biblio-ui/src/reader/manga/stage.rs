@@ -264,7 +264,7 @@ fn vertical_view(session: MangaSession, vp_size: Signal<(f32, f32)>) -> AnyEleme
         move |_| sample_visible(),
     );
 
-    virtual_list(
+    list(
         move || count,
         move |at| {
             let idx = at.index();

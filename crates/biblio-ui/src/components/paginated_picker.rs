@@ -464,7 +464,7 @@ pub fn paginated_picker(props: PaginatedPickerProps) -> AnyElement {
                     .into_element()
                 }),
                 Body::Rows => untracked(|| {
-                    virtual_list(move || items.with(Vec::len), row)
+                    list(move || items.with(Vec::len), row)
                         .keys(move || {
                             items.with(|all| all.iter().map(|it| it.id).collect::<Vec<_>>())
                         })
