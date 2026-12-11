@@ -206,7 +206,7 @@ pub async fn file_create(
         Some(ids) if !ids.is_empty() => {
             let placeholders = (0..ids.len()).map(|_| "?").collect::<Vec<_>>().join(",");
             let sql = format!("SELECT name FROM authors WHERE id IN ({})", placeholders);
-            let mut q = sqlx::query_scalar::<_, String>(&sql);
+            let mut q = sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(sql));
             for id in ids {
                 q = q.bind(id);
             }

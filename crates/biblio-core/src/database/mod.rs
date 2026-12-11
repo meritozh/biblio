@@ -214,6 +214,7 @@ fn get_migrations() -> Vec<Migration> {
 }
 
 pub(crate) async fn open(directory: &std::path::Path) -> Result<sqlx::SqlitePool, String> {
+    use sqlx::SqlSafeStr;
     use sqlx::migrate::{Migration as SqlMigration, MigrationType, Migrator};
     use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
     std::fs::create_dir_all(directory).map_err(|e| e.to_string())?;
@@ -232,7 +233,7 @@ pub(crate) async fn open(directory: &std::path::Path) -> Result<sqlx::SqlitePool
                 m.version,
                 m.description.into(),
                 MigrationType::ReversibleUp,
-                m.sql.into(),
+                m.sql.into_sql_str(),
                 false,
             )
         })

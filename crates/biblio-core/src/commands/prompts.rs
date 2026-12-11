@@ -35,7 +35,7 @@ pub struct PromptCreate {
     pub step: String,
 }
 
-const PROMPT_SELECT: &str = "SELECT id, name, content, category, mime_group, schema_slug, step, is_default, created_at, updated_at FROM prompts";
+const PROMPT_SELECT_BY_ID: &str = "SELECT id, name, content, category, mime_group, schema_slug, step, is_default, created_at, updated_at FROM prompts WHERE id = ?";
 
 /// Steps that consume an LLM prompt. Non-LLM steps (e.g. `vndb`, a
 /// deterministic API lookup toggleable in the schema editor) must not
@@ -159,7 +159,7 @@ pub async fn prompt_create(app: crate::Library, payload: PromptCreate) -> Result
     .map_err(|e| e.to_string())?
     .last_insert_rowid();
 
-    let prompt: Prompt = sqlx::query_as(&format!("{PROMPT_SELECT} WHERE id = ?"))
+    let prompt: Prompt = sqlx::query_as(PROMPT_SELECT_BY_ID)
         .bind(id)
         .fetch_one(&pool)
         .await
@@ -194,7 +194,7 @@ pub async fn prompt_update(
     .await
     .map_err(|e| e.to_string())?;
 
-    let prompt: Prompt = sqlx::query_as(&format!("{PROMPT_SELECT} WHERE id = ?"))
+    let prompt: Prompt = sqlx::query_as(PROMPT_SELECT_BY_ID)
         .bind(id)
         .fetch_one(&pool)
         .await
@@ -257,7 +257,7 @@ pub async fn set_default_impl(pool: &sqlx::SqlitePool, id: i64) -> Result<Prompt
         .await
         .map_err(|e| e.to_string())?;
 
-    sqlx::query_as(&format!("{PROMPT_SELECT} WHERE id = ?"))
+    sqlx::query_as(PROMPT_SELECT_BY_ID)
         .bind(id)
         .fetch_one(pool)
         .await

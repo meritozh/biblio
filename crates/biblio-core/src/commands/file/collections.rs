@@ -65,16 +65,18 @@ pub async fn collection_list(
 ) -> Result<Vec<Collection>, String> {
     let pool = app.pool.clone();
 
-    let mut query = String::from(
+    let query = if category_id.is_some() {
         "SELECT f.id, f.display_name
          FROM files f
          INNER JOIN categories c ON c.id = f.category_id
-         WHERE c.schema_slug = ?",
-    );
-    if category_id.is_some() {
-        query.push_str(" AND f.category_id = ?");
-    }
-    let mut q = sqlx::query_as::<_, (i64, String)>(&query);
+         WHERE c.schema_slug = ? AND f.category_id = ?"
+    } else {
+        "SELECT f.id, f.display_name
+         FROM files f
+         INNER JOIN categories c ON c.id = f.category_id
+         WHERE c.schema_slug = ?"
+    };
+    let mut q = sqlx::query_as::<_, (i64, String)>(query);
     q = q.bind(&schema_slug);
     if let Some(id) = category_id {
         q = q.bind(id);
@@ -104,18 +106,22 @@ async fn build_author_collections(
     // Fetch (file_id, author_id, author_name) rows for every in-scope
     // file. A single query is cheaper than N per-file lookups and keeps
     // the function O(rows) instead of O(files × authors).
-    let mut query = String::from(
+    let query = if category_id.is_some() {
         "SELECT fa.file_id, a.id, a.name
          FROM file_authors fa
          INNER JOIN authors a ON a.id = fa.author_id
          INNER JOIN files f ON f.id = fa.file_id
          INNER JOIN categories c ON c.id = f.category_id
-         WHERE c.schema_slug = ?",
-    );
-    if category_id.is_some() {
-        query.push_str(" AND f.category_id = ?");
-    }
-    let mut q = sqlx::query_as::<_, (i64, i64, String)>(&query);
+         WHERE c.schema_slug = ? AND f.category_id = ?"
+    } else {
+        "SELECT fa.file_id, a.id, a.name
+         FROM file_authors fa
+         INNER JOIN authors a ON a.id = fa.author_id
+         INNER JOIN files f ON f.id = fa.file_id
+         INNER JOIN categories c ON c.id = f.category_id
+         WHERE c.schema_slug = ?"
+    };
+    let mut q = sqlx::query_as::<_, (i64, i64, String)>(query);
     q = q.bind(schema_slug);
     if let Some(id) = category_id {
         q = q.bind(id);

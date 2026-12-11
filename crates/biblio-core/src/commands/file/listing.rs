@@ -91,14 +91,16 @@ pub async fn file_list(
                  JOIN files_fts ON files_fts.rowid = f.id \
                  WHERE files_fts MATCH ?{where_tail}"
             );
-            let mut row_stmt = sqlx::query_as::<_, FileEntry>(&row_query).bind(expr);
+            let mut row_stmt =
+                sqlx::query_as::<_, FileEntry>(sqlx::AssertSqlSafe(row_query)).bind(expr);
             for b in &filter_binds {
                 row_stmt = row_stmt.bind(b);
             }
             let files: Vec<FileEntry> =
                 row_stmt.fetch_all(&pool).await.map_err(|e| e.to_string())?;
 
-            let mut count_stmt = sqlx::query_as::<_, (i64,)>(&count_query).bind(expr);
+            let mut count_stmt =
+                sqlx::query_as::<_, (i64,)>(sqlx::AssertSqlSafe(count_query)).bind(expr);
             for b in &filter_binds {
                 count_stmt = count_stmt.bind(b);
             }
@@ -118,7 +120,7 @@ pub async fn file_list(
                 "SELECT COUNT(*) FROM files f \
                  WHERE (f.display_name LIKE ? ESCAPE '\\' OR f.path LIKE ? ESCAPE '\\'){where_tail}"
             );
-            let mut row_stmt = sqlx::query_as::<_, FileEntry>(&row_query)
+            let mut row_stmt = sqlx::query_as::<_, FileEntry>(sqlx::AssertSqlSafe(row_query))
                 .bind(pattern)
                 .bind(pattern);
             for b in &filter_binds {
@@ -127,7 +129,7 @@ pub async fn file_list(
             let files: Vec<FileEntry> =
                 row_stmt.fetch_all(&pool).await.map_err(|e| e.to_string())?;
 
-            let mut count_stmt = sqlx::query_as::<_, (i64,)>(&count_query)
+            let mut count_stmt = sqlx::query_as::<_, (i64,)>(sqlx::AssertSqlSafe(count_query))
                 .bind(pattern)
                 .bind(pattern);
             for b in &filter_binds {
@@ -146,14 +148,14 @@ pub async fn file_list(
                  {order_by} LIMIT {limit} OFFSET {offset}"
             );
             let count_query = format!("SELECT COUNT(*) FROM files f WHERE 1=1{where_tail}");
-            let mut row_stmt = sqlx::query_as::<_, FileEntry>(&row_query);
+            let mut row_stmt = sqlx::query_as::<_, FileEntry>(sqlx::AssertSqlSafe(row_query));
             for b in &filter_binds {
                 row_stmt = row_stmt.bind(b);
             }
             let files: Vec<FileEntry> =
                 row_stmt.fetch_all(&pool).await.map_err(|e| e.to_string())?;
 
-            let mut count_stmt = sqlx::query_as::<_, (i64,)>(&count_query);
+            let mut count_stmt = sqlx::query_as::<_, (i64,)>(sqlx::AssertSqlSafe(count_query));
             for b in &filter_binds {
                 count_stmt = count_stmt.bind(b);
             }
@@ -275,7 +277,7 @@ pub async fn file_list_by_ids(app: Library, ids: Vec<i64>) -> Result<Vec<FileLis
                     f.in_storage, f.original_path, f.progress, f.storage_kind, f.remote_provider, f.local_cache_path, f.is_favorite, f.created_at, f.updated_at
              FROM files f WHERE f.id IN ({placeholders})",
         );
-        let mut q = sqlx::query_as::<_, FileEntry>(&query);
+        let mut q = sqlx::query_as::<_, FileEntry>(sqlx::AssertSqlSafe(query));
         for id in chunk {
             q = q.bind(id);
         }

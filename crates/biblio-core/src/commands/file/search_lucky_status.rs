@@ -234,7 +234,8 @@ pub async fn file_lucky(
             ),
         };
 
-        let mut row_stmt = sqlx::query_as::<_, FileEntry>(&row_query).bind(&bind_value);
+        let mut row_stmt =
+            sqlx::query_as::<_, FileEntry>(sqlx::AssertSqlSafe(row_query)).bind(&bind_value);
         if matches!(search_filter, SearchFilter::Like(_)) {
             row_stmt = row_stmt.bind(&bind_value);
         }
@@ -250,7 +251,7 @@ pub async fn file_lucky(
              ORDER BY RANDOM() LIMIT {}",
             where_tail, limit
         );
-        let mut row_stmt = sqlx::query_as::<_, FileEntry>(&row_query);
+        let mut row_stmt = sqlx::query_as::<_, FileEntry>(sqlx::AssertSqlSafe(row_query));
         for b in &filter_binds {
             row_stmt = row_stmt.bind(b);
         }
@@ -273,7 +274,7 @@ pub async fn file_check_status(
                 "SELECT id, path, display_name, category_id, file_status, in_storage, original_path, progress, storage_kind, remote_provider, local_cache_path, is_favorite, created_at, updated_at FROM files WHERE id IN ({})",
                 placeholders
             );
-            sqlx::query_as(&query)
+            sqlx::query_as(sqlx::AssertSqlSafe(query))
                 .fetch_all(&pool)
                 .await
                 .map_err(|e| e.to_string())?
