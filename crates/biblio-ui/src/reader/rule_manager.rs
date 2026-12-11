@@ -11,9 +11,9 @@ use super::{
     lane::Lane,
     session::ReaderSession,
 };
-use crate::ui;
+use crate::ui::{self, BadgeVariant};
 use biblio_core::text_reader::{
-    rules::{AUTO_ID, Contents, RuleDraft, SavedRule, preset_example},
+    rules::{AUTO_ID, Contents, PatternMode, RuleDraft, SavedRule, builtin_rule, preset_example},
     store::{BookRule, DefaultRule, Preference, RuleEdit},
 };
 use nsh_base::{button, theme};
@@ -133,11 +133,11 @@ impl Manager {
                         .flex_row()
                         .flex_wrap()
                         .gap_2()
-                        .child(self.card(AUTO_ID, AUTO_NAME))
+                        .child(self.card(AUTO_ID, AUTO_NAME, None))
                         .children(
                             rules
                                 .iter()
-                                .map(|rule| self.card(&rule.id, &rule.draft.name))
+                                .map(|rule| self.card(&rule.id, &rule.draft.name, Some(rule)))
                                 .collect::<Vec<_>>(),
                         )
                 })
@@ -145,7 +145,14 @@ impl Manager {
             .into_element()
     }
 
-    fn card(self, id: &str, name: &str) -> AnyElement {
+    fn card(self, id: &str, name: &str, rule: Option<&SavedRule>) -> AnyElement {
+        let is_modified = rule
+            .is_some_and(|r| builtin_rule(&r.id).is_some_and(|base| base.draft != r.draft));
+        let show_preset_example = rule.is_some_and(|r| {
+            builtin_rule(&r.id).is_some_and(|base| {
+                base.draft.mode == r.draft.mode && base.draft.chapter == r.draft.chapter
+            })
+        });
         let id = stored(id.to_owned());
         let on = move || self.selected.get().as_ref() == Some(&id.get());
         let mut card = button()
@@ -166,7 +173,25 @@ impl Manager {
                     .bg(move || theme().primary.opacity(0.08))
             })
             .on_press(move || self.selected.set(Some(id.get())))
-            .child(ui::field_label(name.to_owned()).number_of_lines(1));
+            .child(
+                view()
+                    .w_full()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap_1p5()
+                    .child(
+                        ui::field_label(name.to_owned())
+                            .number_of_lines(1)
+                            .flex_1()
+                            .min_w(px(0.0)),
+                    )
+                    .child(is_modified.then(|| {
+                        ui::mono("Modified")
+                            .text_size(px(10.0))
+                            .text_color(move || theme().muted_foreground)
+                    })),
+            );
         if let Some(s) = self.controls.session {
             card = card.child(dynamic(move || {
                 let Some(survey) = s.survey.get() else {
@@ -182,10 +207,15 @@ impl Manager {
                         return error_line(move || e.clone()).text_xs().into_element();
                     }
                 };
-                let mut details =
-                    view()
-                        .gap_0p5()
-                        .child(caption(counted(stats.chapters, "chapter", "chapters")));
+                let counts = view()
+                    .flex_row()
+                    .items_center()
+                    .gap_1p5()
+                    .child(caption(counted(stats.chapters, "chapter", "chapters")))
+                    .child((stats.volumes > 0).then(|| {
+                        caption(format!("· {}", counted(stats.volumes, "volume", "volumes")))
+                    }));
+                let mut details = view().gap_0p5().child(counts);
                 if card.id == AUTO_ID {
                     let detected = survey
                         .cards
@@ -204,7 +234,7 @@ impl Manager {
                 };
                 details.into_element()
             }));
-        } else if let Some(example) = preset_example(&id.get()) {
+        } else if show_preset_example && let Some(example) = preset_example(&id.get()) {
             card = card.child(caption(example).italic().number_of_lines(1));
         }
         card.into_element()
@@ -223,31 +253,75 @@ impl Manager {
                 |_| {},
             )
         }));
+        let mut header_badge: Option<View> = None;
+        let summary: View;
         if let Some(rule) = rule {
-            let custom = preset_example(&rule.id).is_none();
-            let draft = stored(rule.draft);
-            actions = actions.child(outline("Duplicate rule", move || {
-                let mut copy = draft.get();
-                copy.name = format!("{} copy", copy.name);
-                self.editing.set(Some((None, copy)));
-            }));
-            if custom {
-                actions = actions
-                    .child(outline("Edit rule", move || {
-                        self.editing.set(Some((Some(selected.get()), draft.get())))
-                    }))
-                    .child(super::kit::action(
-                        ui::Variant::Destructive,
-                        "Delete rule",
-                        move || {
-                            self.commit(
-                                Change::Rule(RuleEdit::Remove(selected.get())),
-                                None,
-                                move |_| self.selected.set(None),
-                            )
-                        },
-                    ));
+            let base = builtin_rule(&rule.id);
+            let is_builtin = base.is_some();
+            let is_modified = base.as_ref().is_some_and(|b| b.draft != rule.draft);
+            if is_builtin {
+                header_badge = Some(if is_modified {
+                    ui::badge(BadgeVariant::Default, "Built-in · Modified")
+                } else {
+                    ui::badge(BadgeVariant::Secondary, "Built-in")
+                });
             }
+            let mode_label = match rule.draft.mode {
+                PatternMode::Template => "TEMPLATE",
+                PatternMode::Regex => "REGEX",
+            };
+            summary = view()
+                .gap_2()
+                .p_3()
+                .rounded_lg()
+                .border_1()
+                .border_color(move || theme().border)
+                .bg(move || theme().card)
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            ui::mono_label(mode_label)
+                                .text_size(px(10.0))
+                                .text_color(move || theme().muted_foreground),
+                        ),
+                )
+                .child(expression_row("Chapter", Some(rule.draft.chapter.clone())))
+                .child(expression_row("Volume", rule.draft.volume.clone()));
+            let draft = stored(rule.draft);
+            actions = actions
+                .child(outline("Edit rule", move || {
+                    self.editing.set(Some((Some(selected.get()), draft.get())))
+                }))
+                .child(outline("Duplicate rule", move || {
+                    let mut copy = draft.get();
+                    copy.name = format!("{} copy", copy.name);
+                    self.editing.set(Some((None, copy)));
+                }));
+            if is_modified {
+                actions = actions.child(outline("Reset to default", move || {
+                    self.commit(Change::Rule(RuleEdit::Reset(selected.get())), None, |_| {})
+                }));
+            }
+            if !is_builtin {
+                actions = actions.child(super::kit::action(
+                    ui::Variant::Destructive,
+                    "Delete rule",
+                    move || {
+                        self.commit(
+                            Change::Rule(RuleEdit::Remove(selected.get())),
+                            None,
+                            move |_| self.selected.set(None),
+                        )
+                    },
+                ));
+            }
+        } else {
+            summary = view().child(caption(
+                "Automatically selects the best-matching built-in preset for this book.",
+            ));
         }
         let mut panel = view()
             .gap_3()
@@ -261,9 +335,20 @@ impl Manager {
                     .flex_row()
                     .items_center()
                     .justify_between()
-                    .child(ui::serif_text(name).text_xl())
+                    .gap_2()
+                    .child(
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .child(ui::serif_text(name).text_xl().number_of_lines(1))
+                            .child(header_badge),
+                    )
                     .child(ghost("Cancel selection", move || self.selected.set(None))),
             )
+            .child(summary)
             .child(actions);
         if let Some(s) = self.controls.session {
             panel = panel.child(self.preview(s, selected.get()));
@@ -274,6 +359,7 @@ impl Manager {
     fn preview(self, session: ReaderSession, id: String) -> AnyElement {
         let result = signal_with(None::<Rc<Contents>>, SignalEquals::Never);
         let status = signal(String::new());
+        let volumes = signal(0_u64);
         let expected = stored(None::<SavedRule>);
         let lane = self.previews;
         cleanup(move || lane.cancel());
@@ -297,6 +383,7 @@ impl Manager {
                 Err(message) => {
                     lane.cancel();
                     result.set(None);
+                    volumes.set(0);
                     status.set(message);
                     return;
                 }
@@ -304,6 +391,7 @@ impl Manager {
             expected.replace(draft.clone());
             lane.cancel();
             result.set(None);
+            volumes.set(0);
             let Some(rule) = draft else {
                 status.set("0 chapters".into());
                 result.set(Some(Rc::new(Contents::default())));
@@ -315,8 +403,12 @@ impl Manager {
             lane.run(
                 move |stop| (scan.0)(&book, &rule.draft, stop),
                 move |r| match r {
-                    Err(e) => status.set(e),
+                    Err(e) => {
+                        volumes.set(0);
+                        status.set(e);
+                    }
                     Ok(c) => {
+                        volumes.set(c.volumes);
                         status.set(counted(c.chapters, "chapter", "chapters"));
                         result.set(Some(Rc::new(c)));
                     }
@@ -325,9 +417,26 @@ impl Manager {
         });
         view()
             .gap_2()
-            .child(note(move || {
-                SharedString::from(format!("Preview · {}", status.get()))
-            }))
+            .child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap_1p5()
+                    .child(note(move || {
+                        SharedString::from(format!("Preview · {}", status.get()))
+                    }))
+                    .child(when(
+                        move || volumes.get() > 0,
+                        move || {
+                            note(move || {
+                                SharedString::from(format!(
+                                    "· {}",
+                                    counted(volumes.get(), "volume", "volumes")
+                                ))
+                            })
+                        },
+                    )),
+            )
             .child(when(
                 move || result.with(|r| r.is_some()),
                 move || {
@@ -382,4 +491,22 @@ impl Manager {
             ))
             .into_element()
     }
+}
+
+fn expression_row(label: &'static str, expr: Option<String>) -> View {
+    let value = match expr {
+        Some(pattern) => ui::mono(pattern)
+            .text_xs()
+            .text_color(move || theme().foreground)
+            .number_of_lines(2)
+            .flex_1()
+            .min_w(px(0.0)),
+        None => caption("None").italic().flex_1().min_w(px(0.0)),
+    };
+    view()
+        .flex_row()
+        .items_start()
+        .gap_3()
+        .child(caption(label).w(px(56.0)).flex_shrink_0())
+        .child(value)
 }

@@ -1,7 +1,10 @@
 //! Persistent reader choices and source-byte checkpoints in the library database.
 use super::{
     book::{Checkpoint, Encoding, ReadingPosition, SourceStamp},
-    rules::{AUTO_ID, ChapterRule, RuleDraft, RuleError, RuleId, SavedRule, builtin_rules},
+    rules::{
+        AUTO_ID, ChapterRule, RuleDraft, RuleError, RuleId, SavedRule, builtin_rule,
+        builtin_rules, is_builtin_preset,
+    },
 };
 use crate::Library;
 use sqlx::{Row, SqliteConnection, types::Json};
@@ -96,6 +99,7 @@ pub enum RuleEdit {
         draft: RuleDraft,
         make_default: bool,
     },
+    Reset(RuleId),
     Remove(RuleId),
 }
 
@@ -162,6 +166,22 @@ impl ReaderStore {
         .fetch_one(&mut *tx)
         .await?;
         let mut rules = builtin_rules();
+        let overrides = sqlx::query(
+            "SELECT rule_id, name, mode, chapter, volume FROM reader_rule_overrides",
+        )
+        .fetch_all(&mut *tx)
+        .await?;
+        for row in overrides {
+            let id: String = row.try_get("rule_id")?;
+            if let Some(rule) = rules.iter_mut().find(|r| r.id == id) {
+                rule.draft = RuleDraft {
+                    name: row.try_get("name")?,
+                    mode: row.try_get("mode")?,
+                    chapter: row.try_get("chapter")?,
+                    volume: row.try_get("volume")?,
+                };
+            }
+        }
         let custom = sqlx::query(
             "SELECT id, name, mode, chapter, volume FROM reader_rules WHERE kind = 'custom'
              ORDER BY name COLLATE NOCASE, id",
@@ -240,6 +260,16 @@ impl ReaderStore {
                 draft,
                 make_default,
             } => (id, draft, make_default),
+            RuleEdit::Reset(id) => {
+                if !is_builtin_preset(&id) {
+                    return Err(StoreError::NoEditableRule(id));
+                }
+                sqlx::query("DELETE FROM reader_rule_overrides WHERE rule_id = ?")
+                    .bind(&id)
+                    .execute(&self.db.pool)
+                    .await?;
+                return Ok(Some(id));
+            }
             RuleEdit::Remove(id) => {
                 let removed =
                     sqlx::query("DELETE FROM reader_rules WHERE id = ? AND kind = 'custom'")
@@ -253,30 +283,62 @@ impl ReaderStore {
             }
         };
         ChapterRule::compile(&draft)?;
-        let mut tx = self.db.pool.begin().await?;
-        let (id, sql) = match id {
-            Some(id) => (
-                id,
-                "UPDATE reader_rules SET name = ?, mode = ?, chapter = ?, volume = ?
-                 WHERE id = ? AND kind = 'custom'",
-            ),
-            None => (
-                uuid::Uuid::new_v4().to_string(),
-                "INSERT INTO reader_rules(name, mode, chapter, volume, id, kind)
-                 VALUES (?, ?, ?, ?, ?, 'custom')",
-            ),
-        };
-        let saved = sqlx::query(sql)
-            .bind(draft.name)
-            .bind(draft.mode)
-            .bind(draft.chapter)
-            .bind(draft.volume)
-            .bind(&id)
-            .execute(&mut *tx)
-            .await?;
-        if saved.rows_affected() == 0 {
-            return Err(StoreError::NoEditableRule(id));
+        if id.as_deref() == Some(AUTO_ID) {
+            return Err(StoreError::NoEditableRule(AUTO_ID.into()));
         }
+        let mut tx = self.db.pool.begin().await?;
+        let id = if let Some(base) = id.as_deref().and_then(builtin_rule) {
+            let id = base.id;
+            if draft == base.draft {
+                sqlx::query("DELETE FROM reader_rule_overrides WHERE rule_id = ?")
+                    .bind(&id)
+                    .execute(&mut *tx)
+                    .await?;
+            } else {
+                sqlx::query(
+                    "INSERT INTO reader_rule_overrides (rule_id, name, mode, chapter, volume)
+                     VALUES (?, ?, ?, ?, ?)
+                     ON CONFLICT(rule_id) DO UPDATE SET
+                         name = excluded.name,
+                         mode = excluded.mode,
+                         chapter = excluded.chapter,
+                         volume = excluded.volume",
+                )
+                .bind(&id)
+                .bind(&draft.name)
+                .bind(draft.mode)
+                .bind(&draft.chapter)
+                .bind(&draft.volume)
+                .execute(&mut *tx)
+                .await?;
+            }
+            id
+        } else {
+            let (id, sql) = match id {
+                Some(id) => (
+                    id,
+                    "UPDATE reader_rules SET name = ?, mode = ?, chapter = ?, volume = ?
+                     WHERE id = ? AND kind = 'custom'",
+                ),
+                None => (
+                    uuid::Uuid::new_v4().to_string(),
+                    "INSERT INTO reader_rules(name, mode, chapter, volume, id, kind)
+                     VALUES (?, ?, ?, ?, ?, 'custom')",
+                ),
+            };
+            let saved = sqlx::query(sql)
+                .bind(draft.name)
+                .bind(draft.mode)
+                .bind(draft.chapter)
+                .bind(draft.volume)
+                .bind(&id)
+                .execute(&mut *tx)
+                .await?;
+            if saved.rows_affected() == 0 {
+                return Err(StoreError::NoEditableRule(id));
+            }
+            id
+        };
         if make_default {
             sqlx::query("UPDATE reader_preferences SET default_rule = ? WHERE id = 1")
                 .bind(&id)

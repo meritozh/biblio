@@ -150,13 +150,14 @@
 //! - `preference(Preference::{Opener, Type, ResetType, Collapse,
 //!   Default})` writes one global field. `ResetType` restores only the four
 //!   typography fields. An empty external program is rejected.
-//! - `edit_rule(RuleEdit::Save { id: None | Some(custom_id), draft,
-//!   make_default })` compiles, then inserts or updates a custom rule (and
-//!   sets it as default in the same transaction) and returns its ID.
-//!   Built-in IDs are read-only: copy a built-in by saving its draft with
-//!   `id: None`. `RuleEdit::Remove(id)` deletes a custom rule; books that
-//!   used it inherit the global default again and a deleted global
-//!   default becomes `Auto`. Reading positions are kept.
+//! - `edit_rule(RuleEdit::Save { id: None | Some(rule_id), draft,
+//!   make_default })` compiles, then inserts or updates a custom rule or
+//!   overrides one of the six fixed built-in presets (and sets it as default
+//!   in the same transaction) and returns its ID. `RuleEdit::Reset(id)`
+//!   restores a built-in preset to its factory expression. `"auto"` cannot
+//!   be edited, and `RuleEdit::Remove(id)` only deletes custom rules; books
+//!   that used a deleted rule inherit the global default again and a deleted
+//!   global default becomes `Auto`. Reading positions are kept.
 //! - `edit_book(id, BookEdit::{Position, Encoding, Rule})` writes only that
 //!   field, so a late position save never overwrites an encoding or rule.
 //!   `BookRule::Inherit` follows the global default, `Auto` and

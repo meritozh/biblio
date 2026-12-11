@@ -27,8 +27,8 @@ impl Title {
     ) -> Result<Cow<'_, str>, ReadError> {
         check_stop(stop)?;
         match self {
-            Self::Text(text) => Ok(Cow::Borrowed(text)),
-            Self::Source(range) => Ok(Cow::Owned(range.text(book, stop)?)),
+            Self::Text(text) => Ok(Cow::Borrowed(text.trim())),
+            Self::Source(range) => Ok(Cow::Owned(range.text(book, stop)?.trim().to_owned())),
         }
     }
 }
@@ -36,6 +36,7 @@ impl Title {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RuleStats {
     pub chapters: u64,
+    pub volumes: u64,
     pub example: Option<Title>,
 }
 
@@ -74,6 +75,7 @@ pub struct ContentEntry {
 pub struct Contents {
     pub entries: Vec<ContentEntry>,
     pub chapters: u64,
+    pub volumes: u64,
 }
 
 struct Line<'a> {
@@ -84,10 +86,11 @@ struct Line<'a> {
 
 impl Line<'_> {
     fn title(&self, book: &TextBook) -> Title {
-        if self.text.len() > 512 {
+        let trimmed = self.text.trim();
+        if trimmed.len() > 512 {
             Title::Source(LineRange::new(book, self.start, self.end))
         } else {
-            Title::Text(self.text.into())
+            Title::Text(trimmed.into())
         }
     }
 }
@@ -132,7 +135,17 @@ pub fn survey(
     rules: &[SavedRule],
     stop: &CancellationToken,
 ) -> Result<RuleSurvey, ScanError> {
-    let builtins = builtin_rules();
+    let default_builtins = builtin_rules();
+    let builtins: Vec<SavedRule> = default_builtins
+        .iter()
+        .map(|base| {
+            rules
+                .iter()
+                .find(|r| r.id == base.id)
+                .cloned()
+                .unwrap_or_else(|| base.clone())
+        })
+        .collect();
     let custom = rules
         .iter()
         .filter(|r| r.id != AUTO_ID && !PRESETS.iter().any(|p| p.id == r.id));
@@ -162,7 +175,10 @@ pub fn survey(
                         stats.chapters += 1;
                         stats.example.get_or_insert_with(|| line.title(book));
                     }
-                    Ok(_) => {}
+                    Ok(Some(Heading::Volume)) => {
+                        stats.volumes += 1;
+                    }
+                    Ok(None) => {}
                     Err(error) => card.stats = Err(error),
                 }
             }
@@ -171,10 +187,19 @@ pub fn survey(
     })?;
 
     let mut best = None;
-    for (index, (preset, card)) in PRESETS.iter().zip(&mut cards).enumerate() {
+    for (index, ((preset, base), card)) in PRESETS
+        .iter()
+        .zip(&default_builtins)
+        .zip(&mut cards)
+        .enumerate()
+    {
         if let Ok(stats) = &mut card.stats {
             if stats.chapters == 0 {
-                stats.example = Some(Title::Text(preset.example.into()));
+                if builtins[index].draft.mode == base.draft.mode
+                    && builtins[index].draft.chapter == base.draft.chapter
+                {
+                    stats.example = Some(Title::Text(preset.example.into()));
+                }
             } else {
                 let score = (preset.explicit, stats.chapters);
                 if best.is_none_or(|(previous, _)| score > previous) {
@@ -217,7 +242,10 @@ pub fn outline(
                     });
                 }
                 let kind = match heading {
-                    Heading::Volume => ContentKind::Volume,
+                    Heading::Volume => {
+                        contents.volumes += 1;
+                        ContentKind::Volume
+                    }
                     Heading::Chapter => {
                         contents.chapters += 1;
                         ContentKind::Chapter

@@ -73,7 +73,7 @@ pub(super) fn form(m: Manager, id: Option<String>, draft: RuleDraft) -> AnyEleme
         name: name.get_untracked().trim().to_owned(),
         mode: mode.get_untracked(),
         chapter: chapter.value.get_untracked(),
-        volume: Some(volume.value.get_untracked()).filter(|s| !s.is_empty()),
+        volume: Some(volume.value.get_untracked()).filter(|s| !s.trim().is_empty()),
     };
     let saving = signal(false);
     effect(move || {

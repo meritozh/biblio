@@ -327,8 +327,14 @@ fn rule_edits_are_atomic_and_deletion_falls_back_on_reopen() {
                 store.edit_rule(RuleEdit::Remove(id.into())).await,
                 Err(StoreError::NoEditableRule(_))
             ));
+        }
+        assert!(matches!(
+            store.edit_rule(save(Some(AUTO_ID), template(), true)).await,
+            Err(StoreError::NoEditableRule(_))
+        ));
+        for id in [AUTO_ID, "missing"] {
             assert!(matches!(
-                store.edit_rule(save(Some(id), template(), true)).await,
+                store.edit_rule(RuleEdit::Reset(id.into())).await,
                 Err(StoreError::NoEditableRule(_))
             ));
         }
@@ -437,5 +443,108 @@ fn rule_edits_are_atomic_and_deletion_falls_back_on_reopen() {
             store.load(Some(files[2])).await.unwrap().book.unwrap().rule,
             BookRule::Auto
         );
+    });
+}
+
+#[test]
+fn builtin_rules_can_be_edited_persisted_and_reset() {
+    let dir = tempfile::tempdir().unwrap();
+    let edited = RuleDraft {
+        name: "Chinese & Volumes".into(),
+        mode: PatternMode::Template,
+        chapter: "第{序号}章 {标题}".into(),
+        volume: Some("部{序号} {标题}".into()),
+    };
+    launch(async {
+        let db = open(dir.path()).await;
+        let store = ReaderStore::new(db.clone());
+        let saved = store
+            .edit_rule(save(Some("common"), edited.clone(), true))
+            .await
+            .unwrap();
+        assert_eq!(saved.as_deref(), Some("common"));
+
+        // Invalid override preserves prior override and default.
+        let invalid = RuleDraft {
+            mode: PatternMode::Regex,
+            volume: Some("(".into()),
+            ..edited.clone()
+        };
+        assert!(matches!(
+            store.edit_rule(save(Some("common"), invalid, false)).await,
+            Err(StoreError::Rule(RuleError::Expression {
+                field: Heading::Volume,
+                ..
+            }))
+        ));
+        let loaded = store.load(None).await.unwrap();
+        assert_eq!(loaded.default_rule, DefaultRule::Fixed("common".into()));
+        assert_eq!(
+            loaded
+                .rules
+                .iter()
+                .find(|r| r.id == "common")
+                .unwrap()
+                .draft,
+            edited
+        );
+    });
+
+    // Reopen library and confirm built-in override persists, factory save cleans override, and Reset works.
+    launch(async {
+        let db = open(dir.path()).await;
+        let store = ReaderStore::new(db.clone());
+        let state = store.load(None).await.unwrap();
+        assert_eq!(state.default_rule, DefaultRule::Fixed("common".into()));
+        assert_eq!(
+            state.rules.iter().find(|r| r.id == "common").unwrap().draft,
+            edited
+        );
+
+        let factory_common = builtin_rule("common").unwrap();
+        store
+            .edit_rule(save(Some("common"), factory_common.draft.clone(), false))
+            .await
+            .unwrap();
+        let overrides: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM reader_rule_overrides")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+        assert_eq!(overrides, 0);
+
+        let mut custom_english = builtin_rule("english").unwrap().draft;
+        custom_english.volume = Some(r"^Book\s+[0-9]+$".into());
+        store
+            .edit_rule(save(Some("english"), custom_english.clone(), false))
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .load(None)
+                .await
+                .unwrap()
+                .rules
+                .iter()
+                .find(|r| r.id == "english")
+                .unwrap()
+                .draft,
+            custom_english
+        );
+        assert_eq!(
+            store
+                .edit_rule(RuleEdit::Reset("english".into()))
+                .await
+                .unwrap(),
+            Some("english".into())
+        );
+        assert_eq!(
+            store.load(None).await.unwrap().rules,
+            builtin_rules()
+        );
+        let overrides: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM reader_rule_overrides")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+        assert_eq!(overrides, 0);
     });
 }

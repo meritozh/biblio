@@ -65,22 +65,33 @@ pub(super) const PRESETS: &[Preset] = &[
     },
 ];
 
+fn to_saved_rule(preset: &Preset) -> SavedRule {
+    SavedRule {
+        id: preset.id.into(),
+        draft: RuleDraft {
+            name: preset.name.into(),
+            mode: PatternMode::Regex,
+            chapter: preset.chapter.replace("{序号}", NUMBER),
+            volume: preset
+                .volume
+                .map(|pattern| pattern.replace("{序号}", NUMBER)),
+        },
+    }
+}
+
 /// Editable expressions for the six fixed presets. Automatic detection has no expression.
 pub fn builtin_rules() -> Vec<SavedRule> {
-    PRESETS
-        .iter()
-        .map(|preset| SavedRule {
-            id: preset.id.into(),
-            draft: RuleDraft {
-                name: preset.name.into(),
-                mode: PatternMode::Regex,
-                chapter: preset.chapter.replace("{序号}", NUMBER),
-                volume: preset
-                    .volume
-                    .map(|pattern| pattern.replace("{序号}", NUMBER)),
-            },
-        })
-        .collect()
+    PRESETS.iter().map(to_saved_rule).collect()
+}
+
+/// Factory draft for one of the six fixed built-in presets.
+pub fn builtin_rule(id: &str) -> Option<SavedRule> {
+    PRESETS.iter().find(|p| p.id == id).map(to_saved_rule)
+}
+
+/// Whether `id` identifies one of the six editable built-in presets.
+pub fn is_builtin_preset(id: &str) -> bool {
+    PRESETS.iter().any(|p| p.id == id)
 }
 
 /// Built-in cards remain identifiable and have an example without an open book.

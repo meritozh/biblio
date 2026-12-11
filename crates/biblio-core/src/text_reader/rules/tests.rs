@@ -186,11 +186,12 @@ fn template_and_regex_probe_agree_with_outline() {
         }
         let contents = outline(&book, &rule, &stop).unwrap();
         assert_eq!(contents.chapters, 1);
+        assert_eq!(contents.volumes, 1);
         assert_eq!(contents.entries.len(), 2);
         assert_eq!(contents.entries[0].kind, ContentKind::Chapter);
         assert_eq!(contents.entries[1].kind, ContentKind::Volume);
         for (entry, line) in contents.entries.iter().zip(lines) {
-            assert_eq!(entry.title.resolve(&book, &stop).unwrap(), line);
+            assert_eq!(entry.title.resolve(&book, &stop).unwrap(), line.trim());
         }
         assert_eq!(
             rule.probe("line one\nline two"),
@@ -241,6 +242,7 @@ fn outline_preserves_front_matter_volumes_and_counts() {
         (ContentKind::Volume, "第两卷 秋", 2),
     ];
     assert_eq!(contents.chapters, 2);
+    assert_eq!(contents.volumes, 2);
     assert_eq!(contents.entries.len(), expected.len());
     for (entry, (kind, title, words)) in contents.entries.iter().zip(expected) {
         let prefix = if kind == ContentKind::FrontMatter {
@@ -329,7 +331,7 @@ fn matches_chunked_lines_once_and_resolves_long_titles_on_demand() {
     assert_eq!(stats.chapters, 1);
     let sample = stats.example.as_ref().unwrap();
     assert!(matches!(sample, Title::Source(_)));
-    assert_eq!(sample.resolve(&book, &stop).unwrap(), title);
+    assert_eq!(sample.resolve(&book, &stop).unwrap(), title.trim());
     let contents = outline(&book, &rule, &stop).unwrap();
     assert_eq!(contents.entries.len(), 2);
     assert_eq!(contents.entries[0].words, 80_000);
@@ -337,7 +339,7 @@ fn matches_chunked_lines_once_and_resolves_long_titles_on_demand() {
     assert_eq!(chapter.words, 80_000);
     assert_eq!(chapter.anchor.restart, (body.len() + 2) as u64);
     assert_eq!(chapter.title, *sample);
-    assert_eq!(chapter.title.resolve(&book, &stop).unwrap(), title);
+    assert_eq!(chapter.title.resolve(&book, &stop).unwrap(), title.trim());
     stop.cancel();
     assert!(matches!(
         sample.resolve(&book, &stop),
@@ -387,4 +389,106 @@ fn scans_original_blank_lines_across_collapsed_windows() {
     assert_eq!(contents.entries[0].words, 7);
     assert_eq!(contents.entries[1].anchor.restart, 8);
     assert_eq!(contents.entries.last().unwrap().words, 4);
+}
+
+#[test]
+fn trims_whitespace_around_extracted_titles_and_counts_volumes() {
+    let stop = CancellationToken::new();
+    let vol_line = "\u{3000} 第一卷 江湖夜雨 \t";
+    let ch1_line = "  第一章\u{3000}初见  ";
+    let long_ch_body = format!("第二章 {}", "长".repeat(300));
+    let ch2_line = format!("\t {long_ch_body} \u{3000}");
+    let text = format!("{vol_line}\n{ch1_line}\n正文一\n{ch2_line}\n正文二");
+    let book = book(text.as_bytes(), Encoding::Utf8);
+    let rule = preset("common");
+
+    let result = survey(&book, &builtin_rules(), &stop).unwrap();
+    let common_stats = result
+        .cards
+        .iter()
+        .find(|c| c.id == "common")
+        .unwrap()
+        .stats
+        .as_ref()
+        .unwrap();
+    assert_eq!(common_stats.chapters, 2);
+    assert_eq!(common_stats.volumes, 1);
+    assert_eq!(
+        common_stats
+            .example
+            .as_ref()
+            .unwrap()
+            .resolve(&book, &stop)
+            .unwrap(),
+        "第一章\u{3000}初见"
+    );
+
+    let contents = outline(&book, &rule, &stop).unwrap();
+    assert_eq!(contents.chapters, 2);
+    assert_eq!(contents.volumes, 1);
+    assert_eq!(contents.entries.len(), 3);
+    assert_eq!(contents.entries[0].kind, ContentKind::Volume);
+    assert_eq!(
+        contents.entries[0].title.resolve(&book, &stop).unwrap(),
+        "第一卷 江湖夜雨"
+    );
+    assert_eq!(contents.entries[0].anchor.paragraph, 0);
+    assert_eq!(contents.entries[1].kind, ContentKind::Chapter);
+    assert_eq!(
+        contents.entries[1].title.resolve(&book, &stop).unwrap(),
+        "第一章\u{3000}初见"
+    );
+    assert_eq!(
+        contents.entries[1].anchor.paragraph,
+        (vol_line.len() + 1) as u64
+    );
+    assert_eq!(contents.entries[2].kind, ContentKind::Chapter);
+    assert!(matches!(contents.entries[2].title, Title::Source(_)));
+    assert_eq!(
+        contents.entries[2].title.resolve(&book, &stop).unwrap(),
+        long_ch_body
+    );
+}
+
+#[test]
+fn survey_uses_overridden_builtin_rules_and_updates_auto_detection() {
+    let stop = CancellationToken::new();
+    let text = "部一 初章\nAct 1\nBody\nAct 2\nEnd";
+    let sample_book = book(text.as_bytes(), Encoding::Utf8);
+    let mut rules = builtin_rules();
+    let common = rules.iter_mut().find(|r| r.id == "common").unwrap();
+    common.draft.name = "Custom Chinese".into();
+    common.draft.mode = PatternMode::Template;
+    common.draft.chapter = "Act {序号}".into();
+    common.draft.volume = Some("部{序号} {标题}".into());
+
+    let result = survey(&sample_book, &rules, &stop).unwrap();
+    assert_eq!(result.detected.as_deref(), Some("common"));
+    let card = result.cards.iter().find(|c| c.id == "common").unwrap();
+    assert_eq!(card.name, "Custom Chinese");
+    let stats = card.stats.as_ref().unwrap();
+    assert_eq!(stats.chapters, 2);
+    assert_eq!(stats.volumes, 1);
+    assert_eq!(
+        stats
+            .example
+            .as_ref()
+            .unwrap()
+            .resolve(&sample_book, &stop)
+            .unwrap(),
+        "Act 1"
+    );
+
+    // An edited built-in rule with zero matches does not display the old preset example.
+    let empty_book = book(b"plain text", Encoding::Utf8);
+    let empty_survey = survey(&empty_book, &rules, &stop).unwrap();
+    let empty_common = empty_survey
+        .cards
+        .iter()
+        .find(|c| c.id == "common")
+        .unwrap()
+        .stats
+        .as_ref()
+        .unwrap();
+    assert_eq!(empty_common.example, None);
 }

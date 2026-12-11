@@ -134,17 +134,43 @@ pub(super) fn list(
         move || contents.with(|c| c.as_ref().map_or(0, |c| c.entries.len())),
         move |pos| {
             dynamic(move || {
-                let item = contents.with(|c| c.as_ref()?.entries.get(pos.index()).cloned());
-                let Some(item) = item else {
+                let Some((item, has_volumes)) = contents.with(|c| {
+                    let c = c.as_ref()?;
+                    Some((c.entries.get(pos.index())?.clone(), c.volumes > 0))
+                }) else {
                     return view().into_element();
                 };
                 let at: ReadingPosition = item.anchor;
-                let volume = item.kind == ContentKind::Volume;
+                let kind = item.kind;
+                let volume = kind == ContentKind::Volume;
+                let indent_toc = has_volumes && kind == ContentKind::Chapter;
                 untracked(|| {
                     title_text(session, item.title, move |name| {
-                        let label = format!("{name} · {}", item.words);
                         let Some(open) = navigate else {
-                            return text(label).text_sm().py_1().into_element();
+                            return view()
+                                .flex_row()
+                                .items_center()
+                                .gap_1p5()
+                                .py_1()
+                                .pl(px(if indent_toc { 12.0 } else { 0.0 }))
+                                .child(volume.then(|| {
+                                    crate::ui::mono("VOL")
+                                        .text_size(px(10.0))
+                                        .text_color(move || theme().muted_foreground)
+                                }))
+                                .child(
+                                    text(name)
+                                        .text_sm()
+                                        .font_weight(if volume {
+                                            FontWeight::SEMIBOLD
+                                        } else {
+                                            FontWeight::NORMAL
+                                        })
+                                        .number_of_lines(2)
+                                        .flex_1()
+                                        .min_w(px(0.0)),
+                                )
+                                .into_element();
                         };
                         let active = move || current.get() == Some(pos.index());
                         view()
@@ -157,14 +183,12 @@ pub(super) fn list(
                                 button()
                                     .flex_row()
                                     .items_center()
-                                    .justify_between()
-                                    .gap_2()
                                     .w_full()
                                     .rounded_lg()
                                     .px_3()
                                     .py_1p5()
-                                    .pl(px(if volume { 12.0 } else { 24.0 }))
-                                    .accessibility_label(label)
+                                    .pl(px(if indent_toc { 24.0 } else { 12.0 }))
+                                    .accessibility_label(name.clone())
                                     .selected(active)
                                     .transition_colors()
                                     .duration(120.0)
@@ -207,17 +231,6 @@ pub(super) fn list(
                                             .number_of_lines(2)
                                             .flex_1()
                                             .min_w(px(0.0)),
-                                    )
-                                    .child(
-                                        crate::ui::mono(item.words.to_string())
-                                            .text_xs()
-                                            .text_color(move || {
-                                                if active() {
-                                                    theme().primary_foreground.opacity(0.85)
-                                                } else {
-                                                    theme().muted_foreground
-                                                }
-                                            }),
                                     ),
                             )
                             .into_element()

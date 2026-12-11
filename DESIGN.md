@@ -150,7 +150,7 @@ Every top-level surface shares a unified **`52px`** (`ui::TITLE_BAR_HEIGHT`) top
 - **Reading Viewport & Side Panels** ([viewport.rs](crates/biblio-ui/src/reader/viewport.rs), [viewport/text.rs](crates/biblio-ui/src/reader/viewport/text.rs), [contents.rs](crates/biblio-ui/src/reader/contents.rs)):
   - `COLUMN_WIDTH = 672.0`, `PAGE_MARGIN = 32.0`.
   - Contents side panel: `288px` wide; Reading Settings side panel: `320px` wide (both use `theme().card` surface, `border_b` hairline, and `11px` uppercase `ui::mono_label` headers with `+0.9px` tracking).
-  - TOC rows sit inside `px_2` wrappers as `rounded_lg` pills (`120ms` color transition, `theme().primary` active fill, `ui::mono` word counts).
+  - TOC rows sit inside `px_2` wrappers as `rounded_lg` pills (`120ms` color transition, `theme().primary` active fill).
 
 ### Settings Modal ([settings/](crates/biblio-ui/src/settings/))
 
