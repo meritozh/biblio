@@ -20,8 +20,8 @@ use crate::{
 use biblio_core::{
     Library,
     commands::author::{
-        FALLBACK_AUTHOR_NAME, author_affected_file_count, author_delete, author_delete_with_files,
-        author_get_or_create, author_merge_many,
+        AuthorDeleteWithFilesResponse, FALLBACK_AUTHOR_NAME, author_affected_file_count,
+        author_delete, author_delete_with_files, author_get_or_create, author_merge_many,
     },
 };
 use nsh_base::{PopoverEvent, radio, radio_group, theme};
@@ -168,6 +168,27 @@ enum AuthorDeleteTarget {
     Fallback,
     Picked(i64, String),
     None,
+}
+
+enum DeleteWithFilesOutcome {
+    Complete(Vec<i64>),
+    Partial {
+        deleted_files: Vec<i64>,
+        error: String,
+    },
+}
+
+fn classify_author_delete_response(
+    resp: AuthorDeleteWithFilesResponse,
+) -> Result<DeleteWithFilesOutcome, String> {
+    match resp.error {
+        Some(err) if resp.deleted_file_ids.is_empty() => Err(err),
+        Some(error) => Ok(DeleteWithFilesOutcome::Partial {
+            deleted_files: resp.deleted_file_ids,
+            error,
+        }),
+        None => Ok(DeleteWithFilesOutcome::Complete(resp.deleted_file_ids)),
+    }
 }
 
 /// The management page's state (its `useState`s).
@@ -627,25 +648,31 @@ impl Table {
                     delete_many,
                 } => {
                     if ids.len() == 1 {
-                        delete_one(lib, ids[0]).await
+                        delete_one(lib, ids[0]).await?;
                     } else {
-                        delete_many(lib, ids).await
+                        delete_many(lib, ids).await?;
                     }
+                    Ok(DeleteWithFilesOutcome::Complete(Vec::new()))
                 }
                 DeleteMode::AuthorChoice => {
                     if ids.len() == 1 {
-                        author_delete(lib, ids[0]).await.map(|_| ())
+                        author_delete(lib, ids[0]).await?;
+                        Ok(DeleteWithFilesOutcome::Complete(Vec::new()))
                     } else {
-                        author_delete_with_files(lib, ids).await.map(|_| ())
+                        let resp = author_delete_with_files(lib, ids).await?;
+                        classify_author_delete_response(resp)
                     }
                 }
             }
         });
         self.spawn(async move {
             match result.await {
-                Ok(()) => {
+                Ok(DeleteWithFilesOutcome::Complete(deleted_files)) => {
                     let was_multi = ids_copy.len() > 1;
                     batch(|| {
+                        for fid in deleted_files {
+                            self.files.remove_file(fid);
+                        }
                         self.deleting_rows.set(Vec::new());
                         self.selected.update(|s| s.retain(|id| !ids_copy.contains(id)));
                         self.rows.update(|all| all.retain(|r| !ids_copy.contains(&r.id)));
@@ -658,6 +685,12 @@ impl Table {
                     });
                     self.refresh_unused_count();
                 }
+                Ok(DeleteWithFilesOutcome::Partial {
+                    deleted_files,
+                    error,
+                }) => {
+                    self.finish_partial_author_file_delete(deleted_files, &error);
+                }
                 Err(e) => {
                     log::error!("Failed to delete {}: {e}", kind.one);
                     ui::alert(format!("Failed to delete {}: {e}", kind.one));
@@ -665,6 +698,21 @@ impl Table {
             }
             self.delete_busy.set(false);
         });
+    }
+
+    fn finish_partial_author_file_delete(self, deleted_files: Vec<i64>, error: &str) {
+        let count = deleted_files.len();
+        batch(|| {
+            for fid in deleted_files {
+                self.files.remove_file(fid);
+            }
+            self.deleting_rows.set(Vec::new());
+        });
+        self.refresh_after_mutation();
+        ui::alert(format!(
+            "Deleted {count} file(s), but failed to remove a remaining file: {error}. \
+             The author was kept so you can retry."
+        ));
     }
 
     /// Confirms used-author deletion: either merge into target (default `佚名`)
@@ -689,7 +737,7 @@ impl Table {
         }
         self.delete_busy.set(true);
         self.spawn(async move {
-            let res: Result<Vec<i64>, String> = match mode {
+            let res: Result<DeleteWithFilesOutcome, String> = match mode {
                 AuthorDeleteMode::Merge => {
                     let to_id = match target {
                         AuthorDeleteTarget::Fallback => {
@@ -709,7 +757,7 @@ impl Table {
                             let call = self
                                 .backend
                                 .call(move |lib| author_merge_many(lib, source_ids, to_id));
-                            call.await.map(|_| Vec::new())
+                            call.await.map(|_| DeleteWithFilesOutcome::Complete(Vec::new()))
                         }
                         Err(e) => Err(e),
                     }
@@ -718,11 +766,11 @@ impl Table {
                     let call = self
                         .backend
                         .call(move |lib| author_delete_with_files(lib, source_ids));
-                    call.await.map(|r| r.deleted_file_ids)
+                    call.await.and_then(classify_author_delete_response)
                 }
             };
             match res {
-                Ok(deleted_file_ids) => {
+                Ok(DeleteWithFilesOutcome::Complete(deleted_file_ids)) => {
                     batch(|| {
                         for fid in deleted_file_ids {
                             self.files.remove_file(fid);
@@ -732,6 +780,12 @@ impl Table {
                         self.selected.set(Vec::new());
                     });
                     self.refresh_after_mutation();
+                }
+                Ok(DeleteWithFilesOutcome::Partial {
+                    deleted_files,
+                    error,
+                }) => {
+                    self.finish_partial_author_file_delete(deleted_files, &error);
                 }
                 Err(e) => {
                     log::error!("Failed to delete authors: {e}");

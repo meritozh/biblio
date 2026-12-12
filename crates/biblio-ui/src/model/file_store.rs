@@ -273,6 +273,11 @@ impl FileStore {
                 self.remove_file(id);
             }
         });
+        listen("file-deleted", move |event| {
+            if let Some(id) = event["id"].as_i64() {
+                self.remove_file(id);
+            }
+        });
     }
 
     /// `useView` over this store; see [`use_view`].

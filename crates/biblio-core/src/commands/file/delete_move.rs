@@ -77,7 +77,14 @@ pub async fn file_delete(app: Library, id: i64) -> Result<FileDeleteResponse, St
         .await
         .map_err(|e| e.to_string())?;
 
+    let _ = app.emit("file-deleted", FileDeletedEvent { id });
+
     Ok(FileDeleteResponse { success: true })
+}
+
+#[derive(Clone, PartialEq, Debug, Serialize)]
+pub struct FileDeletedEvent {
+    pub id: i64,
 }
 
 #[derive(Clone, PartialEq, Serialize)]

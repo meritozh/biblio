@@ -10,7 +10,7 @@ mod parser;
 mod tests;
 
 use parser::{
-    CategoryKind, Installment, InstallmentKind, ParsedTitle, ProgressRelation,
+    CategoryKind, Installment, InstallmentKind, InstallmentValue, ParsedTitle, ProgressRelation,
     SecondaryFilenameEvidence, compare_progress, format_installments, parse_filename_secondary,
     parse_title,
 };
@@ -768,10 +768,7 @@ fn evaluate_title_pair(a: &FileContext, b: &FileContext) -> Option<PairMatch> {
     };
 
     // 2. Secondary filename explicit installment conflicts.
-    if (!a.secondary.explicit_installments.is_empty()
-        || !b.secondary.explicit_installments.is_empty())
-        && a.secondary.explicit_installments != b.secondary.explicit_installments
-    {
+    if has_secondary_installment_conflict(a, b) {
         return None;
     }
 
@@ -889,6 +886,44 @@ fn evaluate_title_pair(a: &FileContext, b: &FileContext) -> Option<PairMatch> {
         tier: DuplicateTier::LikelySameWork,
         reasons,
     })
+}
+
+fn has_secondary_installment_conflict(a: &FileContext, b: &FileContext) -> bool {
+    let exp_a = combined_explicit_installments(a);
+    let exp_b = combined_explicit_installments(b);
+    if exp_a == exp_b {
+        return false;
+    }
+
+    // When both display titles share the same bare-number installment (e.g. `Series 1`),
+    // tolerate one filename explicitly spelling it out (e.g. `Series Vol.1.cbz` vs `download.cbz`)
+    // as long as the extra filename markers only restate those bare numbers.
+    let non_empty_sec = match (
+        a.secondary.explicit_installments.is_empty(),
+        b.secondary.explicit_installments.is_empty(),
+    ) {
+        (true, false) => &b.secondary.explicit_installments,
+        (false, true) => &a.secondary.explicit_installments,
+        _ => return true,
+    };
+    let bare_values: HashSet<&InstallmentValue> = a
+        .parsed
+        .installments
+        .iter()
+        .filter(|i| i.kind == InstallmentKind::BareNumber)
+        .map(|i| &i.value)
+        .collect();
+    if bare_values.is_empty() || bare_values.len() != a.parsed.installments.len() {
+        return true;
+    }
+    let only_restates_bare = non_empty_sec.len() == bare_values.len()
+        && non_empty_sec.iter().all(|sec| {
+            matches!(
+                sec.kind,
+                InstallmentKind::Volume | InstallmentKind::Chapter | InstallmentKind::Episode
+            ) && bare_values.contains(&sec.value)
+        });
+    !only_restates_bare
 }
 
 fn combined_explicit_installments(ctx: &FileContext) -> Vec<Installment> {

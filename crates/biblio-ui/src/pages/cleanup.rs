@@ -16,8 +16,9 @@ use crate::{
     ui::{self, ActionDialog, BtnSize, Choice, Icon, Variant},
 };
 use biblio_core::commands::file::duplicates::{
-    DuplicateFileItem, DuplicateGroup, DuplicatePair, DuplicateTier, file_duplicate_dismiss,
-    file_duplicate_groups, file_duplicate_reset_dismissals, file_duplicate_undismiss,
+    DuplicateFileItem, DuplicateGroup, DuplicatePair, DuplicateScanResponse, DuplicateTier,
+    file_duplicate_dismiss, file_duplicate_groups, file_duplicate_reset_dismissals,
+    file_duplicate_undismiss,
 };
 use nsh_base::theme;
 use nsh_core::prelude::*;
@@ -167,6 +168,7 @@ struct Page {
     dismissed_pair_count: Signal<i64>,
     last_dismissed: Signal<Option<(String, Vec<DuplicatePair>)>>,
     reload_seq: Signal<u64>,
+    scan_seq: Stored<u64>,
     /// Cards the user opened or closed, by stable group ID; the rest follow `expand_default`.
     expanded: Signal<HashMap<String, bool>>,
     /// Whether cards start open, decided when the groups load.
@@ -200,6 +202,7 @@ impl Page {
             dismissed_pair_count: signal(0),
             last_dismissed: signal(None),
             reload_seq: signal(0),
+            scan_seq: stored(0),
             expanded: signal(HashMap::new()),
             expand_default: signal(true),
             pending_delete: signal(None),
@@ -213,32 +216,24 @@ impl Page {
             effect(move || {
                 let category = self.category_filter.get();
                 let _reload = self.reload_seq.get();
+                let seq = next_scan_seq(self.scan_seq);
                 untracked(|| self.loading_groups.set(true));
                 let result = self
                     .backend
                     .call(move |lib| file_duplicate_groups(lib, category));
                 spawn(async move {
-                    match result.await {
-                        Ok(scan) => {
-                            let dismissed_count = scan.dismissed_pair_count;
-                            let groups: Vec<Group> =
-                                scan.groups.into_iter().map(Group::from).collect();
-                            batch(|| {
-                                self.files.hydrate_files(
-                                    groups
-                                        .iter()
-                                        .flat_map(|g| g.files.iter().map(|f| f.entry.clone()))
-                                        .collect(),
-                                );
-                                self.expand_default.set(groups.len() <= AUTO_EXPAND_LIMIT);
-                                self.expanded.set(HashMap::new());
-                                self.dismissed_pair_count.set(dismissed_count);
-                                self.groups.set(groups);
-                            });
-                        }
-                        Err(e) => log::error!("Failed to load duplicate groups: {e}"),
-                    }
-                    self.loading_groups.set(false);
+                    let outcome = result.await;
+                    apply_scan_if_latest(
+                        self.scan_seq,
+                        seq,
+                        outcome,
+                        self.groups,
+                        self.dismissed_pair_count,
+                        self.loading_groups,
+                        self.expanded,
+                        self.expand_default,
+                        |files| self.files.hydrate_files(files),
+                    );
                 });
             });
         });
@@ -326,6 +321,56 @@ impl Page {
             });
         });
     }
+}
+
+/// Advance and return the scan request generation counter.
+fn next_scan_seq(scan_seq: Stored<u64>) -> u64 {
+    scan_seq.with(|n| {
+        *n += 1;
+        *n
+    })
+}
+
+/// Apply a duplicate-scan response only if `seq` is still the latest active request.
+#[allow(clippy::too_many_arguments)]
+fn apply_scan_if_latest(
+    scan_seq: Stored<u64>,
+    seq: u64,
+    result: Result<DuplicateScanResponse, String>,
+    groups_signal: Signal<Vec<Group>>,
+    dismissed_pair_count: Signal<i64>,
+    loading_groups: Signal<bool>,
+    expanded: Signal<HashMap<String, bool>>,
+    expand_default: Signal<bool>,
+    hydrate: impl FnOnce(Vec<FileEntry>),
+) -> bool {
+    let latest = scan_seq.try_with(|n| *n == seq).unwrap_or(false);
+    if !latest {
+        return false;
+    }
+    match result {
+        Ok(scan) => {
+            let dismissed_count = scan.dismissed_pair_count;
+            let next_groups: Vec<Group> = scan.groups.into_iter().map(Group::from).collect();
+            let hydrated: Vec<FileEntry> = next_groups
+                .iter()
+                .flat_map(|g| g.files.iter().map(|f| f.entry.clone()))
+                .collect();
+            batch(|| {
+                hydrate(hydrated);
+                expand_default.set(next_groups.len() <= AUTO_EXPAND_LIMIT);
+                expanded.set(HashMap::new());
+                dismissed_pair_count.set(dismissed_count);
+                groups_signal.set(next_groups);
+                loading_groups.set(false);
+            });
+        }
+        Err(e) => {
+            log::error!("Failed to load duplicate groups: {e}");
+            loading_groups.set(false);
+        }
+    }
+    true
 }
 
 /// The page.
@@ -793,5 +838,135 @@ mod tests {
         );
         assert_eq!(filtered.len(), 1);
         assert_eq!(filtered[0].id, "g-identical");
+    }
+
+    #[test]
+    fn stale_duplicate_scan_responses_are_ignored() {
+        use biblio_core::commands::{Author, FileListItem, Tag};
+
+        let runtime = nsh_core::element::Runtime::default();
+        let _entered = runtime.enter();
+        let (owner, ()) = nsh_core::element::create_root(|| {
+            let scan_seq = stored(0u64);
+            let groups = signal(Vec::<Group>::new());
+            let dismissed_pair_count = signal(0i64);
+            let loading_groups = signal(true);
+            let expanded = signal(HashMap::<String, bool>::new());
+            let expand_default = signal(true);
+
+            let make_scan = |id: &str, dismissed: i64| DuplicateScanResponse {
+                groups: vec![DuplicateGroup {
+                    id: id.to_owned(),
+                    label: id.to_owned(),
+                    category_id: Some(1),
+                    tier: DuplicateTier::LikelySameWork,
+                    reasons: vec!["Same title".to_owned()],
+                    anchor_file_id: None,
+                    pairs: vec![pair(1, 2)],
+                    files: vec![
+                        DuplicateFileItem {
+                            file: FileListItem {
+                                id: 1,
+                                path: "1.cbz".into(),
+                                display_name: "One".into(),
+                                category_id: Some(1),
+                                file_status: "available".into(),
+                                in_storage: true,
+                                original_path: None,
+                                progress: None,
+                                storage_kind: None,
+                                remote_provider: None,
+                                local_cache_path: None,
+                                is_favorite: false,
+                                created_at: String::new(),
+                                updated_at: String::new(),
+                                tags: Vec::<Tag>::new(),
+                                authors: Vec::<Author>::new(),
+                            },
+                            file_size: Some(10),
+                            size_approximate: false,
+                            is_missing_on_disk: false,
+                            edition_markers: Vec::new(),
+                        },
+                        DuplicateFileItem {
+                            file: FileListItem {
+                                id: 2,
+                                path: "2.cbz".into(),
+                                display_name: "One".into(),
+                                category_id: Some(1),
+                                file_status: "available".into(),
+                                in_storage: true,
+                                original_path: None,
+                                progress: None,
+                                storage_kind: None,
+                                remote_provider: None,
+                                local_cache_path: None,
+                                is_favorite: false,
+                                created_at: String::new(),
+                                updated_at: String::new(),
+                                tags: Vec::<Tag>::new(),
+                                authors: Vec::<Author>::new(),
+                            },
+                            file_size: Some(11),
+                            size_approximate: false,
+                            is_missing_on_disk: false,
+                            edition_markers: Vec::new(),
+                        },
+                    ],
+                }],
+                dismissed_pair_count: dismissed,
+            };
+
+            let seq1 = next_scan_seq(scan_seq);
+            let seq2 = next_scan_seq(scan_seq);
+            assert!(loading_groups.get_untracked());
+
+            // Older scan finishes after newer scan started -> ignored, loading stays true.
+            assert!(!apply_scan_if_latest(
+                scan_seq,
+                seq1,
+                Ok(make_scan("stale", 99)),
+                groups,
+                dismissed_pair_count,
+                loading_groups,
+                expanded,
+                expand_default,
+                |_| {},
+            ));
+            assert!(groups.with_untracked(Vec::is_empty));
+            assert_eq!(dismissed_pair_count.get_untracked(), 0);
+            assert!(loading_groups.get_untracked());
+
+            // Older scan error is also ignored.
+            assert!(!apply_scan_if_latest(
+                scan_seq,
+                seq1,
+                Err("old failure".into()),
+                groups,
+                dismissed_pair_count,
+                loading_groups,
+                expanded,
+                expand_default,
+                |_| {},
+            ));
+            assert!(loading_groups.get_untracked());
+
+            // Latest scan applies cleanly and clears loading_groups.
+            assert!(apply_scan_if_latest(
+                scan_seq,
+                seq2,
+                Ok(make_scan("fresh", 3)),
+                groups,
+                dismissed_pair_count,
+                loading_groups,
+                expanded,
+                expand_default,
+                |_| {},
+            ));
+            assert!(!loading_groups.get_untracked());
+            assert_eq!(dismissed_pair_count.get_untracked(), 3);
+            assert_eq!(groups.with_untracked(|g| g[0].id.clone()), "fresh");
+        });
+        owner.dispose();
     }
 }

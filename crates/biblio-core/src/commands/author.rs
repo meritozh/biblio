@@ -379,16 +379,21 @@ pub struct AuthorDeleteUnusedResponse {
     pub deleted: i64,
 }
 
-#[derive(Clone, PartialEq, Serialize)]
+#[derive(Clone, PartialEq, Debug, Serialize)]
 pub struct AuthorDeleteWithFilesResponse {
     pub deleted_authors: i64,
     pub deleted_files: i64,
     pub deleted_file_ids: Vec<i64>,
+    pub failed_file_id: Option<i64>,
+    pub error: Option<String>,
 }
 
 /// Delete the named authors together with every file crediting any of them.
 /// Files are removed first (strict external-resource-first via `file_delete`);
 /// only after every file deletion succeeds are the author rows deleted.
+/// If a later deletion fails after earlier files were already deleted, returns
+/// `deleted_file_ids` alongside `failed_file_id` and `error` and emits
+/// `author-updated` so callers can sync their cached counts and file store.
 pub async fn author_delete_with_files(
     app: Library,
     ids: Vec<i64>,
@@ -399,6 +404,8 @@ pub async fn author_delete_with_files(
             deleted_authors: 0,
             deleted_files: 0,
             deleted_file_ids: Vec::new(),
+            failed_file_id: None,
+            error: None,
         });
     }
 
@@ -406,8 +413,21 @@ pub async fn author_delete_with_files(
     let file_ids = affected_file_ids_for_authors(&pool, &unique).await?;
     let mut deleted_file_ids = Vec::with_capacity(file_ids.len());
     for file_id in file_ids {
-        super::file::delete_move::file_delete(app.clone(), file_id).await?;
-        deleted_file_ids.push(file_id);
+        match super::file::delete_move::file_delete(app.clone(), file_id).await {
+            Ok(_) => deleted_file_ids.push(file_id),
+            Err(err) => {
+                if !deleted_file_ids.is_empty() {
+                    let _ = app.emit("author-updated", AuthorChangeEvent { id: 0 });
+                }
+                return Ok(AuthorDeleteWithFilesResponse {
+                    deleted_authors: 0,
+                    deleted_files: deleted_file_ids.len() as i64,
+                    deleted_file_ids,
+                    failed_file_id: Some(file_id),
+                    error: Some(err),
+                });
+            }
+        }
     }
 
     let mut tx = pool.begin().await.map_err(|e| e.to_string())?;
@@ -439,6 +459,8 @@ pub async fn author_delete_with_files(
         deleted_authors,
         deleted_files: deleted_file_ids.len() as i64,
         deleted_file_ids,
+        failed_file_id: None,
+        error: None,
     })
 }
 
@@ -857,6 +879,8 @@ mod tests {
         assert_eq!(res.deleted_authors, 1);
         assert_eq!(res.deleted_files, 1);
         assert_eq!(res.deleted_file_ids, vec![file_a]);
+        assert!(res.failed_file_id.is_none());
+        assert!(res.error.is_none());
 
         let remaining_files: Vec<i64> = sqlx::query_scalar("SELECT id FROM files")
             .fetch_all(&lib.pool)
@@ -868,5 +892,132 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(remaining_authors, vec![b_id]);
+    }
+
+    #[tokio::test]
+    async fn author_delete_with_files_reports_partial_deletions_on_later_failure() {
+        use std::sync::{Arc, Mutex};
+
+        let dir = tempfile::tempdir().unwrap();
+        let storage = dir.path().join("storage");
+        std::fs::create_dir_all(storage.join("novel")).unwrap();
+        let source_1 = dir.path().join("first.txt");
+        let source_2 = dir.path().join("second.txt");
+        std::fs::write(&source_1, b"text 1").unwrap();
+        std::fs::write(&source_2, b"text 2").unwrap();
+
+        let events: Arc<Mutex<Vec<(&'static str, serde_json::Value)>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&events);
+        let lib = Library::open(dir.path().join("profile"), move |name, payload| {
+            sink.lock().unwrap().push((name, payload));
+        })
+        .await
+        .unwrap();
+        crate::commands::settings::settings_set(
+            lib.clone(),
+            "storage_path".into(),
+            storage.to_string_lossy().into_owned(),
+        )
+        .await
+        .unwrap();
+        let novel = crate::commands::category::category_for_slug(lib.clone(), "novel".into())
+            .await
+            .unwrap();
+        let author_id = author_create(lib.clone(), "Locked Author".into())
+            .await
+            .unwrap()
+            .id;
+
+        let file_1 = crate::commands::file::create_replace::file_create(
+            lib.clone(),
+            source_1.to_string_lossy().into_owned(),
+            "Part One".into(),
+            Some(novel.id),
+            None,
+            Some(vec![author_id]),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap()
+        .id;
+        let file_2 = crate::commands::file::create_replace::file_create(
+            lib.clone(),
+            source_2.to_string_lossy().into_owned(),
+            "Part Two".into(),
+            Some(novel.id),
+            None,
+            Some(vec![author_id]),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap()
+        .id;
+
+        // Replace file_2's stored file on disk with a directory so fs::remove_file fails.
+        let stored_2: String = sqlx::query_scalar("SELECT path FROM files WHERE id = ?")
+            .bind(file_2)
+            .fetch_one(&lib.pool)
+            .await
+            .unwrap();
+        let abs_2 = storage.join(&stored_2);
+        std::fs::remove_file(&abs_2).unwrap();
+        std::fs::create_dir(&abs_2).unwrap();
+
+        events.lock().unwrap().clear();
+        let res = author_delete_with_files(lib.clone(), vec![author_id])
+            .await
+            .unwrap();
+        assert_eq!(res.deleted_authors, 0);
+        assert_eq!(res.deleted_files, 1);
+        assert_eq!(res.deleted_file_ids, vec![file_1]);
+        assert_eq!(res.failed_file_id, Some(file_2));
+        assert!(res.error.is_some());
+
+        let emitted = events.lock().unwrap().clone();
+        assert!(
+            emitted
+                .iter()
+                .any(|(name, p)| *name == "file-deleted" && p["id"] == file_1),
+            "expected file-deleted for {file_1}: {emitted:?}"
+        );
+        assert!(
+            emitted.iter().any(|(name, _)| *name == "author-updated"),
+            "expected author-updated event: {emitted:?}"
+        );
+        assert!(
+            !emitted
+                .iter()
+                .any(|(name, p)| *name == "file-deleted" && p["id"] == file_2),
+            "must not emit file-deleted for failed file {file_2}: {emitted:?}"
+        );
+        assert!(
+            !emitted.iter().any(|(name, _)| *name == "author-deleted"),
+            "must not emit author-deleted on partial failure: {emitted:?}"
+        );
+
+        let remaining_files: Vec<i64> = sqlx::query_scalar("SELECT id FROM files")
+            .fetch_all(&lib.pool)
+            .await
+            .unwrap();
+        assert_eq!(remaining_files, vec![file_2]);
+        let author_exists: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM authors WHERE id = ?")
+            .bind(author_id)
+            .fetch_one(&lib.pool)
+            .await
+            .unwrap();
+        assert_eq!(author_exists, 1);
+
+        let _ = std::fs::remove_dir(&abs_2);
     }
 }

@@ -446,10 +446,113 @@ async fn secondary_filename_installments_exclude_while_storage_copy_suffix_corro
     )
     .await;
 
+    // Matching display-title installment where only one original filename carries it
+    // (e.g. `Series Vol.1.cbz` vs `download.cbz`) must NOT be treated as a conflict.
+    let sv_named = create_local_file(
+        &lib,
+        sources.path(),
+        "Series Vol.1.cbz",
+        b"series-vol-1-named",
+        "Series Vol.1",
+        Some(comic.id),
+        vec![author_a.id],
+        None,
+    )
+    .await;
+    let sv_generic = create_local_file(
+        &lib,
+        sources.path(),
+        "download.cbz",
+        b"series-vol-1-download",
+        "Series Vol.1",
+        Some(comic.id),
+        vec![author_a.id],
+        None,
+    )
+    .await;
+
+    // Bare-number display title where one filename restates the explicit unit must also match.
+    let sb_named = create_local_file(
+        &lib,
+        sources.path(),
+        "BareSeries Vol.1.cbz",
+        b"bare-series-named",
+        "BareSeries 1",
+        Some(comic.id),
+        vec![author_a.id],
+        None,
+    )
+    .await;
+    let sb_generic = create_local_file(
+        &lib,
+        sources.path(),
+        "archive.cbz",
+        b"bare-series-generic",
+        "BareSeries 1",
+        Some(comic.id),
+        vec![author_a.id],
+        None,
+    )
+    .await;
+
+    // Conflicting chapter markers inside original filenames with identical display_name must still exclude.
+    create_local_file(
+        &lib,
+        sources.path(),
+        "SplitArc Vol.1 Ch.1.cbz",
+        b"split-arc-ch1",
+        "SplitArc Vol.1",
+        Some(comic.id),
+        vec![author_a.id],
+        None,
+    )
+    .await;
+    create_local_file(
+        &lib,
+        sources.path(),
+        "SplitArc Vol.1 Ch.2.cbz",
+        b"split-arc-ch2",
+        "SplitArc Vol.1",
+        Some(comic.id),
+        vec![author_a.id],
+        None,
+    )
+    .await;
+
     let scan = file_duplicate_groups(lib.clone(), Some(comic.id))
         .await
         .unwrap();
-    assert_eq!(scan.groups.len(), 2, "unexpected: {:?}", scan.groups);
+    assert_eq!(scan.groups.len(), 4, "unexpected: {:?}", scan.groups);
+
+    let series_group = scan
+        .groups
+        .iter()
+        .find(|g| g.label.starts_with("Series"))
+        .unwrap();
+    assert_eq!(series_group.tier, DuplicateTier::LikelySameWork);
+    assert_eq!(
+        series_group
+            .files
+            .iter()
+            .map(|f| f.file.id)
+            .collect::<BTreeSet<_>>(),
+        BTreeSet::from([sv_named, sv_generic])
+    );
+
+    let bare_group = scan
+        .groups
+        .iter()
+        .find(|g| g.label.starts_with("BareSeries"))
+        .unwrap();
+    assert_eq!(bare_group.tier, DuplicateTier::LikelySameWork);
+    assert_eq!(
+        bare_group
+            .files
+            .iter()
+            .map(|f| f.file.id)
+            .collect::<BTreeSet<_>>(),
+        BTreeSet::from([sb_named, sb_generic])
+    );
 
     let copy_group = scan
         .groups
