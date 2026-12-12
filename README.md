@@ -13,14 +13,15 @@ syncing files to and from Baidu Netdisk.
 - **Library** — grid view of files with cover thumbnails, full-text
   search (trigram FTS, works mid-word and on CJK), and a composable
   filter editor (by tag, author, progress, status, storage, name length).
-- **Category-driven schemas** — `novel` (text) and `comic` (archives /
-  image folders) each drive their own import pipeline, form layout, and
-  card layout. Categories own their default view config.
+- **Categories defined in code** — `novel` (text), `comic` (archives /
+  image folders) and `galgame` each compose their import pipeline, form
+  layout, and card layout in `biblio_core::category`. Each category
+  remembers its last view.
 - **Tags & authors** — paginated, searchable pickers; bulk and per-file
   assignment.
 - **LLM-assisted import** (optional) — filename and content analysis via
   any OpenAI-compatible endpoint (e.g. LM Studio, Ollama). Prompts are
-  editable in-app per schema and step.
+  editable in-app per category and step.
 - **Comic handling** — reads `.cbz` / `.zip` / `.cbr` / `.rar` and image
   folders, picks a cover from the archive, and can regenerate missing
   covers.
@@ -45,11 +46,12 @@ nsh.json      app metadata for the nsh CLI (id, version, icon, theme)
 src/lib.rs    the app's UI set for nsh run / nsh package
 src/main.rs   cargo run launcher
 crates/biblio-ui/src/
-  pages/      one module per screen (library, categories, schemas, ...)
+  pages/      one module per screen (library, tags, authors, prompts, ...)
   settings/   the Settings dialog
   ui/         styled controls over nsh_base
 crates/biblio-core/src/
-  commands/   catalog operations (files, categories, tags, authors, schemas)
+  category.rs the categories and the parts they are composed from
+  commands/   catalog operations (files, categories, tags, authors, prompts)
   database/   schema.sql + migrations (mod.rs)
   pipeline/   import pipeline (sampling, decoding, LLM nodes)
   providers/  remote storage (baidu_netdisk) and VNDB
