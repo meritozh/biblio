@@ -271,7 +271,7 @@ checksum = "ac07cdecf99051d9a5238b80f35af32cdeba5b336e55d957b318b50137e18da5"
 
 [[package]]
 name = "biblio-core"
-version = "1.6.0"
+version = "1.7.0"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -291,7 +291,7 @@ dependencies = [
  "schemars",
  "serde",
  "serde_json",
- "sha2 0.10.9",
+ "sha2",
  "sqlx",
  "tempfile",
  "thiserror 2.0.21",
@@ -307,7 +307,7 @@ dependencies = [
 
 [[package]]
 name = "biblio-desktop"
-version = "1.6.0"
+version = "1.7.0"
 dependencies = [
  "biblio-ui",
  "env_logger",
@@ -320,7 +320,7 @@ dependencies = [
 
 [[package]]
 name = "biblio-ui"
-version = "1.6.0"
+version = "1.7.0"
 dependencies = [
  "base64 0.23.1",
  "biblio-core",
@@ -1155,7 +1155,7 @@ checksum = "6ebaa1a2bf1290ab3bfe5a7b771d050ebffab2711c19a81691c683a5144a25de"
 dependencies = [
  "curve25519-dalek",
  "ed25519",
- "sha2 0.11.3",
+ "sha2",
  "subtle",
  "zeroize",
 ]
@@ -2830,7 +2830,7 @@ version = "0.25.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ef1d73c59a56771343712b22ea5615092c612c16ba291c0979e3105dfeec4890"
 dependencies = [
- "sha2 0.11.3",
+ "sha2",
 ]
 
 [[package]]
@@ -3108,7 +3108,7 @@ dependencies = [
  "rustls-platform-verifier",
  "serde",
  "serde_json",
- "sha2 0.11.3",
+ "sha2",
  "simplecss",
  "skrifa",
  "taffy",
@@ -3279,7 +3279,7 @@ dependencies = [
  "semver",
  "serde",
  "serde_json",
- "sha2 0.11.3",
+ "sha2",
  "tar",
  "thiserror 2.0.21",
  "zip",
@@ -4560,17 +4560,6 @@ dependencies = [
 
 [[package]]
 name = "sha2"
-version = "0.10.9"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a7507d819769d01a365ab707794a4084392c824f54a7a6a7862f8c3d0892b283"
-dependencies = [
- "cfg-if",
- "cpufeatures 0.2.17",
- "digest 0.10.7",
-]
-
-[[package]]
-name = "sha2"
 version = "0.11.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "820083d430c52864bf834423fc988cbcf61685d6f9d22a765a64e3f6cfe3521c"
@@ -4720,7 +4709,7 @@ dependencies = [
  "percent-encoding",
  "serde",
  "serde_json",
- "sha2 0.11.3",
+ "sha2",
  "smallvec",
  "thiserror 2.0.21",
  "tokio",
@@ -4757,7 +4746,7 @@ dependencies = [
  "quote",
  "serde",
  "serde_json",
- "sha2 0.11.3",
+ "sha2",
  "sqlx-core",
  "sqlx-mysql",
  "sqlx-postgres",
@@ -4788,7 +4777,7 @@ dependencies = [
  "percent-encoding",
  "serde",
  "sha1 0.11.0",
- "sha2 0.11.3",
+ "sha2",
  "sqlx-core",
  "thiserror 2.0.21",
  "tracing",
@@ -4820,7 +4809,7 @@ dependencies = [
  "rand 0.10.4",
  "serde",
  "serde_json",
- "sha2 0.11.3",
+ "sha2",
  "smallvec",
  "sqlx-core",
  "stringprep",
