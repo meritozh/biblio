@@ -1,5 +1,5 @@
 {
-  "build": 14,
+  "build": 15,
   "icon": "assets/app-icon.png",
   "id": "io.augite.biblio",
   "macos": {
@@ -14,5 +14,5 @@
   "updater": {
     "github": "meritozh/biblio"
   },
-  "version": "1.5.4"
+  "version": "1.6.0"
 }
