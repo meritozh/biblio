@@ -318,7 +318,7 @@ impl Controls {
         } else {
             view().gap_6()
         };
-        let family = ui::select_field(
+        let family = ui::select_field_sm(
             move || choices.clone(),
             move || {
                 Some(SharedString::from(

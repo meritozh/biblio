@@ -127,7 +127,7 @@ pub(super) fn lucky_dialog(props: LuckyDialogProps) -> impl IntoElement {
                         })))
                         .child(
                             ui::modal_footer().child(
-                                ui::btn(Variant::Outline, BtnSize::Sm)
+                                ui::btn(Variant::Outline, BtnSize::Default)
                                     .gap_1p5()
                                     .disabled(move || {
                                         !can_shuffle()
@@ -142,7 +142,7 @@ pub(super) fn lucky_dialog(props: LuckyDialogProps) -> impl IntoElement {
                                         )
                                         .otherwise(|| icon_sized(Icon::RefreshCw, 14.0)),
                                     )
-                                    .child(ui::btn_label("Shuffle again", BtnSize::Sm)),
+                                    .child(ui::btn_label("Shuffle again", BtnSize::Default)),
                             ),
                         ),
                 )
