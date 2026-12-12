@@ -6,10 +6,7 @@
 
 use crate::components::{MetadataFormValues, MetadataValue};
 use crate::model::category_schema::is_importable;
-use biblio_core::commands::{
-    processing::{DuplicateInfo, FilePreparedImport},
-    schemas::SchemaDefinition,
-};
+use biblio_core::commands::processing::{DuplicateInfo, FilePreparedImport};
 use std::collections::HashMap;
 use unicode_normalization::UnicodeNormalization;
 
@@ -398,10 +395,9 @@ pub fn settled_tab(counts: &Counts) -> Option<TabKey> {
 }
 
 /// What `handleFilesSelected` keeps: folder-scanned paths always, other
-/// paths when a schema accepts their extension. Answers the kept paths,
+/// paths when a category accepts their extension. Answers the kept paths,
 /// their folder roots, and how many were skipped.
 pub fn filter_importable(
-    schemas: &[SchemaDefinition],
     paths: Vec<String>,
     folder_roots: &HashMap<String, String>,
 ) -> (Vec<String>, HashMap<String, String>, usize) {
@@ -412,7 +408,7 @@ pub fn filter_importable(
         if let Some(root) = folder_roots.get(&path) {
             kept_roots.insert(path.clone(), root.clone());
             kept.push(path);
-        } else if is_importable(schemas, Some(&path)) {
+        } else if is_importable(Some(&path)) {
             kept.push(path);
         } else {
             skipped += 1;
@@ -423,9 +419,14 @@ pub fn filter_importable(
 
 /// The alert for unsupported files, v0.10.0's text.
 pub fn skipped_alert(skipped: usize) -> String {
+    let supported: Vec<String> = crate::model::category_schema::importable_extensions()
+        .into_iter()
+        .map(|e| format!(".{e}"))
+        .collect();
     format!(
-        "Skipped {skipped} unsupported file{}. Only .txt and comic archives (.cbz / .zip / .cbr / .rar) are supported.",
-        plural(skipped)
+        "Skipped {skipped} unsupported file{}. Only {} files and folders are supported.",
+        plural(skipped),
+        supported.join(" / ")
     )
 }
 
@@ -632,11 +633,9 @@ mod tests {
 
     #[test]
     fn the_importable_filter_trusts_folder_scans() {
-        let schemas = crate::model::category_schema::builtin_fallback();
         let mut roots = HashMap::new();
         roots.insert("/f/pages".to_string(), "/f".to_string());
         let (kept, kept_roots, skipped) = filter_importable(
-            schemas,
             vec!["/a.txt".into(), "/b.pdf".into(), "/f/pages".into()],
             &roots,
         );
@@ -645,7 +644,7 @@ mod tests {
         assert_eq!(skipped, 1);
         assert_eq!(
             skipped_alert(1),
-            "Skipped 1 unsupported file. Only .txt and comic archives (.cbz / .zip / .cbr / .rar) are supported."
+            "Skipped 1 unsupported file. Only .txt / .cbz / .zip / .cbr / .rar / .cb7 / .cbt / .tar / .7z files and folders are supported."
         );
         assert!(skipped_alert(2).starts_with("Skipped 2 unsupported files. "));
     }

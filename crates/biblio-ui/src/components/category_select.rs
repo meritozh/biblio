@@ -18,13 +18,7 @@ pub fn category_select(
     let choices = computed(move || {
         categories()
             .into_iter()
-            .map(|c| {
-                let label = match c.icon.as_deref().filter(|i| !i.is_empty()) {
-                    Some(icon) => format!("{icon}  {}", c.name),
-                    None => c.name.clone(),
-                };
-                Choice::new(c.id.to_string(), label)
-            })
+            .map(|c| Choice::new(c.id.to_string(), c.name))
             .collect::<Vec<_>>()
     });
     let chosen = computed(move || value().map(|id| SharedString::from(id.to_string())));

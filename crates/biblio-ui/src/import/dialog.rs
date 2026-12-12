@@ -14,8 +14,8 @@ use super::{
 };
 use crate::components::{MetadataFormProps, metadata_form, suggested_tag_chip};
 use crate::model::category_schema::{
-    CategorySchema, default_schema, schema_by_slug, schema_for_category_id, schema_for_path,
-    schema_step_enabled,
+    CategorySchema, default_schema, folder_schema, schema_for_category_id, schema_for_path,
+    schema_has_step,
 };
 use crate::ui::{self, BadgeVariant, BtnSize, Icon, Variant};
 use nsh_base::{button, tab, tabs, theme};
@@ -27,17 +27,16 @@ impl ImportController {
     /// category's, else the path's, else comic for a folder and the
     /// default otherwise.
     fn resolved_schema(self, item: &FileItem) -> CategorySchema {
-        let schemas = self.app.schemas.get();
         match item.form_values.category_id {
             Some(id) => self
                 .actions
                 .categories
-                .with(|c| schema_for_category_id(&schemas, Some(id), c)),
-            None => schema_for_path(&schemas, Some(&item.path)).unwrap_or_else(|| {
+                .with(|c| schema_for_category_id(Some(id), c)),
+            None => schema_for_path(Some(&item.path)).unwrap_or_else(|| {
                 if item.source_is_directory() {
-                    schema_by_slug(&schemas, Some("comic"))
+                    folder_schema()
                 } else {
-                    default_schema(&schemas)
+                    default_schema()
                 }
             }),
         }
@@ -539,13 +538,9 @@ impl ImportController {
                     i.suggested_tags.clone()
                 }),
             )
-            // VNDB enrichment is a pipeline step (migration v7 seeds it for
-            // galgame): disabling it in the schema editor hides the panel.
+            // VNDB enrichment is a step of the galgame category.
             .child(when(
-                move || {
-                    let schemas = self.app.schemas.get();
-                    slug.with(|s| schema_step_enabled(&schemas, Some(s), "vndb"))
-                },
+                move || slug.with(|s| schema_has_step(Some(s), "vndb")),
                 move || vndb_panel(self, vndb_path.clone(), item),
             ))
             .child(metadata_form(MetadataFormProps {

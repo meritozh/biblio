@@ -8,7 +8,9 @@ use super::state::{
     normalize_catalog_name, settled_tab, skipped_alert, status, to_process,
 };
 use crate::components::{FileActions, Handler, MetadataFormValues, reader};
-use crate::model::category_schema::{default_category_id_for_schema, schema_for_path};
+use crate::model::category_schema::{
+    default_category_id_for_schema, folder_schema, schema_for_path,
+};
 use crate::runtime::{Backend, backend, listen, run_service};
 use crate::store::{AppState, app};
 use crate::ui;
@@ -339,15 +341,14 @@ impl ImportController {
             .category_id
             .or_else(|| self.category_id.get_untracked())
             .or_else(|| {
-                let schemas = self.app.schemas.get_untracked();
                 let slug = if result.source_is_directory {
-                    Some("comic".to_owned())
+                    Some(folder_schema().slug)
                 } else {
-                    schema_for_path(&schemas, Some(&item_path)).map(|s| s.slug)
+                    schema_for_path(Some(&item_path)).map(|s| s.slug)
                 }?;
                 self.actions
                     .categories
-                    .with_untracked(|c| default_category_id_for_schema(&schemas, &slug, c))
+                    .with_untracked(|c| default_category_id_for_schema(&slug, c))
             });
         let duplicate = result.duplicate_of.is_some();
         batch(|| {
@@ -371,8 +372,7 @@ impl ImportController {
     /// the import worker. `folder_roots` maps each scanned path to the
     /// folder the user picked; empty for files.
     pub fn files_selected(self, paths: Vec<String>, folder_roots: HashMap<String, String>) {
-        let schemas = self.app.schemas.get_untracked();
-        let (kept, kept_roots, skipped) = filter_importable(&schemas, paths, &folder_roots);
+        let (kept, kept_roots, skipped) = filter_importable(paths, &folder_roots);
         if skipped > 0 {
             ui::alert(skipped_alert(skipped));
         }

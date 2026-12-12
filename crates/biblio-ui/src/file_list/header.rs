@@ -105,7 +105,9 @@ fn normal_bar(c: Controller) -> impl IntoElement {
             move || !show_collections.get(),
             move || {
                 button_with(Variant::Outline, BtnSize::Sm, None, "Select")
-                    .disabled(move || c.app.privacy_mode.get() || c.visible.with(|v| v.ids.is_empty()))
+                    .disabled(move || {
+                        c.app.privacy_mode.get() || c.visible.with(|v| v.ids.is_empty())
+                    })
                     .on_press(move || c.enter_selection_mode())
             },
         ))
@@ -115,10 +117,8 @@ fn normal_bar(c: Controller) -> impl IntoElement {
 fn file_controls(c: Controller) -> impl IntoElement {
     let app = c.app;
     let custom = computed(move || {
-        app.schemas.with(|schemas| {
-            app.categories.with(|categories| {
-                custom_sort_and_filter_fields(schemas, categories, app.selected_category_id.get())
-            })
+        app.categories.with(|categories| {
+            custom_sort_and_filter_fields(categories, app.selected_category_id.get())
         })
     });
     let favorite = computed(move || c.conditions().into_iter().find(is_favorite_filter));

@@ -1,6 +1,6 @@
-//! v0.10.0's `DynamicMetadataForm`: one section per form-visible field of
-//! the schema, built-in widgets for semantic fields and a typed control
-//! for each custom field. Controlled: it shows `values` and reports every
+//! v0.10.0's `DynamicMetadataForm`: one section per field of the
+//! category, built-in widgets for built-in fields and a typed control for
+//! each value field. Controlled: it shows `values` and reports every
 //! edit through `on_change`. The edit dialog and the import pipeline embed
 //! it, each with its own values and callbacks.
 
@@ -10,9 +10,11 @@ use super::{
     staged_cover_preview, tag_manager,
 };
 use crate::model::category_schema::{CategorySchema, FormFieldKey, schema_for_category_id};
-use crate::store::AppState;
 use crate::ui::{self, BtnSize, Choice, Variant};
-use biblio_core::commands::{Author, Category, Tag, schemas::SchemaFieldRow};
+use biblio_core::{
+    category::{Field, FieldKind, ValueType},
+    commands::{Author, Category, Tag},
+};
 use nsh_base::{input, theme};
 use nsh_core::{
     element::Input,
@@ -124,35 +126,11 @@ impl Form {
     }
 }
 
-/// `CUSTOM_TYPE_TO_METADATA`.
-fn metadata_type(field_type: &str) -> &'static str {
-    match field_type {
-        "number" | "rating" => "number",
-        "date" => "date",
-        "bool" => "boolean",
-        _ => "text",
-    }
-}
-
 /// What an `<input type="number">` lets through: digits, a sign, a point
 /// and an exponent.
 fn numeric_text(text: &str) -> bool {
     text.chars()
         .all(|c| c.is_ascii_digit() || matches!(c, '.' | '-' | '+' | 'e' | 'E'))
-}
-
-/// The options of an `enum` field (a JSON array of strings).
-fn enum_options(options: Option<&str>) -> Vec<String> {
-    serde_json::from_str::<serde_json::Value>(options.unwrap_or("[]"))
-        .ok()
-        .and_then(|v| v.as_array().cloned())
-        .map(|items| {
-            items
-                .into_iter()
-                .filter_map(|o| o.as_str().map(str::to_owned))
-                .collect()
-        })
-        .unwrap_or_default()
 }
 
 /// The image types the cover's file dialog offers, with their MIME type.
@@ -209,14 +187,12 @@ pub fn metadata_form(props: MetadataFormProps) -> AnyElement {
         change: Handler::new(props.on_change.clone()),
     };
     let categories = reader(props.categories.clone());
-    let schemas = use_context::<AppState>().map(|app| app.schemas);
     let schema = props.schema.clone();
     let resolved = computed(move || match &schema {
         Some(schema) => schema(),
         None => {
             let category_id = form.values.with(|v| v.category_id);
-            let all = schemas.map(|s| s.get()).unwrap_or_default();
-            categories.with(|c| schema_for_category_id(&all, category_id, c))
+            categories.with(|c| schema_for_category_id(category_id, c))
         }
     });
     let field_defs = computed(move || resolved.with(|s| s.field_defs.clone()));
@@ -228,14 +204,13 @@ pub fn metadata_form(props: MetadataFormProps) -> AnyElement {
     let props = Rc::new(props);
     let rows = {
         let props = props.clone();
-        move |def: ReadSignal<SchemaFieldRow>, _| {
+        move |def: ReadSignal<Field>, _| {
             let def = def.get_untracked();
-            match def.semantic.as_deref().map(FormFieldKey::parse) {
-                Some(Some(key)) => {
+            match def.kind {
+                FieldKind::Builtin(key) => {
                     builtin_field(key, form, categories, pending_category, &props).into_element()
                 }
-                Some(None) => view().into_element(),
-                None => custom_field(def, form).into_element(),
+                FieldKind::Value { ty, .. } => custom_field(def, ty, form).into_element(),
             }
         }
     };
@@ -245,12 +220,7 @@ pub fn metadata_form(props: MetadataFormProps) -> AnyElement {
         .gap_4()
         .child(each(
             field_defs,
-            |def: &SchemaFieldRow| {
-                format!(
-                    "{}|{:?}|{}|{}|{:?}",
-                    def.field_key, def.semantic, def.field_type, def.label, def.options
-                )
-            },
+            |def: &Field| format!("{}|{:?}", def.key, def.kind),
             rows,
         ))
         .child(move_dialog(
@@ -466,10 +436,10 @@ fn cover_field(form: Form, file_id: Option<i64>) -> View {
 /// `ENUM_EMPTY`: the "no value" choice of an enum select.
 const ENUM_EMPTY: &str = "__none__";
 
-/// The section of a custom field.
-fn custom_field(def: SchemaFieldRow, form: Form) -> View {
-    let key: Rc<str> = def.field_key.clone().into();
-    let data_type = metadata_type(&def.field_type);
+/// The section of a value field.
+fn custom_field(def: Field, ty: ValueType, form: Form) -> View {
+    let key: Rc<str> = def.key.into();
+    let data_type = ty.data_type();
     let value = {
         let key = key.clone();
         move || form.metadata(&key)
@@ -478,24 +448,20 @@ fn custom_field(def: SchemaFieldRow, form: Form) -> View {
         let key = key.clone();
         move |next: String| form.edit(|v| v.set_metadata(&key, next, data_type))
     };
-    let label = def.label.clone();
-    let control = match def.field_type.as_str() {
-        "number" => number_input(value, set).label(label.clone()).into_element(),
-        "rating" => number_input(value, set)
+    let label = def.label;
+    let control = match ty {
+        ValueType::Number => number_input(value, set).label(label).into_element(),
+        ValueType::Rating => number_input(value, set)
             .placeholder("0–5")
-            .label(label.clone())
+            .label(label)
             .into_element(),
-        "date" => bound_input(value, set)
+        ValueType::Date => bound_input(value, set)
             .placeholder("YYYY-MM-DD")
-            .label(label.clone())
+            .label(label)
             .into_element(),
-        "enum" => {
+        ValueType::Enum(options) => {
             let mut choices = vec![Choice::new(ENUM_EMPTY, "—")];
-            choices.extend(
-                enum_options(def.options.as_deref())
-                    .into_iter()
-                    .map(|o| Choice::new(o.clone(), o)),
-            );
+            choices.extend(options.iter().map(|o| Choice::new(*o, *o)));
             let chosen = computed(move || {
                 let v = value();
                 Some(SharedString::from(if v.is_empty() {
@@ -505,7 +471,7 @@ fn custom_field(def: SchemaFieldRow, form: Form) -> View {
                 }))
             });
             ui::select_field(move || choices.clone(), move || chosen.get(), "")
-                .accessibility_label(label.clone())
+                .accessibility_label(label)
                 .on_change(move |next: &Option<SharedString>| {
                     let next = next.as_deref().unwrap_or(ENUM_EMPTY);
                     set(if next == ENUM_EMPTY {
@@ -516,12 +482,12 @@ fn custom_field(def: SchemaFieldRow, form: Form) -> View {
                 })
                 .into_element()
         }
-        "bool" => ui::toggle_switch(move || value() == "true")
+        ValueType::Bool => ui::toggle_switch(move || value() == "true")
             .self_start()
-            .accessibility_label(label.clone())
+            .accessibility_label(label)
             .on_change(move |on: &bool| set(on.to_string()))
             .into_element(),
-        _ => bound_input(value, set).label(label.clone()).into_element(),
+        ValueType::Text => bound_input(value, set).label(label).into_element(),
     };
     section(label, control)
 }
@@ -615,19 +581,12 @@ mod tests {
     }
 
     #[test]
-    fn custom_types_map_onto_metadata_types() {
-        assert_eq!(metadata_type("rating"), "number");
-        assert_eq!(metadata_type("bool"), "boolean");
-        assert_eq!(metadata_type("enum"), "text");
-        assert_eq!(metadata_type("date"), "date");
-        assert_eq!(metadata_type("whatever"), "text");
-    }
-
-    #[test]
-    fn enum_options_keep_only_strings() {
-        assert_eq!(enum_options(Some(r#"["a", 2, "b"]"#)), vec!["a", "b"]);
-        assert!(enum_options(Some("not json")).is_empty());
-        assert!(enum_options(None).is_empty());
+    fn value_types_map_onto_metadata_types() {
+        assert_eq!(ValueType::Rating.data_type(), "number");
+        assert_eq!(ValueType::Bool.data_type(), "boolean");
+        assert_eq!(ValueType::Enum(&["a"]).data_type(), "text");
+        assert_eq!(ValueType::Date.data_type(), "date");
+        assert_eq!(ValueType::Text.data_type(), "text");
     }
 
     #[test]

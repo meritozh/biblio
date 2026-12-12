@@ -7,7 +7,7 @@
 use biblio_core::{
     Library,
     commands::{
-        author::author_create, category::category_create, file::create_replace::file_create,
+        author::author_create, category::category_for_slug, file::create_replace::file_create,
         settings::settings_set, tag::tag_create,
     },
 };
@@ -45,7 +45,7 @@ fn seed() -> Profile {
         )
         .await
         .unwrap();
-        let books = category_create(lib.clone(), "Books".into(), None, "novel".into(), None)
+        let books = category_for_slug(lib.clone(), "novel".into())
             .await
             .unwrap()
             .id;
@@ -243,6 +243,10 @@ fn a_saved_filter_outlives_a_restart_on_the_same_profile() -> Result<(), String>
     app.press("role:button[Apply]")?;
     wait_listed(&mut app, &["Foundation"])?;
     app.wait_for("label:Remove Favorites only")?;
+    // The category remembers its view: clear the filter so the next
+    // session opens unfiltered.
+    app.press("label:Remove Favorites only")?;
+    wait_listed(&mut app, &["Dune", "Foundation", "Emma"])?;
 
     // Deleting it empties the list of presets, and it stays deleted.
     app.press("text:Filter")?;
@@ -358,7 +362,7 @@ fn seed_many_tokens() -> Profile {
         )
         .await
         .unwrap();
-        let books = category_create(lib.clone(), "Books".into(), None, "novel".into(), None)
+        let books = category_for_slug(lib.clone(), "novel".into())
             .await
             .unwrap()
             .id;

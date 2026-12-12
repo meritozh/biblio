@@ -11,14 +11,9 @@ pub async fn file_get(app: Library, id: i64) -> Result<FileWithDetails, String> 
     .map_err(|e| e.to_string())?
     .ok_or("File not found")?;
 
-    let category: Option<Category> = if let Some(cat_id) = file.category_id {
-        sqlx::query_as("SELECT id, name, description, icon, is_default, folder_name, schema_slug, view_config, created_at FROM categories WHERE id = ?")
-            .bind(cat_id)
-            .fetch_optional(&pool)
-            .await
-            .map_err(|e| e.to_string())?
-    } else {
-        None
+    let category: Option<Category> = match file.category_id {
+        Some(cat_id) => crate::commands::category::category_row(&pool, cat_id).await?,
+        None => None,
     };
 
     let tags: Vec<Tag> = sqlx::query_as(
@@ -171,21 +166,10 @@ pub async fn file_create(
     // legacy `_uncategorized` fallback was retired once the migration
     // helper moved every existing null row into the `novel` category.
     let cat_id = category_id.ok_or_else(|| "CATEGORY_REQUIRED".to_string())?;
-    let cat_result: Option<(Option<String>, String, String)> =
-        sqlx::query_as("SELECT folder_name, name, schema_slug FROM categories WHERE id = ?")
-            .bind(cat_id)
-            .fetch_optional(&pool)
-            .await
-            .map_err(|e| e.to_string())?;
-
-    let (folder_name, schema_slug) = match cat_result {
-        Some((Some(folder), _, slug)) => (folder, slug.to_ascii_lowercase()),
-        Some((None, name, slug)) => (sanitize_folder_name(&name), slug.to_ascii_lowercase()),
-        None => return Err("CATEGORY_NOT_FOUND".to_string()),
-    };
+    let category = crate::category::of_row(&pool, cat_id).await?;
 
     // Create destination folder if needed
-    let dest_folder = storage_canonical.join(&folder_name);
+    let dest_folder = storage_canonical.join(category.folder);
     if !dest_folder.exists() {
         fs::create_dir_all(&dest_folder).map_err(|e| format!("Failed to create folder: {}", e))?;
     }
@@ -262,15 +246,13 @@ pub async fn file_create(
     // a DB failure orphaned the bytes (move mode) or left a row with partial
     // children (a mid-loop child-insert failure).
     let final_path = if source_is_dir {
-        // Both comic and galgame folder imports zip on commit. Comics keep
-        // only image files (`zip_image_dir`); galgames archive the whole
-        // directory tree verbatim (`zip_dir`) since a game is more than its
-        // images. Other schemas don't accept directory inputs (validated at
-        // import time), so this binary split is exhaustive in practice.
-        if schema_slug == crate::schema::GALGAME {
-            zip_dir(&source_canonical, &dest_path)?
-        } else {
-            zip_image_dir(&source_canonical, &dest_path)?
+        // Folder imports zip on commit. Image-leaf folders (comics) keep
+        // only image files (`zip_image_dir`); whole folders (galgames) are
+        // archived verbatim (`zip_dir`) since a game is more than its
+        // images. A category that only walks folders imports none itself.
+        match category.folders {
+            crate::category::Folders::Whole => zip_dir(&source_canonical, &dest_path)?,
+            _ => zip_image_dir(&source_canonical, &dest_path)?,
         }
     } else {
         // Copy (not move) so the source survives a rolled-back transaction;
@@ -536,19 +518,9 @@ async fn relocate_file_to_category_folder(
         .map_err(|e| format!("Failed to resolve storage path: {}", e))?;
     let storage_canonical_str = storage_canonical.to_string_lossy().to_string();
 
-    let cat_row: Option<(Option<String>, String)> =
-        sqlx::query_as("SELECT folder_name, name FROM categories WHERE id = ?")
-            .bind(target_category_id)
-            .fetch_optional(pool)
-            .await
-            .map_err(|e| e.to_string())?;
-    let folder_name = match cat_row {
-        Some((Some(folder), _)) => folder,
-        Some((None, name)) => sanitize_folder_name(&name),
-        None => return Err("CATEGORY_NOT_FOUND".to_string()),
-    };
+    let category = crate::category::of_row(pool, target_category_id).await?;
 
-    let dest_folder = storage_canonical.join(&folder_name);
+    let dest_folder = storage_canonical.join(category.folder);
     if !dest_folder.exists() {
         fs::create_dir_all(&dest_folder).map_err(|e| format!("Failed to create folder: {}", e))?;
     }

@@ -9,9 +9,8 @@ use biblio_core::{
     Library,
     commands::{
         cache::CopyState,
-        category::category_create,
+        category::category_for_slug,
         file::create_replace::{file_create, file_get},
-        schemas::schema_list,
         settings::settings_set,
     },
     manga_reader::{
@@ -184,18 +183,16 @@ struct Comics {
     _dir: tempfile::TempDir,
     profile: PathBuf,
     paths: Vec<(i64, PathBuf)>,
+    /// The sidebar label of the category the items are in.
+    category: &'static str,
 }
 
 impl Comics {
     fn new(items: &[(&str, &str, Vec<u8>)]) -> Self {
-        Self::with_schema("Comics", "comic", items)
+        Self::with_schema("comic", items)
     }
 
-    fn with_schema(
-        cat_name: &str,
-        schema_slug: &str,
-        items: &[(&str, &str, Vec<u8>)],
-    ) -> Self {
+    fn with_schema(schema_slug: &str, items: &[(&str, &str, Vec<u8>)]) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let profile = dir.path().join("config");
         let storage = dir.path().join("storage");
@@ -210,16 +207,10 @@ impl Comics {
             )
             .await
             .unwrap();
-            let category = category_create(
-                db.clone(),
-                cat_name.into(),
-                None,
-                schema_slug.into(),
-                None,
-            )
-            .await
-            .unwrap()
-            .id;
+            let category = category_for_slug(db.clone(), schema_slug.into())
+                .await
+                .unwrap()
+                .id;
             let mut out = Vec::new();
             for (title, filename, bytes) in items {
                 let p = sources.join(filename);
@@ -250,6 +241,7 @@ impl Comics {
             _dir: dir,
             profile,
             paths,
+            category: biblio_core::category::for_slug(schema_slug).label,
         }
     }
 
@@ -257,13 +249,18 @@ impl Comics {
         self.window_with(|| {})
     }
 
+    /// The app with the items' category selected.
     fn window_with(&self, setup: impl Fn() + Send + Sync + 'static) -> Headless {
         let root = biblio_ui::root_with(&self.profile, setup).unwrap();
-        Headless::start(EngineConfig {
+        let mut w = Headless::start(EngineConfig {
             viewport: size(px(1100.), px(760.)),
             ..EngineConfig::new(root)
         })
-        .unwrap()
+        .unwrap();
+        let row = format!("text:{}", self.category);
+        w.wait_for_within(&row, Duration::from_secs(20)).unwrap();
+        w.press(&row).unwrap();
+        w
     }
 
     fn state(&self, index: usize) -> MangaReaderState {
@@ -458,6 +455,8 @@ fn resumes_manga_page_and_book_overrides_across_reopen() -> Result<(), String> {
             ..EngineConfig::new(root)
         })
         .unwrap();
+        w.wait_for_within("text:Comic", Duration::from_secs(20))?;
+        w.press("text:Comic")?;
         open(&mut w, "Resume Manga")?;
         w.wait_for("id:manga-page-1")?;
         // Advance to 2-3, then toggle cover offset ('o') so spreads become [1-2], [3-4]
@@ -628,9 +627,7 @@ fn imports_and_opens_cbt_cb7_tar_comic_formats() -> Result<(), String> {
     let tar = stored_tar(&[("002.png", &p2), ("001.png", &p1), ("003.png", &p3)]);
     let comics = Comics::new(&[("TAR Manga", "volume.cbt", tar)]);
 
-    let schemas = with_db(&comics.profile, async |db| schema_list(db).await.unwrap());
     let (kept, _, skipped) = filter_importable(
-        &schemas,
         vec![
             "/tmp/a.cb7".into(),
             "/tmp/b.cbt".into(),
@@ -666,7 +663,7 @@ fn settings_manga_tab_remote_download_galgame_isolation_and_error_retry() -> Res
 
     // 2. Galgame .zip isolation (never opens Manga Reader)
     let galgame_zip = stored_zip(&[("001.png", solid_png(60, 90, [10, 20, 30]))]);
-    let games = Comics::with_schema("Games", "galgame", &[("MyGame", "game.zip", galgame_zip)]);
+    let games = Comics::with_schema("galgame", &[("MyGame", "game.zip", galgame_zip)]);
     let mut w = games.window();
     open(&mut w, "MyGame")?;
     pause(&mut w);

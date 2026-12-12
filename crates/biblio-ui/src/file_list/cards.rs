@@ -191,66 +191,61 @@ fn file_card_content(props: FileCardProps) -> View {
     let is_novel = computed(move || slug.with(|s| s == "novel"));
     let card_fields = computed(move || {
         let category_id = file.with(|f| f.as_ref().and_then(|f| f.category_id));
-        state.schemas.with(|schemas| {
-            state.categories.with(|categories| {
-                schema_for_category_id(schemas, category_id, categories).card_fields
-            })
-        })
+        state
+            .categories
+            .with(|categories| schema_for_category_id(category_id, categories).card_fields)
     });
 
     let click = on_card_click.clone();
-    let main = button()
-        .w_full()
-        .h_full()
-        .gap_2()
-        .p_2()
-        .rounded_xl()
-        .transition_colors()
-        .duration(120.0)
-        .ease_out()
-        .hover(|s| s.bg(move || theme().secondary.opacity(0.6)))
-        .focus_visible(|s| s.outline(px(2.0)).outline_color(move || theme().ring))
-        .style_when(is_selected, |s| {
-            s.bg(move || ui::token("primary-container"))
-                .outline(px(1.0))
-                .outline_color(move || theme().primary)
-        })
-        .accessibility_label(move || -> Option<SharedString> {
-            let name = name();
-            Some(if selection_mode.get() {
-                format!("Toggle selection of {name}").into()
-            } else {
-                format!("View {name}").into()
+    let main =
+        button()
+            .w_full()
+            .h_full()
+            .gap_2()
+            .p_2()
+            .rounded_xl()
+            .transition_colors()
+            .duration(120.0)
+            .ease_out()
+            .hover(|s| s.bg(move || theme().secondary.opacity(0.6)))
+            .focus_visible(|s| s.outline(px(2.0)).outline_color(move || theme().ring))
+            .style_when(is_selected, |s| {
+                s.bg(move || ui::token("primary-container"))
+                    .outline(px(1.0))
+                    .outline_color(move || theme().primary)
             })
-        })
-        .selected(move || selection_mode.get() && is_selected.get())
-        .on_press(move || {
-            if let Some(f) = file.get_untracked() {
-                click(f);
-            }
-        })
-        .child(
-            view()
-                .relative()
-                .w_full()
-                .aspect_ratio(2.0 / 3.0)
-                .rounded_xl()
-                .overflow_hidden()
-                .border_1()
-                .border_color(move || theme().border)
-                .bg(move || theme().card)
-                .items_center()
-                .justify_center()
-                .child(
-                    when(is_novel, move || novel_cover_of(file, true))
-                        .otherwise(move || artwork_cover(backend, move || id.get(), true)),
-                )
-                .child(
-                    view()
-                        .absolute()
-                        .bottom(px(7.0))
-                        .left(px(10.0))
-                        .child(card_status_styled(
+            .accessibility_label(move || -> Option<SharedString> {
+                let name = name();
+                Some(if selection_mode.get() {
+                    format!("Toggle selection of {name}").into()
+                } else {
+                    format!("View {name}").into()
+                })
+            })
+            .selected(move || selection_mode.get() && is_selected.get())
+            .on_press(move || {
+                if let Some(f) = file.get_untracked() {
+                    click(f);
+                }
+            })
+            .child(
+                view()
+                    .relative()
+                    .w_full()
+                    .aspect_ratio(2.0 / 3.0)
+                    .rounded_xl()
+                    .overflow_hidden()
+                    .border_1()
+                    .border_color(move || theme().border)
+                    .bg(move || theme().card)
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        when(is_novel, move || novel_cover_of(file, true))
+                            .otherwise(move || artwork_cover(backend, move || id.get(), true)),
+                    )
+                    .child(view().absolute().bottom(px(7.0)).left(px(10.0)).child(
+                        card_status_styled(
                             move || file.with(|f| f.as_ref().and_then(|f| f.storage_kind.clone())),
                             is_uploading,
                             move || {
@@ -418,11 +413,9 @@ fn file_card_content(props: FileCardProps) -> View {
 /// The slug of a category's schema (`schemaForCategoryId(..).slug`),
 /// tracked.
 fn schema_slug(state: AppState, category_id: Option<i64>) -> String {
-    state.schemas.with(|schemas| {
-        state
-            .categories
-            .with(|categories| schema_for_category_id(schemas, category_id, categories).slug)
-    })
+    state
+        .categories
+        .with(|categories| schema_for_category_id(category_id, categories).slug)
 }
 
 /// `CardField`: one body row, or nothing when the file has no value.
@@ -842,7 +835,9 @@ fn novel_cover_with_inset(
                                                     .font_weight(FontWeight::MEDIUM)
                                                     .number_of_lines(1u32)
                                                     .text_overflow(EllipsizeMode::Tail)
-                                                    .text_color(move || token("on-surface-variant")),
+                                                    .text_color(move || {
+                                                        token("on-surface-variant")
+                                                    }),
                                             )
                                     }))
                                     .into_element()
@@ -977,16 +972,13 @@ pub fn collection_card(
 ) -> View {
     let state = app();
     let collection: Reader<Option<Collection>> = std::rc::Rc::new(collection);
-    view()
-        .w(px(CARD_WIDTH))
-        .h(px(CARD_HEIGHT))
-        .child(
-            when(
-                move || state.privacy_mode.get(),
-                collection_card_placeholder,
-            )
-            .otherwise(move || collection_card_content(collection.clone(), on_open.clone())),
+    view().w(px(CARD_WIDTH)).h(px(CARD_HEIGHT)).child(
+        when(
+            move || state.privacy_mode.get(),
+            collection_card_placeholder,
         )
+        .otherwise(move || collection_card_content(collection.clone(), on_open.clone())),
+    )
 }
 
 fn collection_card_content(

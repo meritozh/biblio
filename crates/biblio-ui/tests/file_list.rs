@@ -7,7 +7,7 @@
 use biblio_core::{
     Library,
     commands::{
-        Tag, category::category_create, file::collections::Collection,
+        Tag, category::category_for_slug, file::collections::Collection,
         file::create_replace::file_create, settings::settings_set,
     },
 };
@@ -49,7 +49,7 @@ fn seed(count: usize) -> (tempfile::TempDir, tempfile::TempDir) {
         )
         .await
         .unwrap();
-        let category = category_create(lib.clone(), "Comics".into(), None, "comic".into(), None)
+        let category = category_for_slug(lib.clone(), "comic".into())
             .await
             .unwrap();
         for name in (0..count).map(name_of) {
@@ -116,7 +116,6 @@ fn page(page_size: i32) -> impl IntoElement {
     provide_context(state);
     let store = provide_file_store();
     let queues = provide_transfers();
-    state.load_schemas();
     state.load_categories();
     let backend = backend();
 
@@ -544,7 +543,6 @@ fn Filtered(props: FilteredProps) -> impl IntoElement {
             provide_context(state);
             provide_file_store();
             provide_transfers();
-            state.load_schemas();
             let back = signal(0_u32);
             view()
                 .flex_1()

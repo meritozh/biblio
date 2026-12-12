@@ -1,14 +1,13 @@
 //! App-wide state: v0.10.0's `appStore` (categories, the selected
-//! category, whether Settings is open), `schemaStore`, and the route the
-//! TanStack router held. One store per window, made by the root.
+//! category, whether Settings is open) and the route the TanStack router
+//! held. One store per window, made by the root.
 
 use crate::runtime::{Backend, backend, run_service};
 use biblio_core::{
     Library,
     commands::{
         Category,
-        category::category_list,
-        schemas::{SchemaDefinition, schema_list},
+        category::{category_list, category_view_config_set},
         settings::{settings_get, settings_set},
     },
 };
@@ -96,8 +95,6 @@ impl<T: Send + 'static> Drop for CoalescingWriter<T> {
 pub enum Route {
     /// `/`: the library of the selected category.
     Library,
-    Categories,
-    Schemas,
     Tags,
     Authors,
     Cleanup,
@@ -114,7 +111,6 @@ pub struct AppState {
     /// Bumped by every sidebar navigation, so following a link to the
     /// current page opens it afresh, as a router link did.
     pub visit: Signal<u64>,
-    pub schemas: Signal<Vec<SchemaDefinition>>,
     /// Whether `categories` has loaded once (the Library's "No categories
     /// yet" waits for it).
     pub categories_loaded: Signal<bool>,
@@ -124,6 +120,9 @@ pub struct AppState {
     pub privacy_mode_loaded: Signal<bool>,
     privacy_mode_version: Signal<u64>,
     privacy_mode_writer: Stored<CoalescingWriter<(Library, bool)>>,
+    /// Persists the categories' remembered views (every category's, so a
+    /// coalesced write never drops another category's change).
+    view_writer: Stored<CoalescingWriter<(Library, Vec<(i64, Option<String>)>)>>,
     owner: Owner,
     backend: Backend,
 }
@@ -138,7 +137,6 @@ impl AppState {
             settings_open: signal(false),
             route: signal(Route::Library),
             visit: signal(0),
-            schemas: signal_with(Vec::new(), SignalEquals::Never),
             categories_loaded: signal(false),
             privacy_mode: signal(false),
             privacy_mode_loaded: signal(false),
@@ -150,6 +148,17 @@ impl AppState {
                         settings_set(lib, PRIVACY_MODE_KEY.into(), value.into()).await
                     {
                         log::error!("settings_set({PRIVACY_MODE_KEY}) failed: {error}");
+                    }
+                },
+            )),
+            view_writer: stored(CoalescingWriter::new(
+                |(lib, views): (Library, Vec<(i64, Option<String>)>)| async move {
+                    for (id, view_config) in views {
+                        if let Err(error) =
+                            category_view_config_set(lib.clone(), id, view_config).await
+                        {
+                            log::error!("category_view_config_set({id}) failed: {error}");
+                        }
                     }
                 },
             )),
@@ -192,6 +201,28 @@ impl AppState {
             .with(|writer| writer.push((lib, enabled)));
     }
 
+    /// Remembers `view_config` as the view category `id` opens in, in the
+    /// list now and in the library.
+    pub fn remember_view(self, id: i64, view_config: Option<String>) {
+        let changed = self.categories.with_untracked(|all| {
+            all.iter()
+                .any(|c| c.id == id && c.view_config != view_config)
+        });
+        if !changed {
+            return;
+        }
+        self.categories.update(|all| {
+            if let Some(c) = all.iter_mut().find(|c| c.id == id) {
+                c.view_config = view_config;
+            }
+        });
+        let views = self
+            .categories
+            .with_untracked(|all| all.iter().map(|c| (c.id, c.view_config.clone())).collect());
+        let lib = self.backend.library();
+        self.view_writer.with(|writer| writer.push((lib, views)));
+    }
+
     /// `loadCategories`: reloads the list and snaps the selection to a
     /// category that still exists (the first one, or none).
     pub fn load_categories(self) {
@@ -213,15 +244,6 @@ impl AppState {
                 });
             },
             |error| log::error!("category_list failed: {error}"),
-        );
-    }
-
-    /// `loadSchemas`.
-    pub fn load_schemas(self) {
-        self.backend.run(
-            schema_list,
-            move |schemas: Vec<SchemaDefinition>| self.schemas.set(schemas),
-            |error| log::error!("schema_list failed: {error}"),
         );
     }
 

@@ -102,6 +102,9 @@ pub struct FileListProps {
     pub on_view_mode_change: Option<Callback<ViewMode>>,
     /// Shows the View select (with `on_view_mode_change`).
     pub view_mode_available: Reader<bool>,
+    /// Told after the user changes the sort, the conditions or the view
+    /// mode, not after the list's own reset on a new `filter_key`.
+    pub on_view_edited: Option<Rc<dyn Fn()>>,
     /// The collection cards of a grouped view; `None` shows files.
     pub collections: Reader<Option<Vec<Collection>>>,
     pub on_open_collection: Option<Callback<Collection>>,
@@ -142,6 +145,7 @@ impl Default for FileListProps {
             view_mode: reader(|| ViewMode::Flat),
             on_view_mode_change: None,
             view_mode_available: reader(|| false),
+            on_view_edited: None,
             collections: reader(|| None),
             on_open_collection: None,
             breadcrumb: reader(|| None),
