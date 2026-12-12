@@ -11,6 +11,11 @@ macro_rules! icons {
             pub fn svg(self) -> &'static str {
                 match self { $(Icon::$name => include_str!(concat!("../../resources/icons/", $file, ".svg")),)* }
             }
+
+            /// The icon of a file name in `resources/icons/` (`book-open`).
+            pub fn named(name: &str) -> Option<Icon> {
+                match name { $($file => Some(Icon::$name),)* _ => None }
+            }
         }
     };
 }

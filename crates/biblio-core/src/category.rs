@@ -37,6 +37,8 @@ pub struct Spec {
     pub reader: Reader,
     /// The view it opens in until the user picks another.
     pub view: View,
+    /// How the interface draws it.
+    pub look: Look,
     pub(crate) pipeline: fn() -> PipelineBuilder,
 }
 
@@ -98,6 +100,29 @@ pub enum Reader {
     External,
     /// `.zip`/`.rar`/`.7z`/`.tar` archives open in the manga reader.
     Manga,
+}
+
+/// How the interface draws a category. The names refer to `biblio-ui`'s
+/// resources: a Lucide icon in `resources/icons/` and a color token in
+/// `resources/theme.json`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Look {
+    /// The icon of its sidebar row.
+    pub icon: &'static str,
+    /// Its accent color: sidebar icon, card imprint, favorite star.
+    pub accent: &'static str,
+    /// How its file and collection cards draw a cover.
+    pub cover: CoverStyle,
+}
+
+/// How a card draws a file's cover.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CoverStyle {
+    /// A typeset title page with an inner hairline frame, from the title
+    /// and authors alone.
+    Typeset,
+    /// The file's cover artwork.
+    Artwork,
 }
 
 /// A file list view, in the strings `categories.view_config` stores.
@@ -283,6 +308,11 @@ pub const NOVEL: Spec = Spec {
     steps: &[step::FILENAME, step::CONTENT],
     reader: Reader::External,
     view: BY_NAME,
+    look: Look {
+        icon: "book-open",
+        accent: "novel",
+        cover: CoverStyle::Typeset,
+    },
     pipeline: nodes::novel_pipeline,
 };
 
@@ -306,6 +336,11 @@ pub const COMIC: Spec = Spec {
     ],
     reader: Reader::Manga,
     view: BY_NAME,
+    look: Look {
+        icon: "layers",
+        accent: "comic",
+        cover: CoverStyle::Artwork,
+    },
     pipeline: nodes::comic_pipeline,
 };
 
@@ -325,6 +360,11 @@ pub const GALGAME: Spec = Spec {
     steps: &[step::GAME_FILENAME, step::VNDB],
     reader: Reader::External,
     view: BY_NAME,
+    look: Look {
+        icon: "sparkles",
+        accent: "galgame",
+        cover: CoverStyle::Artwork,
+    },
     pipeline: nodes::galgame_pipeline,
 };
 

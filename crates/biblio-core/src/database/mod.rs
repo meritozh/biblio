@@ -243,6 +243,23 @@ fn get_migrations() -> Vec<Migration> {
                   ALTER TABLE categories DROP COLUMN is_default;\
                   ALTER TABLE categories DROP COLUMN folder_name;",
         },
+        Migration {
+            version: 15,
+            description: "drop legacy prompt columns",
+            // `(schema_slug, step)` has keyed prompts since the schema-slug
+            // refactor; `mime_group` and `category` were only written. A
+            // legacy row without a slug takes the one its `mime_group`
+            // names, inactive, as such rows were never looked up.
+            sql: "UPDATE prompts SET is_default = 0, schema_slug = CASE mime_group \
+                      WHEN 'archive' THEN 'comic' \
+                      WHEN 'image_folder' THEN 'comic' \
+                      WHEN 'game' THEN 'galgame' \
+                      ELSE 'novel' END \
+                  WHERE schema_slug IS NULL;\
+                  DROP INDEX IF EXISTS idx_prompts_mime_step;\
+                  ALTER TABLE prompts DROP COLUMN mime_group;\
+                  ALTER TABLE prompts DROP COLUMN category;",
+        },
     ]
 }
 
@@ -408,7 +425,7 @@ mod tests {
         populate_legacy_database(dir.path(), 1).await.close().await;
         for _ in 0..2 {
             let pool = open(dir.path()).await.unwrap();
-            assert_ledger(&pool, 14).await;
+            assert_ledger(&pool, 15).await;
             assert_legacy_data(&pool).await;
             let categories: Vec<(String, String, Option<String>)> =
                 sqlx::query_as("SELECT schema_slug, name, view_config FROM categories ORDER BY id")
@@ -514,7 +531,7 @@ mod tests {
             .unwrap();
         old.close().await;
         let upgraded = open(dir.path()).await.unwrap();
-        assert_ledger(&upgraded, 14).await;
+        assert_ledger(&upgraded, 15).await;
         assert_legacy_data(&upgraded).await;
         upgraded.close().await;
     }
@@ -692,7 +709,7 @@ mod tests {
                     .collect()
             })
             .collect();
-        assert_eq!(ours.len(), 14);
+        assert_eq!(ours.len(), 15);
         assert_eq!(&ours[..MAIN.len()], &MAIN[..]);
     }
 
@@ -724,7 +741,7 @@ mod tests {
         db.close().await;
 
         let db = open(dir.path()).await.unwrap();
-        assert_ledger(&db, 14).await;
+        assert_ledger(&db, 15).await;
         let categories: Vec<(i64, String, String, Option<String>)> = sqlx::query_as(
             "SELECT id, name, schema_slug, view_config FROM categories ORDER BY schema_slug",
         )
@@ -791,6 +808,53 @@ mod tests {
                 .execute(&db)
                 .await;
         assert!(duplicate.is_err(), "one category per kind");
+        db.close().await;
+    }
+
+    #[tokio::test]
+    async fn migration_v15_keys_legacy_prompts_by_category_and_drops_their_old_columns() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = open_through(dir.path(), 14).await.unwrap();
+        sqlx::raw_sql(
+            "INSERT INTO prompts (name, content, category, is_default, mime_group, step, schema_slug) VALUES
+                ('Old archive names', 'rules', 'archive_filename', 1, 'archive', 'filename', NULL),
+                ('Old text names', 'rules', 'filename', 0, 'text', 'filename', NULL);",
+        )
+        .execute(&db)
+        .await
+        .unwrap();
+        db.close().await;
+
+        let db = open(dir.path()).await.unwrap();
+        assert_ledger(&db, 15).await;
+        let legacy: Vec<(String, String, bool)> = sqlx::query_as(
+            "SELECT name, schema_slug, is_default FROM prompts WHERE name LIKE 'Old %' ORDER BY name",
+        )
+        .fetch_all(&db)
+        .await
+        .unwrap();
+        assert_eq!(
+            legacy,
+            [
+                ("Old archive names".into(), "comic".into(), false),
+                ("Old text names".into(), "novel".into(), false),
+            ]
+        );
+        let unslugged: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM prompts WHERE schema_slug IS NULL")
+                .fetch_one(&db)
+                .await
+                .unwrap();
+        assert_eq!(unslugged, 0);
+        let columns: Vec<String> =
+            sqlx::query_scalar("SELECT name FROM pragma_table_info('prompts')")
+                .fetch_all(&db)
+                .await
+                .unwrap();
+        assert!(
+            !columns.iter().any(|c| c == "mime_group" || c == "category"),
+            "{columns:?}"
+        );
         db.close().await;
     }
 

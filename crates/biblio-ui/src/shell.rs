@@ -224,13 +224,7 @@ fn category_row(
     let icon_view = dynamic(move || {
         let slug = category.with(|c| c.schema_slug.clone());
         untracked(move || {
-            let glyph = match slug.as_str() {
-                "novel" => Icon::BookOpen,
-                "comic" => Icon::Layers,
-                "galgame" => Icon::Sparkles,
-                _ => Icon::Folder,
-            };
-            icon(glyph)
+            icon(ui::schema_icon(&slug))
                 .text_color(move || ui::schema_color(&slug))
                 .into_element()
         })
