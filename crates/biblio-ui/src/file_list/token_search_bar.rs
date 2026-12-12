@@ -29,6 +29,7 @@ const DEBOUNCE: Duration = Duration::from_millis(300);
 const SUGGESTION_ROW_HEIGHT: f32 = 32.0;
 const SUGGESTION_LIST_PAD: f32 = 4.0;
 const SUGGESTION_LIST_MAX_HEIGHT: f32 = 240.0;
+const CHIP_MAX_WIDTH: f32 = 240.0;
 
 /// What the bar reads and reports. The conditions are the ones the filter
 /// popover edits; the bar adds and removes chips through
@@ -435,30 +436,41 @@ fn bind_keys(bar: Bar, focused: Signal<bool>, page: Memo<SuggestionPage>) {
 /// A condition chip with its remove button.
 fn chip(bar: Bar, c: ReadSignal<Condition>, describe: Rc<dyn Fn(&Condition) -> String>) -> View {
     let label = move || c.with(|c| describe(c));
+    let tooltip_label = label.clone();
     let remove_label = {
         let label = label.clone();
         move || -> Option<SharedString> { Some(format!("Remove {}", label()).into()) }
     };
     view()
+        .test_id("token-search-chip")
         .flex_row()
         .items_center()
         .gap_1()
         .h_6()
-        .max_w(px(180.0))
+        .flex_shrink(1.0)
+        .min_w(px(0.0))
+        .max_w(px(CHIP_MAX_WIDTH))
         .px(px(6.0))
         .rounded_md()
+        .overflow_hidden()
         .border_1()
         .border_color(move || theme().border)
         .bg(move || token("primary-container"))
         .child(
             crate::ui::mono(label)
+                .flex_shrink(1.0)
+                .min_w(px(0.0))
                 .text_size(px(11.0))
                 .font_weight(FontWeight::MEDIUM)
-                .number_of_lines(1u32)
-                .text_color(move || token("on-primary-container")),
+                .truncate()
+                .text_color(move || token("on-primary-container"))
+                .tooltip(crate::ui::hint(move || SharedString::from(tooltip_label()))),
         )
         .child(
             button()
+                .flex_shrink_0()
+                .items_center()
+                .justify_center()
                 .p(px(2.0))
                 .rounded_sm()
                 .text_color(move || theme().muted_foreground)

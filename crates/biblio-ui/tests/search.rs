@@ -91,15 +91,19 @@ fn seed() -> Profile {
     }
 }
 
-/// The app on `profile`, with its storage (`nsh/storage`) in the
-/// profile's `desktop` folder as the launcher keeps it.
-fn start(profile: &Path) -> Headless {
+fn start_with_viewport(profile: &Path, viewport: Size<Points>) -> Headless {
     Headless::start(EngineConfig {
-        viewport: Size::new(Points(1280.0), Points(800.0)),
+        viewport,
         data_dir: Some(profile.join("desktop")),
         ..EngineConfig::new(biblio_ui::root(profile).unwrap())
     })
     .unwrap()
+}
+
+/// The app on `profile`, with its storage (`nsh/storage`) in the
+/// profile's `desktop` folder as the launcher keeps it.
+fn start(profile: &Path) -> Headless {
+    start_with_viewport(profile, Size::new(Points(1280.0), Points(800.0)))
 }
 
 fn opened(profile: &Path) -> Result<Headless, String> {
@@ -483,5 +487,207 @@ fn token_list_auto_loads_more_tags_and_authors_on_scroll() -> Result<(), String>
     app.wait_for("label:Remove Authors includes Author 120")?;
     app.wait_for_gone("label:View First Book", WAIT)?;
     app.wait_for("label:View Tail Book")?;
+    Ok(())
+}
+
+fn seed_long_chip() -> Profile {
+    let profile = tempfile::tempdir().unwrap();
+    let storage = tempfile::tempdir().unwrap();
+    let sources = tempfile::tempdir().unwrap();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let lib = Library::open(profile.path().to_owned(), |_, _| {})
+            .await
+            .unwrap();
+        settings_set(
+            lib.clone(),
+            "storage_path".into(),
+            storage.path().to_str().unwrap().into(),
+        )
+        .await
+        .unwrap();
+        let books = category_for_slug(lib.clone(), "novel".into())
+            .await
+            .unwrap()
+            .id;
+        let sci_fi = tag_create(lib.clone(), "sci-fi".into(), None)
+            .await
+            .unwrap()
+            .id;
+        let author = author_create(lib.clone(), "少女騎士団 (大槍葦人)".into())
+            .await
+            .unwrap()
+            .id;
+        let source = sources.path().join("Sample Novel.txt");
+        std::fs::write(&source, "Sample Novel").unwrap();
+        file_create(
+            lib.clone(),
+            source.to_str().unwrap().into(),
+            "Sample Novel".into(),
+            Some(books),
+            Some(vec![sci_fi]),
+            Some(vec![author]),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    });
+    drop(runtime);
+    Profile {
+        profile,
+        _storage: storage,
+        _sources: sources,
+    }
+}
+
+fn assert_chip_containment(app: &Headless, cond_text: &str) -> Result<(), String> {
+    let remove_sel = format!("label:Remove {cond_text}");
+    let label_sel = format!("text:{cond_text}");
+    let bar = app
+        .screen()
+        .layout("id:token-search-bar")?
+        .ok_or("no token-search-bar")?;
+    let chip = app
+        .screen()
+        .layout("id:token-search-chip")?
+        .ok_or("no token-search-chip")?;
+    let label = app
+        .screen()
+        .layout(&label_sel)?
+        .ok_or_else(|| format!("no {label_sel}"))?;
+    let remove = app
+        .screen()
+        .layout(&remove_sel)?
+        .ok_or_else(|| format!("no {remove_sel}"))?;
+
+    assert!(!bar.clipped, "token-search-bar clipped: {bar:?}");
+    assert!(!chip.clipped, "token-search-chip clipped: {chip:?}");
+    assert!(!remove.clipped, "remove button clipped: {remove:?}");
+
+    let chip_left = chip.bounds.origin.x.0;
+    let chip_right = chip_left + chip.bounds.size.width.0;
+    let bar_right = bar.bounds.origin.x.0 + bar.bounds.size.width.0;
+    let label_left = label.bounds.origin.x.0;
+    let label_right = label_left + label.bounds.size.width.0;
+    let remove_left = remove.bounds.origin.x.0;
+    let remove_right = remove_left + remove.bounds.size.width.0;
+
+    assert!(
+        chip.bounds.size.width.0 <= 240.5,
+        "chip exceeded max width 240: {:?}",
+        chip.bounds
+    );
+    assert!(
+        chip_right <= bar_right + 0.5,
+        "chip ({chip_right}) overflowed bar ({bar_right})"
+    );
+    assert!(
+        label_left >= chip_left - 0.5,
+        "label ({label_left}) escaped left of chip ({chip_left})"
+    );
+    assert!(
+        label_right <= remove_left + 0.5,
+        "label ({label_right}) overlapped remove button ({remove_left})"
+    );
+    assert!(
+        remove_right <= chip_right + 0.5,
+        "remove button ({remove_right}) escaped chip ({chip_right})"
+    );
+    Ok(())
+}
+
+#[test]
+fn long_condition_chip_truncates_inside_chip_without_overlapping_input() -> Result<(), String> {
+    let profile = seed_long_chip();
+    let author_name = "少女騎士団 (大槍葦人)";
+    let author_cond = format!("Authors includes {author_name}");
+    let author_remove = format!("label:Remove {author_cond}");
+
+    let mut app = start(profile.profile.path());
+    app.wait_for_within("text:— 1 volume", Duration::from_secs(30))?;
+    app.wait_for("label:View Sample Novel")?;
+
+    // Standard 1280×800 viewport: long CJK author chip truncates cleanly and
+    // stays clear of the remaining search input text.
+    app.type_text(SEARCH, "少女")?;
+    app.wait_for(&format!("label:{author_name}"))?;
+    app.press(&format!("label:{author_name}"))?;
+    app.wait_for(&author_remove)?;
+
+    assert_chip_containment(&app, &author_cond)?;
+    let bar = app.screen().layout("id:token-search-bar")?.unwrap();
+    let chip = app.screen().layout("id:token-search-chip")?.unwrap();
+    let label = app
+        .screen()
+        .layout(&format!("text:{author_cond}"))?
+        .unwrap();
+    let field = app.screen().layout(SEARCH)?.ok_or("no search input")?;
+    let clear = app
+        .screen()
+        .layout("label:Clear search")?
+        .ok_or("no Clear search")?;
+    assert!(!field.clipped, "search input clipped: {field:?}");
+    assert!(!clear.clipped, "clear button clipped: {clear:?}");
+
+    let chip_right = chip.bounds.origin.x.0 + chip.bounds.size.width.0;
+    let label_right = label.bounds.origin.x.0 + label.bounds.size.width.0;
+    let field_left = field.bounds.origin.x.0;
+    assert!(
+        chip_right <= field_left + 0.5,
+        "chip ({chip_right}) overlapped input ({field_left})"
+    );
+    assert!(
+        label_right <= field_left + 0.5,
+        "chip label ({label_right}) overlapped input ({field_left})"
+    );
+    assert!(
+        (bar.bounds.size.height.0 - 36.0).abs() <= 0.5,
+        "expected single-line bar height ~36, got {}",
+        bar.bounds.size.height.0
+    );
+
+    // Removing the long chip and adding a short tag chip keeps the chip compact.
+    app.press(&author_remove)?;
+    app.wait_for_gone(&author_remove, WAIT)?;
+    app.press("label:Clear search")?;
+    app.wait_for("text:⌘K")?;
+
+    app.type_text(SEARCH, "sci")?;
+    app.wait_for("label:sci-fi")?;
+    app.press("label:sci-fi")?;
+    app.wait_for("label:Remove Tags includes sci-fi")?;
+    assert_chip_containment(&app, "Tags includes sci-fi")?;
+    let short_chip = app.screen().layout("id:token-search-chip")?.unwrap();
+    assert!(
+        short_chip.bounds.size.width.0 < 230.0,
+        "short chip stretched unexpectedly: {:?}",
+        short_chip.bounds
+    );
+
+    app.press("label:Clear search")?;
+    app.wait_for_gone("label:Remove Tags includes sci-fi", WAIT)?;
+    drop(app);
+
+    // Narrow 720×800 viewport: the chip shrinks below CHIP_MAX_WIDTH inside
+    // the bar without pushing out its remove button.
+    let mut narrow = start_with_viewport(
+        profile.profile.path(),
+        Size::new(Points(720.0), Points(800.0)),
+    );
+    narrow.wait_for_within("text:— 1 volume", Duration::from_secs(30))?;
+    narrow.wait_for("label:View Sample Novel")?;
+    narrow.type_text(SEARCH, "少女")?;
+    narrow.wait_for(&format!("label:{author_name}"))?;
+    narrow.press(&format!("label:{author_name}"))?;
+    narrow.wait_for(&author_remove)?;
+    assert_chip_containment(&narrow, &author_cond)?;
     Ok(())
 }
