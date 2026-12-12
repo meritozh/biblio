@@ -5,10 +5,16 @@ use super::{
     CategoryChangeFn, CreateFn, Handler, LocalFuture, MetadataFormProps, MetadataFormValues,
     MetadataValue, metadata_form, reader,
 };
+use crate::import::state::normalize_catalog_name;
 use crate::model::FileEntry;
 use crate::runtime::backend;
-use crate::ui::{self, BtnSize, Variant};
-use biblio_core::commands::{Author, Category, Tag, file::create_replace::file_get};
+use crate::ui::{self, BtnSize, Icon, Variant};
+use biblio_core::commands::{
+    Author, Category, Tag,
+    author::{FALLBACK_AUTHOR_NAME, author_get_or_create},
+    file::create_replace::file_get,
+};
+use nsh_base::theme;
 use nsh_core::prelude::*;
 use std::rc::Rc;
 
@@ -54,10 +60,12 @@ pub fn edit_file_dialog(props: EditFileDialogProps) -> impl IntoElement {
     let set_open = Handler::new(props.on_open_change.clone());
     let on_save = stored(props.on_save.clone());
     let saving = signal(false);
+    let resolving_fallback = signal(false);
     let values = signal(MetadataFormValues {
         progress: Some(String::new()),
         ..MetadataFormValues::default()
     });
+    let missing_author = move || values.with(|v| v.author_ids.is_empty());
 
     // Seeds the form when the file or the dialog changes, then fills it
     // with the details the list does not carry (metadata such as a comic's
@@ -109,7 +117,7 @@ pub fn edit_file_dialog(props: EditFileDialogProps) -> impl IntoElement {
         let Some(file) = file.get_untracked() else {
             return;
         };
-        if saving.get_untracked() {
+        if saving.get_untracked() || values.with_untracked(|v| v.author_ids.is_empty()) {
             return;
         }
         saving.set(true);
@@ -126,6 +134,42 @@ pub fn edit_file_dialog(props: EditFileDialogProps) -> impl IntoElement {
         });
     };
     let close = move || set_open.call(false);
+
+    let authors_fn = stored(props.authors.clone());
+    let use_fallback_author = move || {
+        let key = normalize_catalog_name(FALLBACK_AUTHOR_NAME);
+        if let Some(found) = authors_fn
+            .with(|f| f())
+            .into_iter()
+            .find(|a| normalize_catalog_name(&a.name) == key)
+        {
+            values.update(|v| {
+                if !v.author_ids.contains(&found.id) {
+                    v.author_ids.push(found.id);
+                }
+            });
+            return;
+        }
+        if resolving_fallback.get_untracked() {
+            return;
+        }
+        resolving_fallback.set(true);
+        let call = backend.call(|lib| author_get_or_create(lib, FALLBACK_AUTHOR_NAME.to_owned()));
+        spawn(async move {
+            match call.await {
+                Ok(author) => values.update(|v| {
+                    if !v.author_ids.contains(&author.id) {
+                        v.author_ids.push(author.id);
+                    }
+                }),
+                Err(error) => {
+                    log::error!("Failed to resolve fallback author: {error}");
+                    ui::alert(format!("Failed to resolve fallback author: {error}"));
+                }
+            }
+            resolving_fallback.set(false);
+        });
+    };
 
     let props = Rc::new(props);
     ui::modal(
@@ -157,6 +201,45 @@ pub fn edit_file_dialog(props: EditFileDialogProps) -> impl IntoElement {
                             .gap_4()
                             .child(ui::modal_title("Edit File"))
                             .child(form)
+                            .child(when(missing_author, move || {
+                                view()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_3()
+                                    .rounded_lg()
+                                    .border_1()
+                                    .border_color(move || ui::token("warning").opacity(0.4))
+                                    .bg(move || ui::token("warning-muted"))
+                                    .px_3()
+                                    .py_2()
+                                    .child(
+                                        view()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap_2()
+                                            .flex_1()
+                                            .min_w(px(0.0))
+                                            .child(
+                                                ui::icon_sized(Icon::AlertTriangle, 14.0)
+                                                    .text_color(move || ui::token("warning")),
+                                            )
+                                            .child(
+                                                text("At least one author is required.")
+                                                    .text_xs()
+                                                    .text_color(move || theme().foreground),
+                                            ),
+                                    )
+                                    .child(
+                                        ui::btn(Variant::Outline, BtnSize::Sm)
+                                            .disabled(resolving_fallback)
+                                            .on_press(use_fallback_author)
+                                            .child(ui::btn_label(
+                                                format!("Use {FALLBACK_AUTHOR_NAME}"),
+                                                BtnSize::Sm,
+                                            )),
+                                    )
+                            }))
                             .child(
                                 ui::modal_footer()
                                     .child(
@@ -166,7 +249,7 @@ pub fn edit_file_dialog(props: EditFileDialogProps) -> impl IntoElement {
                                     )
                                     .child(
                                         ui::btn(Variant::Default, BtnSize::Default)
-                                            .disabled(saving)
+                                            .disabled(move || saving.get() || missing_author())
                                             .on_press(save)
                                             .child(ui::btn_label(
                                                 move || {

@@ -1,14 +1,12 @@
-//! v0.10.0's `cleanup/DuplicateGroupCard`: one collapsible group of
-//! similar names, a row per file with its storage badge, a meta line,
-//! open and delete, and "Keep all" for the session.
+//! One collapsible group of potential duplicates, showing match tier, reasons,
+//! and safety-critical metadata (favorite, authors, progress, size, availability).
 
-use super::{Group, Page};
+use super::{Group, GroupFile, Page};
 use crate::{
     file_list::{card_status, reader},
-    model::FileEntry,
-    ui::{self, BtnSize, Icon, Variant},
+    ui::{self, BadgeVariant, BtnSize, Icon, Variant},
 };
-use biblio_core::commands::cache::cache_open;
+use biblio_core::commands::{cache::cache_open, file::duplicates::DuplicateTier};
 use nsh_base::{button, theme};
 use nsh_core::prelude::*;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -22,7 +20,6 @@ fn parse_timestamp(raw: &str) -> Option<i64> {
     let year: i64 = d.next()?.parse().ok()?;
     let month: i64 = d.next()?.parse().ok()?;
     let day: i64 = d.next()?.parse().ok()?;
-    // The zone: `Z`, `±hh:mm`, `±hhmm`, or none (UTC).
     let (time, offset) = if let Some(t) = rest.strip_suffix('Z') {
         (t, 0)
     } else if let Some(at) = rest.rfind(['+', '-']) {
@@ -55,7 +52,6 @@ fn parse_timestamp(raw: &str) -> Option<i64> {
     Some(days * 86_400 + hour * 3600 + minute * 60 + second as i64 - offset)
 }
 
-/// `Intl.RelativeTimeFormat('en', { numeric: 'auto' }).format(value, unit)`.
 fn format_relative(value: i64, unit: &str) -> String {
     let special = match (unit, value) {
         ("second", 0) => Some("now"),
@@ -84,13 +80,10 @@ fn format_relative(value: i64, unit: &str) -> String {
     }
 }
 
-/// JavaScript's `Math.round` (halves toward +∞).
 fn js_round(x: f64) -> i64 {
     (x + 0.5).floor() as i64
 }
 
-/// `relativeTime`: "2 weeks ago" / "yesterday" / "5 months ago", relative
-/// to `now` (Unix seconds); empty when the timestamp does not parse.
 pub fn relative_time(raw: &str, now: f64) -> String {
     let Some(at) = parse_timestamp(raw) else {
         return String::new();
@@ -113,14 +106,61 @@ pub fn relative_time(raw: &str, now: f64) -> String {
     }
 }
 
-/// `pathTail`: the last two path segments after `…/`, splitting on both
-/// separators.
 pub fn path_tail(path: &str) -> String {
     let parts: Vec<&str> = path.split(['/', '\\']).filter(|p| !p.is_empty()).collect();
     if parts.len() <= 1 {
         return path.to_owned();
     }
     format!("…/{}", parts[parts.len() - 2..].join("/"))
+}
+
+pub fn format_bytes(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = 1024.0 * 1024.0;
+    const GB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let b = bytes as f64;
+    if b >= GB {
+        format!("{:.2} GB", b / GB)
+    } else if b >= MB {
+        format!("{:.1} MB", b / MB)
+    } else if b >= KB {
+        format!("{:.1} KB", b / KB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+pub(super) fn format_file_size(file: &GroupFile) -> Option<String> {
+    file.file_size.map(|sz| {
+        if file.size_approximate {
+            format!("~{}", format_bytes(sz))
+        } else {
+            format_bytes(sz)
+        }
+    })
+}
+
+pub(super) fn availability_label(file: &GroupFile) -> &'static str {
+    if file.is_missing_on_disk {
+        "Missing on disk"
+    } else if file.entry.storage_kind.as_deref() == Some("remote") {
+        if file.entry.local_cache_path.is_some() {
+            "Remote (cached)"
+        } else {
+            "Remote only"
+        }
+    } else {
+        "Local"
+    }
+}
+
+fn tier_badge(tier: DuplicateTier) -> (BadgeVariant, &'static str) {
+    match tier {
+        DuplicateTier::IdenticalFiles => (BadgeVariant::Orange, "Identical files"),
+        DuplicateTier::LikelySameWork => (BadgeVariant::Blue, "Likely duplicate"),
+        DuplicateTier::DifferentEditions => (BadgeVariant::Purple, "Different editions"),
+        DuplicateTier::NeedsReview => (BadgeVariant::Yellow, "Needs review"),
+    }
 }
 
 fn now_seconds() -> f64 {
@@ -130,29 +170,63 @@ fn now_seconds() -> f64 {
         .unwrap_or(0.0)
 }
 
-/// The meta line: category → relative date → progress → path tail.
-fn meta_line(file: &FileEntry, category: Option<String>) -> String {
+fn meta_line(file: &GroupFile, category: Option<String>) -> String {
     let mut parts = Vec::new();
+    if !file.entry.authors.is_empty() {
+        let names: Vec<&str> = file.entry.authors.iter().map(|a| a.name.as_str()).collect();
+        parts.push(names.join(", "));
+    }
     if let Some(cat) = category.filter(|c| !c.is_empty()) {
         parts.push(cat);
     }
-    let rel = relative_time(&file.created_at, now_seconds());
+    if let Some(progress) = file
+        .entry
+        .progress
+        .clone()
+        .filter(|p| !p.trim().is_empty())
+    {
+        parts.push(progress);
+    }
+    if let Some(size) = format_file_size(file) {
+        parts.push(size);
+    }
+    parts.push(availability_label(file).to_owned());
+    let rel = relative_time(&file.entry.created_at, now_seconds());
     if !rel.is_empty() {
         parts.push(rel);
     }
-    if let Some(progress) = file.progress.clone().filter(|p| !p.is_empty()) {
-        parts.push(progress);
-    }
-    parts.push(path_tail(&file.path));
+    parts.push(path_tail(&file.entry.path));
     parts.join(" · ")
 }
 
-/// The card of the group in a list cell; follows the cell's group.
+/// One card in the Cleanup duplicates list.
 pub(super) fn duplicate_group_card(page: Page, group: Memo<Option<Group>>) -> impl IntoElement {
-    let prefix = move || group.with(|g| g.as_ref().map(|g| g.prefix.clone()).unwrap_or_default());
+    let group_id = move || group.with(|g| g.as_ref().map(|g| g.id.clone()).unwrap_or_default());
+    let label = move || {
+        group.with(|g| {
+            g.as_ref()
+                .map(|g| g.label.clone())
+                .unwrap_or_default()
+        })
+    };
+    let reasons_line = move || {
+        group.with(|g| {
+            g.as_ref()
+                .map(|g| g.reasons.join(" · "))
+                .unwrap_or_default()
+        })
+    };
+    let anchor_id = move || group.with(|g| g.as_ref().and_then(|g| g.anchor_file_id));
+    let tier = move || {
+        group.with(|g| {
+            g.as_ref()
+                .map(|g| g.tier)
+                .unwrap_or(DuplicateTier::LikelySameWork)
+        })
+    };
     let expanded = computed(move || {
-        let p = prefix();
-        page.is_expanded(&p)
+        let id = group_id();
+        page.is_expanded(&id)
     });
     let files =
         computed(move || group.with(|g| g.as_ref().map(|g| g.files.clone()).unwrap_or_default()));
@@ -167,15 +241,16 @@ pub(super) fn duplicate_group_card(page: Page, group: Memo<Option<Group>>) -> im
             button()
                 .w_full()
                 .flex_row()
-                .items_center()
+                .items_start()
                 .gap_2()
                 .px_4()
                 .py_3()
                 .hover(|s| s.bg(move || theme().muted.opacity(0.4)))
                 .focus_visible(|s| s.outline(px(2.0)).outline_color(move || theme().ring))
-                .on_press(move || page.toggle_expanded(&prefix()))
+                .on_press(move || page.toggle_expanded(&group_id()))
                 .child(
                     view()
+                        .pt(px(2.0))
                         .text_color(move || theme().muted_foreground)
                         .child(dynamic(move || {
                             if expanded.get() {
@@ -186,66 +261,110 @@ pub(super) fn duplicate_group_card(page: Page, group: Memo<Option<Group>>) -> im
                         })),
                 )
                 .child(
-                    text(prefix)
-                        .text_sm()
-                        .font_weight(FontWeight::MEDIUM)
-                        .number_of_lines(1u32)
-                        .flex_shrink(1.0),
-                )
-                .child(
-                    ui::muted(move || format!("· {} files", files.with(Vec::len)))
-                        .text_xs()
-                        .flex_shrink_0(),
+                    view()
+                        .flex_1()
+                        .min_w_0()
+                        .gap_1()
+                        .child(
+                            view()
+                                .flex_row()
+                                .flex_wrap()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    text(label)
+                                        .text_sm()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .number_of_lines(1u32)
+                                        .flex_shrink(1.0),
+                                )
+                                .child(dynamic(move || {
+                                    let (variant, title) = tier_badge(tier());
+                                    ui::badge(variant, title).into_element()
+                                }))
+                                .child(
+                                    ui::muted(move || format!("· {} files", files.with(Vec::len)))
+                                        .text_xs()
+                                        .flex_shrink_0(),
+                                ),
+                        )
+                        .child(when(
+                            move || !reasons_line().is_empty(),
+                            move || {
+                                ui::muted(reasons_line)
+                                    .text_xs()
+                                    .number_of_lines(1u32)
+                            },
+                        )),
                 ),
         )
         .child(when(expanded, move || {
+            let anchor = anchor_id();
             view()
                 .child(each(
                     files,
-                    |f: &FileEntry| f.id,
-                    move |file, _| file_row(page, file.get_untracked()),
+                    |f: &GroupFile| f.entry.id,
+                    move |file, _| file_row(page, file.get_untracked(), anchor),
                 ))
                 .child(
                     view()
                         .flex_row()
-                        .justify_end()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
                         .px_4()
                         .py_2()
                         .border_t_1()
                         .border_color(move || theme().border)
                         .bg(move || theme().muted.opacity(0.2))
+                        .child(if anchor.is_some() {
+                            ui::muted("Dismissing hides only comparisons with the anchor file.")
+                                .text_xs()
+                                .into_element()
+                        } else {
+                            view().into_element()
+                        })
                         .child(
                             ui::btn(Variant::Ghost, BtnSize::Sm)
                                 .text_color(move || theme().muted_foreground)
-                                .on_press(move || page.dismiss(prefix()))
+                                .on_press(move || {
+                                    if let Some(g) = group.get_untracked() {
+                                        page.dismiss_group(g);
+                                    }
+                                })
                                 .child(ui::btn_label("Keep all", BtnSize::Sm)),
                         ),
                 )
         }))
 }
 
-/// One file of the group.
-fn file_row(page: Page, file: FileEntry) -> impl IntoElement {
-    let category = move || {
-        file.category_id.and_then(|id| {
-            page.app
-                .categories
-                .with(|all| all.iter().find(|c| c.id == id).map(|c| c.name.clone()))
-        })
+fn file_row(page: Page, item: GroupFile, anchor_id: Option<i64>) -> impl IntoElement {
+    let entry = item.entry.clone();
+    let category = {
+        let category_id = entry.category_id;
+        move || {
+            category_id.and_then(|id| {
+                page.app
+                    .categories
+                    .with(|all| all.iter().find(|c| c.id == id).map(|c| c.name.clone()))
+            })
+        }
     };
     let meta = {
-        let file = file.clone();
-        move || meta_line(&file, category())
+        let item_for_meta = item.clone();
+        move || meta_line(&item_for_meta, category())
     };
-    // A remote file with no cached copy opens only after a download.
-    let is_remote = file.storage_kind.as_deref() == Some("remote");
-    let has_local_cache = file.local_cache_path.is_some();
-    let has_local_copy = !is_remote || has_local_cache;
-    let name = file.display_name.clone();
-    let id = file.id;
-    let storage_kind = file.storage_kind.clone();
+    let is_remote = entry.storage_kind.as_deref() == Some("remote");
+    let has_local_cache = entry.local_cache_path.is_some();
+    let has_local_copy = (!is_remote || has_local_cache) && !item.is_missing_on_disk;
+    let name = entry.display_name.clone();
+    let id = entry.id;
+    let is_anchor = anchor_id == Some(id);
+    let is_favorite = entry.is_favorite;
+    let storage_kind = entry.storage_kind.clone();
     let backend = page.backend;
-    let pending = file.clone();
+    let pending = item.clone();
+    let edition_pills: Vec<String> = item.edition_markers.iter().take(3).cloned().collect();
 
     view()
         .flex_row()
@@ -265,7 +384,36 @@ fn file_row(page: Page, file: FileEntry) -> impl IntoElement {
                 .flex_1()
                 .min_w_0()
                 .gap(px(2.0))
-                .child(text(name.clone()).text_sm().number_of_lines(1u32))
+                .child(
+                    view()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(if is_favorite {
+                            ui::icon_sized(Icon::Star, 12.0)
+                                .text_color(move || theme().primary)
+                                .into_element()
+                        } else {
+                            view().into_element()
+                        })
+                        .child(text(name.clone()).text_sm().number_of_lines(1u32))
+                        .child(if is_anchor {
+                            ui::badge(BadgeVariant::Secondary, "Match anchor").into_element()
+                        } else {
+                            view().into_element()
+                        })
+                        .child(if item.is_missing_on_disk {
+                            ui::badge(BadgeVariant::Destructive, "Missing").into_element()
+                        } else {
+                            view().into_element()
+                        })
+                        .children(
+                            edition_pills
+                                .into_iter()
+                                .map(|marker| ui::badge(BadgeVariant::Outline, marker)),
+                        ),
+                )
                 .child(ui::muted(meta).text_size(px(11.0)).number_of_lines(1u32)),
         )
         .child(
@@ -273,6 +421,8 @@ fn file_row(page: Page, file: FileEntry) -> impl IntoElement {
                 .flex_shrink_0()
                 .tooltip(ui::hint(if has_local_copy {
                     "Open file"
+                } else if item.is_missing_on_disk {
+                    "File missing on disk"
                 } else {
                     "Download first to open"
                 }))
@@ -344,5 +494,13 @@ mod tests {
         assert_eq!(path_tail("/library/comics/a.cbz"), "…/comics/a.cbz");
         assert_eq!(path_tail("C:\\lib\\novels\\b.txt"), "…/novels/b.txt");
         assert_eq!(path_tail("a.txt"), "a.txt");
+    }
+
+    #[test]
+    fn format_bytes_formats_human_units() {
+        assert_eq!(format_bytes(512), "512 B");
+        assert_eq!(format_bytes(1536), "1.5 KB");
+        assert_eq!(format_bytes(5 * 1024 * 1024), "5.0 MB");
+        assert_eq!(format_bytes(2 * 1024 * 1024 * 1024), "2.00 GB");
     }
 }

@@ -1,14 +1,17 @@
-//! The Tags page: v0.10.0's `routes/tags.tsx`. Without a target it is the
-//! virtualized tag table (create, rename, delete, multi-select); a row
-//! click or "Filter Library" shows those tags' files in place, as the
-//! route's `?tag=N` / `?tags=[..]` search params did.
+//! The Tags page: virtualized tag table (create, rename, single/batch
+//! merge, single/batch delete, clean unused, multi-select Filter Library);
+//! a row click or "Filter Library" shows those tags' files in place.
 
-use super::name_table::{self, CoreFuture, Kind, Open, Row};
+use super::name_table::{self, CoreFuture, DeleteMode, Kind, Open, Row};
 use crate::{
+    components::tag_page_fetcher,
     model::filters::{Condition, Field, Op, make_id},
     ui::Icon,
 };
-use biblio_core::commands::tag::{tag_count, tag_create, tag_delete, tag_list, tag_update};
+use biblio_core::commands::tag::{
+    tag_count, tag_create, tag_delete, tag_delete_many, tag_delete_unused, tag_list,
+    tag_merge_many, tag_unused_count, tag_update,
+};
 use nsh_core::prelude::*;
 
 const KIND: Kind = Kind {
@@ -29,7 +32,6 @@ const KIND: Kind = Kind {
              currently using it."
         )
     },
-    selectable: true,
     list: |lib, limit, offset, query| -> CoreFuture<Vec<Row>> {
         Box::pin(async move {
             let page = tag_list(lib, Some(true), Some(limit), Some(offset), query).await?;
@@ -45,11 +47,20 @@ const KIND: Kind = Kind {
         })
     },
     count: |lib, query| Box::pin(tag_count(lib, query)),
+    unused_count: |lib| Box::pin(tag_unused_count(lib)),
+    delete_unused: |lib| Box::pin(async move { Ok(tag_delete_unused(lib).await?.deleted) }),
     create: |lib, name| Box::pin(async move { Ok(tag_create(lib, name, None).await?.id) }),
     rename: |lib, id, name| {
         Box::pin(async move { tag_update(lib, id, Some(name), None).await.map(|_| ()) })
     },
-    delete: |lib, id| Box::pin(async move { tag_delete(lib, id).await.map(|_| ()) }),
+    merge: |lib, from_ids, to_id| {
+        Box::pin(async move { Ok(tag_merge_many(lib, from_ids, to_id).await?.moved) })
+    },
+    picker_fetcher: tag_page_fetcher,
+    delete_mode: DeleteMode::Unlink {
+        delete_one: |lib, id| Box::pin(async move { tag_delete(lib, id).await.map(|_| ()) }),
+        delete_many: |lib, ids| Box::pin(async move { tag_delete_many(lib, ids).await.map(|_| ()) }),
+    },
 };
 
 /// The conditions and view key of a target: `tags includes N` for one

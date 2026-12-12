@@ -18,6 +18,7 @@ use crate::model::category_schema::{
     schema_has_step,
 };
 use crate::ui::{self, BadgeVariant, BtnSize, Icon, Variant};
+use biblio_core::commands::author::FALLBACK_AUTHOR_NAME;
 use nsh_base::{button, tab, tabs, theme};
 use nsh_core::prelude::*;
 use std::rc::Rc;
@@ -304,6 +305,8 @@ impl ImportController {
             })
         });
         let selected_count = move || rows.with(|r| r.iter().filter(|i| i.selected).count());
+        let missing_author_count =
+            move || rows.with(|r| r.iter().filter(|i| i.needs_author()).count());
         let all_selected = move || {
             key != TabKey::Failed
                 && rows.with(|r| !r.is_empty())
@@ -331,19 +334,46 @@ impl ImportController {
                             .text_color(move || theme().muted_foreground),
                         )
                         .child(
-                            button()
-                                .on_press(move || self.toggle_all_in_tab(key, !all_selected()))
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap_3()
+                                .child(when(
+                                    move || key == TabKey::Review && missing_author_count() > 0,
+                                    move || {
+                                        ui::btn(Variant::Outline, BtnSize::Sm)
+                                            .accessibility_label(format!(
+                                                "Assign {FALLBACK_AUTHOR_NAME} to missing authors"
+                                            ))
+                                            .on_press(move || {
+                                                self.assign_fallback_author_to_missing()
+                                            })
+                                            .child(ui::btn_label(
+                                                move || {
+                                                    format!(
+                                                        "Assign {FALLBACK_AUTHOR_NAME} ({})",
+                                                        missing_author_count()
+                                                    )
+                                                },
+                                                BtnSize::Sm,
+                                            ))
+                                    },
+                                ))
                                 .child(
-                                    text(move || {
-                                        if all_selected() {
-                                            "Deselect all"
-                                        } else {
-                                            "Select all"
-                                        }
-                                    })
-                                    .text_xs()
-                                    .text_color(move || theme().primary)
-                                    .hover(|s| s.underline()),
+                                    button()
+                                        .on_press(move || self.toggle_all_in_tab(key, !all_selected()))
+                                        .child(
+                                            text(move || {
+                                                if all_selected() {
+                                                    "Deselect all"
+                                                } else {
+                                                    "Select all"
+                                                }
+                                            })
+                                            .text_xs()
+                                            .text_color(move || theme().primary)
+                                            .hover(|s| s.underline()),
+                                        ),
                                 ),
                         )
                 },
@@ -500,6 +530,7 @@ impl ImportController {
         };
         let duplicate = computed(move || item.with(|i| i.duplicate_of().cloned()));
         let dup_path = path.clone();
+        let missing_author_path = path.clone();
         let tag_path = path.clone();
         let author_path = path.clone();
         let vndb_path = path.clone();
@@ -526,6 +557,50 @@ impl ImportController {
                     None => view().into_element(),
                 })
             }))
+            .child(when(
+                move || item.with(|i| i.needs_author()),
+                move || {
+                    let path = missing_author_path.clone();
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .rounded_lg()
+                        .border_1()
+                        .border_color(move || ui::token("warning").opacity(0.4))
+                        .bg(move || ui::token("warning-muted"))
+                        .px_3()
+                        .py_2()
+                        .child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap_2()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .child(
+                                    ui::icon_sized(Icon::AlertTriangle, 14.0)
+                                        .text_color(move || ui::token("warning")),
+                                )
+                                .child(
+                                    text(format!(
+                                        "No author assigned — will default to {FALLBACK_AUTHOR_NAME} on import."
+                                    ))
+                                    .text_xs()
+                                    .text_color(move || theme().foreground),
+                                ),
+                        )
+                        .child(
+                            ui::btn(Variant::Outline, BtnSize::Sm)
+                                .on_press(move || self.assign_fallback_author_to_item(path.clone()))
+                                .child(ui::btn_label(
+                                    format!("Use {FALLBACK_AUTHOR_NAME}"),
+                                    BtnSize::Sm,
+                                )),
+                        )
+                },
+            ))
             .child(self.suggestions(
                 item,
                 author_path,
@@ -760,18 +835,28 @@ fn status_subtitle(item: ReadSignal<FileItem>) -> impl IntoElement {
                 "Partial extraction — please fill missing fields".to_owned(),
                 true,
             )),
-            _ => i.duplicate_of().map(|d| {
-                let progress = d
-                    .existing_progress
-                    .as_deref()
-                    .filter(|p| !p.is_empty())
-                    .map(|p| format!(" ({p})"))
-                    .unwrap_or_default();
-                (
-                    format!("Duplicate of {}{progress}", d.existing_display_name),
-                    false,
-                )
-            }),
+            _ => i
+                .duplicate_of()
+                .map(|d| {
+                    let progress = d
+                        .existing_progress
+                        .as_deref()
+                        .filter(|p| !p.is_empty())
+                        .map(|p| format!(" ({p})"))
+                        .unwrap_or_default();
+                    (
+                        format!("Duplicate of {}{progress}", d.existing_display_name),
+                        false,
+                    )
+                })
+                .or_else(|| {
+                    i.needs_author().then(|| {
+                        (
+                            format!("No author — will default to {FALLBACK_AUTHOR_NAME}"),
+                            true,
+                        )
+                    })
+                }),
         })
     });
     when(

@@ -8,6 +8,9 @@
 
 use crate::providers::vndb::{self, VndbCandidate};
 
+/// Metadata key used to persist a galgame's stable VNDB work identifier.
+pub const VNDB_ID_METADATA_KEY: &str = "vndb_id";
+
 /// Search VNDB for visual novels matching `query`. Returns up to 10 candidates
 /// best-first. Errors surface to the UI, which falls back to manual entry.
 pub async fn vndb_search(query: String) -> Result<Vec<VndbCandidate>, String> {

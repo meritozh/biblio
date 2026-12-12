@@ -287,10 +287,3 @@ pub async fn file_list_by_ids(app: Library, ids: Vec<i64>) -> Result<Vec<FileLis
     }
     hydrate_file_items(&pool, files).await
 }
-
-// ── Duplicate-name detection ──────────────────────────────────────────────────
-//
-// The /cleanup page on the frontend uses these defaults verbatim. If you
-// change a value here, update the matching constant in
-// `src/routes/cleanup.tsx` (`DEFAULT_MIN_PREFIX_CHARS` / `DEFAULT_PREFIX_RATIO`)
-// so the popover's initial state still reflects what's actually applied.

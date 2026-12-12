@@ -175,6 +175,10 @@ pub struct FilterCondition {
     /// names the entity it refers to.
     #[serde(alias = "authorId")]
     pub author_id: Option<i64>,
+    /// `authors includes_any` carries an author set. Empty / absent is a
+    /// no-op, matching `tag_ids`.
+    #[serde(alias = "authorIds")]
+    pub author_ids: Option<Vec<i64>>,
     pub text: Option<String>,
     pub value: Option<Value>,
     /// Custom (user-defined) schema field key for `field = "custom"`
@@ -258,6 +262,20 @@ pub(super) fn build_filter_sql(
                             " AND EXISTS (SELECT 1 FROM file_authors WHERE file_id = {p}id AND author_id = {a})",
                             p = prefix,
                             a = a
+                        ));
+                    }
+                }
+                "includes_any" => {
+                    if let Some(ids) = c.author_ids.as_ref().filter(|v| !v.is_empty()) {
+                        let list = ids
+                            .iter()
+                            .map(|n| n.to_string())
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        sql.push_str(&format!(
+                            " AND EXISTS (SELECT 1 FROM file_authors WHERE file_id = {p}id AND author_id IN ({list}))",
+                            p = prefix,
+                            list = list
                         ));
                     }
                 }

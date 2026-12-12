@@ -1,71 +1,130 @@
-//! The Cleanup page: v0.10.1's `routes/cleanup.tsx` with
-//! `components/cleanup/*`, in four sections: Author tools (assign an
-//! author to authorless files, merge two authors), unused tags and authors
-//! with a bulk delete, the Maintenance runs (collapsed until asked for),
-//! and groups of files whose names start alike, each with open, delete
-//! and "Keep all".
+//! The Cleanup page: Maintenance runs (collapsed until asked for) and
+//! structured duplicate / similar-work review with persistent pair dismissals.
 
-mod author_tools;
 mod card;
 mod debug_actions;
 mod duplicate_group_card;
-mod unused_items;
 
 use crate::{
-    components::LocalFuture,
     model::{
         FileEntry,
-        file_store::{FileStore, file_store, listen_tag_author_changes},
+        file_store::{FileStore, file_store},
     },
     runtime::{Backend, backend},
     store::{AppState, app},
     transfers::{Transfers, transfers},
     ui::{self, ActionDialog, BtnSize, Choice, Icon, Variant},
 };
-use biblio_core::commands::{
-    author::{author_delete_unused, author_list},
-    file::duplicates::file_duplicate_groups,
-    tag::{tag_delete_unused, tag_list},
+use biblio_core::commands::file::duplicates::{
+    DuplicateFileItem, DuplicateGroup, DuplicatePair, DuplicateTier, file_duplicate_dismiss,
+    file_duplicate_groups, file_duplicate_reset_dismissals, file_duplicate_undismiss,
 };
-use nsh_base::{PopoverEvent, input, theme};
+use nsh_base::theme;
 use nsh_core::prelude::*;
 use std::{
     collections::{HashMap, HashSet},
     rc::Rc,
 };
 
-pub use unused_items::Chip;
-
-/// The backend's default shortest shared prefix, in characters.
-pub const DEFAULT_MIN_PREFIX_CHARS: usize = 3;
-/// The backend's default share of the shorter name the prefix must cover.
-pub const DEFAULT_PREFIX_RATIO: f32 = 0.5;
 /// Expand every group card when there are at most this many; otherwise
 /// they start collapsed so the page doesn't open as a wall of rows.
 const AUTO_EXPAND_LIMIT: usize = 5;
 
-/// One group of similar names, as the backend returned it.
+/// One candidate file in a duplicate group, with size and availability info.
 #[derive(Clone, PartialEq, Debug)]
-pub struct Group {
-    pub prefix: String,
-    pub files: Vec<FileEntry>,
+pub struct GroupFile {
+    pub entry: FileEntry,
+    pub file_size: Option<u64>,
+    pub size_approximate: bool,
+    pub is_missing_on_disk: bool,
+    pub edition_markers: Vec<String>,
 }
 
-/// `visibleGroups`: drops the rows no longer in the file cache (deleted by
-/// the worker), then the groups left with fewer than two rows and the
-/// dismissed ones.
+impl From<DuplicateFileItem> for GroupFile {
+    fn from(item: DuplicateFileItem) -> Self {
+        Self {
+            entry: FileEntry::from(item.file),
+            file_size: item.file_size,
+            size_approximate: item.size_approximate,
+            is_missing_on_disk: item.is_missing_on_disk,
+            edition_markers: item.edition_markers,
+        }
+    }
+}
+
+/// One group of potential duplicates returned by the backend.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Group {
+    pub id: String,
+    pub label: String,
+    pub category_id: Option<i64>,
+    pub tier: DuplicateTier,
+    pub reasons: Vec<String>,
+    pub anchor_file_id: Option<i64>,
+    pub pairs: Vec<DuplicatePair>,
+    pub files: Vec<GroupFile>,
+}
+
+impl From<DuplicateGroup> for Group {
+    fn from(g: DuplicateGroup) -> Self {
+        Self {
+            id: g.id,
+            label: g.label,
+            category_id: g.category_id,
+            tier: g.tier,
+            reasons: g.reasons,
+            anchor_file_id: g.anchor_file_id,
+            pairs: g.pairs,
+            files: g.files.into_iter().map(GroupFile::from).collect(),
+        }
+    }
+}
+
+/// Filter groups against currently present files and the selected match tier.
+/// Drops deleted pairs so deleting an anchored file collapses the star cleanly
+/// without resurrecting previously dismissed leaf comparisons.
 pub fn visible_groups(
     groups: &[Group],
     present: impl Fn(i64) -> bool,
-    dismissed: &HashSet<String>,
+    tier_filter: Option<DuplicateTier>,
 ) -> Vec<Group> {
     groups
         .iter()
-        .map(|g| Group {
-            prefix: g.prefix.clone(),
-            files: g.files.iter().filter(|f| present(f.id)).cloned().collect(),
+        .filter(|g| tier_filter.is_none_or(|t| g.tier == t))
+        .filter_map(|g| {
+            let pairs: Vec<DuplicatePair> = g
+                .pairs
+                .iter()
+                .copied()
+                .filter(|p| present(p.file_a) && present(p.file_b))
+                .collect();
+            if pairs.is_empty() {
+                return None;
+            }
+            let participating: HashSet<i64> = pairs
+                .iter()
+                .flat_map(|p| [p.file_a, p.file_b])
+                .collect();
+            let files: Vec<GroupFile> = g
+                .files
+                .iter()
+                .filter(|f| participating.contains(&f.entry.id))
+                .cloned()
+                .collect();
+            if files.len() < 2 {
+                return None;
+            }
+            Some(Group {
+                id: g.id.clone(),
+                label: g.label.clone(),
+                category_id: g.category_id,
+                tier: g.tier,
+                reasons: g.reasons.clone(),
+                anchor_file_id: g.anchor_file_id.filter(|id| participating.contains(id)),
+                pairs,
+                files,
+            })
         })
-        .filter(|g| g.files.len() >= 2 && !dismissed.contains(&g.prefix))
         .collect()
 }
 
@@ -74,34 +133,46 @@ fn groups_word(n: usize) -> &'static str {
     if n == 1 { "group" } else { "groups" }
 }
 
-/// The page's state (`CleanupPage`'s `useState`s).
+fn parse_tier_choice(raw: Option<&str>) -> Option<DuplicateTier> {
+    match raw {
+        Some("identical_files") => Some(DuplicateTier::IdenticalFiles),
+        Some("likely_same_work") => Some(DuplicateTier::LikelySameWork),
+        Some("different_editions") => Some(DuplicateTier::DifferentEditions),
+        Some("needs_review") => Some(DuplicateTier::NeedsReview),
+        _ => None,
+    }
+}
+
+fn tier_choice_value(tier: Option<DuplicateTier>) -> &'static str {
+    match tier {
+        Some(t) => t.as_str(),
+        None => "all",
+    }
+}
+
+/// The page's state.
 #[derive(Clone, Copy)]
 struct Page {
-    /// The page's owner: tasks its dialogs start outlive the dialogs.
+    /// The page's owner: tasks its dialogs and actions start outlive transient views.
     owner: Owner,
     backend: Backend,
     app: AppState,
     files: FileStore,
     transfers: Transfers,
-    unused_tags: Signal<Vec<Chip>>,
-    unused_authors: Signal<Vec<Chip>>,
     groups: Signal<Vec<Group>>,
-    loading_meta: Signal<bool>,
     loading_groups: Signal<bool>,
-    bulk_busy: Signal<bool>,
-    min_prefix_chars: Signal<usize>,
-    prefix_ratio: Signal<f32>,
-    /// The duplicate scan's category; `None` is every category.
+    /// The duplicate scan's category; `None` scans every category independently.
     category_filter: Signal<Option<i64>>,
-    /// Groups "Keep all" hid for this visit, by prefix.
-    dismissed: Signal<HashSet<String>>,
-    /// Cards the user opened or closed, by prefix; the rest follow
-    /// `expand_default`.
+    tier_filter: Signal<Option<DuplicateTier>>,
+    dismissed_pair_count: Signal<i64>,
+    last_dismissed: Signal<Option<(String, Vec<DuplicatePair>)>>,
+    reload_seq: Signal<u64>,
+    /// Cards the user opened or closed, by stable group ID; the rest follow `expand_default`.
     expanded: Signal<HashMap<String, bool>>,
     /// Whether cards start open, decided when the groups load.
     expand_default: Signal<bool>,
-    /// The row whose delete waits for confirmation.
-    pending_delete: Signal<Option<FileEntry>>,
+    /// The row whose delete waits for explicit confirmation.
+    pending_delete: Signal<Option<GroupFile>>,
     visible: Memo<Vec<Group>>,
 }
 
@@ -109,12 +180,11 @@ impl Page {
     fn new() -> Self {
         let files = file_store();
         let groups = signal(Vec::<Group>::new());
-        let dismissed = signal(HashSet::<String>::new());
+        let tier_filter = signal(None);
         let visible = computed(move || {
+            let tier = tier_filter.get();
             groups.with(|g| {
-                files.with_by_id(|by_id| {
-                    dismissed.with(|d| visible_groups(g, |id| by_id.contains_key(&id), d))
-                })
+                files.with_by_id(|by_id| visible_groups(g, |id| by_id.contains_key(&id), tier))
             })
         });
         Self {
@@ -123,16 +193,13 @@ impl Page {
             app: app(),
             files,
             transfers: transfers(),
-            unused_tags: signal(Vec::new()),
-            unused_authors: signal(Vec::new()),
             groups,
-            loading_meta: signal(true),
             loading_groups: signal(true),
-            bulk_busy: signal(false),
-            min_prefix_chars: signal(DEFAULT_MIN_PREFIX_CHARS),
-            prefix_ratio: signal(DEFAULT_PREFIX_RATIO),
             category_filter: signal(None),
-            dismissed,
+            tier_filter,
+            dismissed_pair_count: signal(0),
+            last_dismissed: signal(None),
+            reload_seq: signal(0),
             expanded: signal(HashMap::new()),
             expand_default: signal(true),
             pending_delete: signal(None),
@@ -140,85 +207,33 @@ impl Page {
         }
     }
 
-    /// `fetchUnused`: the tags and authors no file uses.
-    fn fetch_unused(self) {
-        self.loading_meta.set(true);
-        let tags = self
-            .backend
-            .call(|lib| tag_list(lib, Some(true), None, None, None));
-        let authors = self
-            .backend
-            .call(|lib| author_list(lib, Some(true), None, None, None));
-        self.owner.run(|| {
-            spawn(async move {
-                let (tags, authors) = (tags.await, authors.await);
-                match (tags, authors) {
-                    (Ok(tags), Ok(authors)) => batch(|| {
-                        self.unused_tags.set(
-                            tags.tags
-                                .into_iter()
-                                .filter(|t| t.usage_count == 0)
-                                .map(|t| Chip {
-                                    id: t.id,
-                                    name: t.name,
-                                })
-                                .collect(),
-                        );
-                        self.unused_authors.set(
-                            authors
-                                .authors
-                                .into_iter()
-                                .filter(|a| a.usage_count == 0)
-                                .map(|a| Chip {
-                                    id: a.id,
-                                    name: a.name,
-                                })
-                                .collect(),
-                        );
-                    }),
-                    (Err(e), _) | (_, Err(e)) => log::error!("Failed to load unused metadata: {e}"),
-                }
-                self.loading_meta.set(false);
-            })
-        });
-    }
-
-    /// `fetchGroups`, again whenever the thresholds or the category change.
-    /// A rerun drops the last task, so only the latest answer lands.
+    /// Fetch duplicate groups whenever the category filter or reload counter changes.
     fn watch_groups(self) {
         self.owner.run(|| {
             effect(move || {
-                let min_chars = self.min_prefix_chars.get();
-                let ratio = self.prefix_ratio.get();
                 let category = self.category_filter.get();
+                let _reload = self.reload_seq.get();
                 untracked(|| self.loading_groups.set(true));
-                let result = self.backend.call(move |lib| {
-                    file_duplicate_groups(lib, Some(min_chars), Some(ratio), category)
-                });
+                let result = self
+                    .backend
+                    .call(move |lib| file_duplicate_groups(lib, category));
                 spawn(async move {
                     match result.await {
-                        Ok(result) => {
-                            let groups: Vec<Group> = result
-                                .into_iter()
-                                .map(|g| Group {
-                                    prefix: g.prefix,
-                                    files: g.files.into_iter().map(FileEntry::from).collect(),
-                                })
-                                .collect();
-                            // The rows go to the cache so the delete
-                            // worker's removals drop them from the groups.
+                        Ok(scan) => {
+                            let dismissed_count = scan.dismissed_pair_count;
+                            let groups: Vec<Group> =
+                                scan.groups.into_iter().map(Group::from).collect();
                             batch(|| {
                                 self.files.hydrate_files(
                                     groups
                                         .iter()
-                                        .flat_map(|g| g.files.iter().cloned())
+                                        .flat_map(|g| g.files.iter().map(|f| f.entry.clone()))
                                         .collect(),
                                 );
                                 self.expand_default.set(groups.len() <= AUTO_EXPAND_LIMIT);
                                 self.expanded.set(HashMap::new());
+                                self.dismissed_pair_count.set(dismissed_count);
                                 self.groups.set(groups);
-                                // New groups, new identities.
-                                self.dismissed.set(HashSet::new());
                             });
                         }
                         Err(e) => log::error!("Failed to load duplicate groups: {e}"),
@@ -229,50 +244,86 @@ impl Page {
         });
     }
 
-    /// `handleDeleteUnusedTags` / `handleDeleteUnusedAuthors`: the bulk
-    /// delete, then a reload in case the change event was missed.
-    fn delete_unused(self, tags: bool) -> LocalFuture<()> {
-        self.bulk_busy.set(true);
-        let done: LocalFuture<Result<(), String>> = if tags {
-            let call = self.backend.call(tag_delete_unused);
-            Box::pin(async move { call.await.map(|_| ()) })
-        } else {
-            let call = self.backend.call(author_delete_unused);
-            Box::pin(async move { call.await.map(|_| ()) })
-        };
-        Box::pin(async move {
-            if let Err(e) = done.await {
-                log::error!("Failed to delete unused items: {e}");
-            } else {
-                self.fetch_unused();
-            }
-            self.bulk_busy.set(false);
-        })
-    }
-
-    /// `handleDeleteFile`: through the delete worker; the cache drops the
-    /// row when it succeeds.
+    /// Delete through the delete worker; cache drops the row when it succeeds.
     fn delete_file(self, file: FileEntry) {
         let names = HashMap::from([(file.id, file.display_name.clone())]);
         self.transfers.deletes.enqueue(vec![file.id], names);
     }
 
-    fn is_expanded(self, prefix: &str) -> bool {
+    fn is_expanded(self, group_id: &str) -> bool {
         self.expanded
-            .with(|m| m.get(prefix).copied())
+            .with(|m| m.get(group_id).copied())
             .unwrap_or_else(|| self.expand_default.get())
     }
 
-    fn toggle_expanded(self, prefix: &str) {
-        let next = !untracked(|| self.is_expanded(prefix));
+    fn toggle_expanded(self, group_id: &str) {
+        let next = !untracked(|| self.is_expanded(group_id));
         self.expanded.update(|m| {
-            m.insert(prefix.to_owned(), next);
+            m.insert(group_id.to_owned(), next);
         });
     }
 
-    fn dismiss(self, prefix: String) {
-        self.dismissed.update(|d| {
-            d.insert(prefix);
+    fn dismiss_group(self, group: Group) {
+        let label = group.label.clone();
+        let pairs = group.pairs.clone();
+        let pairs_call = pairs.clone();
+        let result = self
+            .backend
+            .call(move |lib| file_duplicate_dismiss(lib, pairs_call));
+        self.owner.run(|| {
+            spawn(async move {
+                match result.await {
+                    Ok(_) => {
+                        batch(|| {
+                            self.last_dismissed.set(Some((label, pairs)));
+                            self.reload_seq.update(|n| *n += 1);
+                        });
+                    }
+                    Err(e) => log::error!("Failed to dismiss duplicate group: {e}"),
+                }
+            });
+        });
+    }
+
+    fn undo_last_dismiss(self) {
+        let Some((_, pairs)) = self.last_dismissed.get_untracked() else {
+            return;
+        };
+        let result = self
+            .backend
+            .call(move |lib| file_duplicate_undismiss(lib, pairs));
+        self.owner.run(|| {
+            spawn(async move {
+                match result.await {
+                    Ok(_) => {
+                        batch(|| {
+                            self.last_dismissed.set(None);
+                            self.reload_seq.update(|n| *n += 1);
+                        });
+                    }
+                    Err(e) => log::error!("Failed to undo duplicate dismissal: {e}"),
+                }
+            });
+        });
+    }
+
+    fn reset_dismissals(self) {
+        let category = self.category_filter.get_untracked();
+        let result = self
+            .backend
+            .call(move |lib| file_duplicate_reset_dismissals(lib, category));
+        self.owner.run(|| {
+            spawn(async move {
+                match result.await {
+                    Ok(_) => {
+                        batch(|| {
+                            self.last_dismissed.set(None);
+                            self.reload_seq.update(|n| *n += 1);
+                        });
+                    }
+                    Err(e) => log::error!("Failed to reset duplicate dismissals: {e}"),
+                }
+            });
         });
     }
 }
@@ -280,19 +331,14 @@ impl Page {
 /// The page.
 pub fn page() -> AnyElement {
     let page = Page::new();
-    page.fetch_unused();
     page.watch_groups();
-    // The bulk deletes and the debug actions fire tag / author events;
-    // edits elsewhere too.
-    listen_tag_author_changes(move || page.fetch_unused());
 
     let subtitle: Box<dyn Fn() -> SharedString> = Box::new(move || {
-        if page.loading_meta.get() && page.loading_groups.get() {
+        if page.loading_groups.get() {
             return SharedString::default();
         }
-        let unused = page.unused_tags.with(Vec::len) + page.unused_authors.with(Vec::len);
         let groups = page.visible.with(Vec::len);
-        format!("— {unused} unused · {groups} {}", groups_word(groups)).into()
+        format!("— {groups} {}", groups_word(groups)).into()
     });
 
     view()
@@ -309,11 +355,7 @@ pub fn page() -> AnyElement {
                     .px_8()
                     .py_6()
                     .gap_8()
-                    .child(view().gap_4().child(section_heading("Author tools")).child(
-                        author_tools::author_tools(Rc::new(move || page.fetch_unused())),
-                    ))
-                    .child(unused_section(page))
-                    .child(maintenance_section(page))
+                    .child(maintenance_section())
                     .child(similar_names_section(page)),
             ),
         )
@@ -321,8 +363,7 @@ pub fn page() -> AnyElement {
         .into_element()
 }
 
-/// A section heading: `text-sm uppercase tracking-wide
-/// text-muted-foreground font-medium`.
+/// A section heading: `text-sm uppercase tracking-wide text-muted-foreground font-medium`.
 fn section_heading(content: &'static str) -> Text {
     text(content)
         .text_sm()
@@ -333,10 +374,8 @@ fn section_heading(content: &'static str) -> Text {
         .role(AccessibilityRole::Header)
 }
 
-/// Maintenance: the expensive batch runs (LLM re-analyze, cover regen),
-/// behind a disclosure that starts closed so the common tools stay in
-/// focus.
-fn maintenance_section(page: Page) -> impl IntoElement {
+/// Maintenance: the expensive batch runs, collapsed until expanded.
+fn maintenance_section() -> impl IntoElement {
     let open = signal(false);
     view()
         .gap_4()
@@ -369,7 +408,7 @@ fn maintenance_section(page: Page) -> impl IntoElement {
                 ),
         )
         .child(when(open, move || {
-            debug_actions::maintenance_cards(Rc::new(move || page.fetch_unused()))
+            debug_actions::maintenance_cards(Rc::new(|| {}))
         }))
 }
 
@@ -384,63 +423,14 @@ fn scanning(message: &'static str) -> View {
         .child(text(message).text_sm())
 }
 
-/// Section A: unused metadata.
-fn unused_section(page: Page) -> impl IntoElement {
-    #[derive(Clone, Copy, PartialEq)]
-    enum Shown {
-        Loading,
-        Nothing,
-        Lists,
-    }
-    let shown = computed(move || {
-        if page.loading_meta.get() {
-            Shown::Loading
-        } else if page.unused_tags.with(Vec::is_empty) && page.unused_authors.with(Vec::is_empty) {
-            Shown::Nothing
-        } else {
-            Shown::Lists
-        }
-    });
-    view()
-        .gap_4()
-        .child(section_heading("Unused metadata"))
-        .child(dynamic(move || {
-            let shown = shown.get();
-            untracked(move || match shown {
-                Shown::Loading => scanning("Scanning…").into_element(),
-                Shown::Nothing => ui::muted("No unused tags or authors — everything is in use.")
-                    .text_sm()
-                    .into_element(),
-                Shown::Lists => view()
-                    .gap_5()
-                    .child(unused_items::unused_items_section(unused_items::Props {
-                        title: "Unused tags",
-                        items: page.unused_tags,
-                        chip_prefix: "#",
-                        busy: page.bulk_busy,
-                        owner: page.owner,
-                        on_delete_all: Rc::new(move || page.delete_unused(true)),
-                    }))
-                    .child(unused_items::unused_items_section(unused_items::Props {
-                        title: "Unused authors",
-                        items: page.unused_authors,
-                        chip_prefix: "",
-                        busy: page.bulk_busy,
-                        owner: page.owner,
-                        on_delete_all: Rc::new(move || page.delete_unused(false)),
-                    }))
-                    .into_element(),
-            })
-        }))
-}
-
-/// Section B: duplicate-name candidates.
+/// Section B: potential duplicate candidates.
 fn similar_names_section(page: Page) -> impl IntoElement {
     #[derive(Clone, Copy, PartialEq)]
     enum Shown {
         Loading,
         NoGroups,
         AllDismissed,
+        NoGroupsInTier,
         Groups,
     }
     let shown = computed(move || {
@@ -448,10 +438,12 @@ fn similar_names_section(page: Page) -> impl IntoElement {
             Shown::Loading
         } else if !page.visible.with(Vec::is_empty) {
             Shown::Groups
-        } else if page.groups.with(Vec::is_empty) {
-            Shown::NoGroups
-        } else {
+        } else if !page.groups.with(Vec::is_empty) && page.tier_filter.get().is_some() {
+            Shown::NoGroupsInTier
+        } else if page.dismissed_pair_count.get() > 0 {
             Shown::AllDismissed
+        } else {
+            Shown::NoGroups
         }
     });
     let categories = move || {
@@ -464,6 +456,16 @@ fn similar_names_section(page: Page) -> impl IntoElement {
         });
         choices
     };
+    let tiers = || {
+        vec![
+            Choice::new("all", "All tiers"),
+            Choice::new("identical_files", "Identical files"),
+            Choice::new("likely_same_work", "Likely duplicates"),
+            Choice::new("different_editions", "Different editions"),
+            Choice::new("needs_review", "Needs review"),
+        ]
+    };
+
     view()
         .gap_4()
         .child(
@@ -474,7 +476,7 @@ fn similar_names_section(page: Page) -> impl IntoElement {
                 .justify_between()
                 .gap_3()
                 .child(
-                    section_heading("Similar names").child(
+                    section_heading("Potential duplicates").child(
                         text(move || {
                             if page.loading_groups.get() {
                                 String::new()
@@ -492,6 +494,7 @@ fn similar_names_section(page: Page) -> impl IntoElement {
                 .child(
                     view()
                         .flex_row()
+                        .flex_wrap()
                         .items_center()
                         .gap_2()
                         .child(
@@ -508,27 +511,110 @@ fn similar_names_section(page: Page) -> impl IntoElement {
                             .test_id("duplicate-category")
                             .on_change(move |next: &Option<SharedString>| {
                                 let next = next.as_deref().and_then(|v| v.parse::<i64>().ok());
-                                page.category_filter.set(next);
+                                batch(|| {
+                                    page.last_dismissed.set(None);
+                                    page.category_filter.set(next);
+                                });
                             }),
                         )
-                        .child(sensitivity_control(page)),
+                        .child(
+                            ui::select_chip(
+                                tiers,
+                                move || tier_choice_value(page.tier_filter.get()).into(),
+                                None,
+                                "Match",
+                                "Match",
+                            )
+                            .test_id("duplicate-tier")
+                            .on_change(move |next: &Option<SharedString>| {
+                                page.tier_filter.set(parse_tier_choice(next.as_deref()));
+                            }),
+                        )
+                        .child(when(
+                            move || page.dismissed_pair_count.get() > 0,
+                            move || {
+                                ui::button_with(
+                                    Variant::Outline,
+                                    BtnSize::Sm,
+                                    Some(Icon::RefreshCw),
+                                    move || {
+                                        format!(
+                                            "Reset dismissed ({})",
+                                            page.dismissed_pair_count.get()
+                                        )
+                                    },
+                                )
+                                .test_id("reset-dismissals")
+                                .on_press(move || page.reset_dismissals())
+                            },
+                        )),
                 ),
         )
+        .child(when(
+            move || page.last_dismissed.with(Option::is_some),
+            move || undo_banner(page),
+        ))
         .child(dynamic(move || {
             let shown = shown.get();
             untracked(move || match shown {
-                Shown::Loading => scanning("Looking for similar file names…").into_element(),
+                Shown::Loading => scanning("Scanning for duplicates…").into_element(),
                 Shown::NoGroups => ui::muted(
-                    "No groups found. Looking only at shared name beginnings — files whose names start the same.",
+                    "No potential duplicates found. Checked file contents, titles, editions, and VNDB IDs within each category.",
                 )
                 .text_sm()
                 .into_element(),
-                Shown::AllDismissed => ui::muted("All groups dismissed for this session.")
+                Shown::NoGroupsInTier => {
+                    ui::muted("No groups match this match-tier filter.")
+                        .text_sm()
+                        .into_element()
+                }
+                Shown::AllDismissed => ui::muted("All candidate pairs have been dismissed.")
                     .text_sm()
                     .into_element(),
                 Shown::Groups => groups_list(page).into_element(),
             })
         }))
+}
+
+fn undo_banner(page: Page) -> impl IntoElement {
+    let label = move || {
+        page.last_dismissed
+            .with(|d| d.as_ref().map(|(l, _)| l.clone()).unwrap_or_default())
+    };
+    view()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap_3()
+        .rounded_lg()
+        .border_1()
+        .border_color(move || theme().border)
+        .bg(move || theme().muted.opacity(0.3))
+        .px_4()
+        .py_2()
+        .child(
+            text(move || format!("Dismissed \"{}\".", label()))
+                .text_sm()
+                .flex_1()
+                .min_w_0()
+                .number_of_lines(1u32),
+        )
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .flex_shrink_0()
+                .child(
+                    ui::btn(Variant::Outline, BtnSize::Sm)
+                        .on_press(move || page.undo_last_dismiss())
+                        .child(ui::btn_label("Undo", BtnSize::Sm)),
+                )
+                .child(
+                    ui::icon_button(Variant::Ghost, Icon::X, "Close undo notice")
+                        .on_press(move || page.last_dismissed.set(None)),
+                ),
+        )
 }
 
 /// The groups as a list inside the page's scroll, each card measured.
@@ -543,154 +629,25 @@ fn groups_list(page: Page) -> impl IntoElement {
                 .child(duplicate_group_card::duplicate_group_card(page, group))
         },
     )
-    .keys(move || visible.with(|g| g.iter().map(|g| g.prefix.clone()).collect::<Vec<_>>()))
-    .estimated_item_size(px(64.0))
+    .keys(move || visible.with(|g| g.iter().map(|g| g.id.clone()).collect::<Vec<_>>()))
+    .estimated_item_size(px(84.0))
     .viewport(ListViewport::Parent)
 }
 
-/// `SensitivityControl`: the hidden-by-default tuner. Its fields start at
-/// the active values each time it opens; Apply reruns the scan.
-fn sensitivity_control(page: Page) -> impl IntoElement {
-    let open = signal(false);
-    let draft_chars = signal(String::new());
-    let draft_ratio = signal(String::new());
-    let reseed = move || {
-        batch(|| {
-            draft_chars.set(page.min_prefix_chars.get_untracked().to_string());
-            draft_ratio.set(format_ratio(page.prefix_ratio.get_untracked()));
-        })
-    };
-    let apply = move || {
-        let chars = parse_chars(&draft_chars.get_untracked())
-            .unwrap_or_else(|| page.min_prefix_chars.get_untracked());
-        let ratio = parse_ratio(&draft_ratio.get_untracked())
-            .unwrap_or_else(|| page.prefix_ratio.get_untracked());
-        batch(|| {
-            page.min_prefix_chars.set(chars);
-            page.prefix_ratio.set(ratio);
-        });
-        open.set(false);
-    };
-    ui::popover_panel(
-        ui::button_with(Variant::Outline, BtnSize::Sm, Some(Icon::Settings2), "Sensitivity")
-            .gap(px(6.0)),
-    )
-    .align(Align::End)
-    .offset(px(6.0))
-    .open(move || Some(open.get()))
-    .on_open_change(move |e: &PopoverEvent| {
-        if let PopoverEvent::OpenChange(next, _) = e {
-            if *next {
-                reseed();
-            }
-            open.set(*next);
-        }
-    })
-    .child(
-        ui::popover_body()
-            .w_72()
-            .gap_3()
-            .child(
-                view()
-                    .gap(px(6.0))
-                    .child(ui::field_label("Min shared prefix (chars)").text_xs())
-                    .child(
-                        number_field(draft_chars, |v| parse_chars(v).map(|n| n.to_string()))
-                            .label("Min shared prefix (chars)"),
-                    ),
-            )
-            .child(
-                view()
-                    .gap(px(6.0))
-                    .child(ui::field_label("Prefix ratio (0–1)").text_xs())
-                    .child(
-                        number_field(draft_ratio, |v| parse_ratio(v).map(format_ratio))
-                            .label("Prefix ratio (0–1)"),
-                    )
-                    .child(
-                        ui::muted(move || {
-                            format!(
-                                "Higher = stricter. {}% means the shared prefix must be at least that fraction of the shorter file name.",
-                                (page.prefix_ratio.get() * 100.0).round() as i64
-                            )
-                        })
-                        .text_size(px(11.0)),
-                    ),
-            )
-            .child(
-                view()
-                    .flex_row()
-                    .justify_end()
-                    .gap_2()
-                    .pt_1()
-                    .child(
-                        ui::btn(Variant::Ghost, BtnSize::Sm)
-                            .on_press(move || open.set(false))
-                            .child(ui::btn_label("Cancel", BtnSize::Sm)),
-                    )
-                    .child(
-                        ui::btn(Variant::Default, BtnSize::Sm)
-                            .on_press(apply)
-                            .child(ui::btn_label("Apply", BtnSize::Sm)),
-                    ),
-            ),
-    )
-}
-
-/// An `Input type="number"` look-alike (`h-8 text-xs`): the text is kept
-/// as typed; leaving the field or Enter shows the clamped number.
-fn number_field(
-    value: Signal<String>,
-    normalize: impl Fn(&str) -> Option<String> + Copy + 'static,
-) -> nsh_core::element::Input {
-    let settle = move || {
-        if let Some(clean) = normalize(&value.get_untracked()) {
-            value.set(clean);
-        }
-    };
-    ui::field_style(input())
-        .h_8()
-        .text_xs()
-        .value(move || value.get())
-        .on_change(move |next: &str| value.set(next.to_owned()))
-        .on_blur(move || settle())
-        .on_submit(move |_: &str| settle())
-}
-
-/// The typed prefix length, held to 1–50; `None` when it is not a number.
-pub fn parse_chars(raw: &str) -> Option<usize> {
-    let v: f64 = raw.trim().parse().ok()?;
-    if v.is_nan() {
-        return None;
-    }
-    Some(v.clamp(1.0, 50.0).trunc() as usize)
-}
-
-/// The typed ratio, held to 0–1; `None` when it is not a number.
-pub fn parse_ratio(raw: &str) -> Option<f32> {
-    let v: f32 = raw.trim().parse().ok()?;
-    if v.is_nan() {
-        return None;
-    }
-    Some(v.clamp(0.0, 1.0))
-}
-
-/// A ratio as JavaScript prints a number (`0.5`, `1`, `0.75`).
-fn format_ratio(v: f32) -> String {
-    let s = format!("{:.4}", v);
-    let s = s.trim_end_matches('0').trim_end_matches('.');
-    if s.is_empty() { "0".into() } else { s.into() }
-}
-
-/// The confirmation of a row's delete.
+/// Explicit per-file delete confirmation with full safety metadata.
 fn delete_file_dialog(page: Page) -> impl IntoElement {
     let close = move || page.pending_delete.set(None);
     ui::action_dialog(
         move || page.pending_delete.with(Option::is_some),
         move || {
-            let name = page
-                .pending_delete
-                .with_untracked(|f| f.as_ref().map(|f| f.display_name.clone()))
+            let selected = page.pending_delete.get_untracked();
+            let name = selected
+                .as_ref()
+                .map(|f| f.entry.display_name.clone())
+                .unwrap_or_default();
+            let safety_details = selected
+                .as_ref()
+                .map(format_delete_safety_summary)
                 .unwrap_or_default();
             ActionDialog {
                 title: "Delete this file?".into(),
@@ -701,18 +658,23 @@ fn delete_file_dialog(page: Page) -> impl IntoElement {
                             .text_color(move || theme().foreground),
                     )
                     .child(text(
-                        " will be removed from the library. Remote copies are deleted first; \
-                         the DB row drops only after that succeeds. This cannot be undone.",
-                    )),
+                        " will be removed from the library. Remote objects or managed local files \
+                         are deleted and reader progress is lost. This cannot be undone.",
+                    ))
+                    .child(
+                        text(format!("\n\n{safety_details}"))
+                            .text_xs()
+                            .text_color(move || theme().muted_foreground),
+                    ),
                 cancel_label: "Cancel".into(),
                 action_label: Box::new(|| "Delete".into()),
                 action_disabled: Box::new(|| false),
-                destructive: false,
+                destructive: true,
             }
         },
         move || {
             if let Some(file) = page.pending_delete.get_untracked() {
-                page.delete_file(file);
+                page.delete_file(file.entry);
             }
             page.pending_delete.set(None);
         },
@@ -720,55 +682,116 @@ fn delete_file_dialog(page: Page) -> impl IntoElement {
     )
 }
 
+fn format_delete_safety_summary(file: &GroupFile) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if file.entry.is_favorite {
+        parts.push("★ Favorited".to_string());
+    }
+    if !file.entry.authors.is_empty() {
+        let names: Vec<&str> = file.entry.authors.iter().map(|a| a.name.as_str()).collect();
+        parts.push(format!("Authors: {}", names.join(", ")));
+    }
+    if let Some(progress) = file
+        .entry
+        .progress
+        .as_deref()
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+    {
+        parts.push(format!("Progress: {progress}"));
+    }
+    if let Some(size) = duplicate_group_card::format_file_size(file) {
+        parts.push(format!("Size: {size}"));
+    }
+    parts.push(format!(
+        "Storage: {}",
+        duplicate_group_card::availability_label(file)
+    ));
+    parts.push(format!(
+        "Path: {}",
+        duplicate_group_card::path_tail(&file.entry.path)
+    ));
+    parts.join(" · ")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn file(id: i64) -> FileEntry {
-        FileEntry {
-            id,
-            display_name: format!("File {id}"),
-            ..FileEntry::default()
+    fn file(id: i64) -> GroupFile {
+        GroupFile {
+            entry: FileEntry {
+                id,
+                display_name: format!("File {id}"),
+                ..FileEntry::default()
+            },
+            file_size: Some(1024),
+            size_approximate: false,
+            is_missing_on_disk: false,
+            edition_markers: Vec::new(),
+        }
+    }
+
+    fn pair(a: i64, b: i64) -> DuplicatePair {
+        DuplicatePair {
+            file_a: a.min(b),
+            file_b: a.max(b),
         }
     }
 
     #[test]
-    fn visible_groups_drop_deleted_rows_small_groups_and_dismissed() {
+    fn visible_groups_drop_deleted_rows_collapsed_anchors_and_filters_tiers() {
         let groups = vec![
             Group {
-                prefix: "Alpha".into(),
+                id: "g-clique".into(),
+                label: "Alpha".into(),
+                category_id: Some(1),
+                tier: DuplicateTier::LikelySameWork,
+                reasons: vec!["Same title".into()],
+                anchor_file_id: None,
+                pairs: vec![pair(1, 2), pair(1, 3), pair(2, 3)],
                 files: vec![file(1), file(2), file(3)],
             },
             Group {
-                prefix: "Bravo".into(),
-                files: vec![file(4), file(5)],
+                id: "g-anchored".into(),
+                label: "Bravo".into(),
+                category_id: Some(1),
+                tier: DuplicateTier::DifferentEditions,
+                reasons: vec!["Different editions".into()],
+                // Anchored on 4: deleting 4 must drop the whole group instead of pairing 5 & 6.
+                anchor_file_id: Some(4),
+                pairs: vec![pair(4, 5), pair(4, 6)],
+                files: vec![file(4), file(5), file(6)],
             },
             Group {
-                prefix: "Charlie".into(),
-                files: vec![file(6), file(7)],
+                id: "g-identical".into(),
+                label: "Exact".into(),
+                category_id: Some(1),
+                tier: DuplicateTier::IdenticalFiles,
+                reasons: vec!["Identical bytes".into()],
+                anchor_file_id: None,
+                pairs: vec![pair(7, 8)],
+                files: vec![file(7), file(8)],
             },
         ];
-        let dismissed = HashSet::from(["Charlie".to_owned()]);
-        let shown = visible_groups(&groups, |id| id != 2 && id != 5, &dismissed);
-        assert_eq!(shown.len(), 1);
-        assert_eq!(shown[0].prefix, "Alpha");
+
+        // Deleting 2 leaves [1, 3]; deleting anchor 4 collapses Bravo completely.
+        let shown = visible_groups(&groups, |id| id != 2 && id != 4, None);
+        assert_eq!(shown.len(), 2);
+        assert_eq!(shown[0].id, "g-clique");
         assert_eq!(
-            shown[0].files.iter().map(|f| f.id).collect::<Vec<_>>(),
+            shown[0].files.iter().map(|f| f.entry.id).collect::<Vec<_>>(),
             vec![1, 3]
         );
-    }
+        assert_eq!(shown[1].id, "g-identical");
 
-    #[test]
-    fn sensitivity_inputs_clamp_like_the_number_fields() {
-        assert_eq!(parse_chars("0"), Some(1));
-        assert_eq!(parse_chars("80"), Some(50));
-        assert_eq!(parse_chars("4"), Some(4));
-        assert_eq!(parse_chars("x"), None);
-        assert_eq!(parse_ratio("1.5"), Some(1.0));
-        assert_eq!(parse_ratio("-1"), Some(0.0));
-        assert_eq!(parse_ratio("0.65"), Some(0.65));
-        assert_eq!(format_ratio(0.5), "0.5");
-        assert_eq!(format_ratio(1.0), "1");
-        assert_eq!(format_ratio(0.0), "0");
+        // Tier filtering picks only IdenticalFiles.
+        let filtered = visible_groups(
+            &groups,
+            |_| true,
+            Some(DuplicateTier::IdenticalFiles),
+        );
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].id, "g-identical");
     }
 }

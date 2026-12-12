@@ -27,10 +27,11 @@ use nsh_core::{
 use nsh_engine::{EngineConfig, Environment, Points, Size};
 use nsh_testing::{DialogAnswer, Headless, windowed_root_with};
 use std::{
+    future::Future,
     path::{Path, PathBuf},
     rc::Rc,
     sync::{Arc, Mutex},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 /// What the harness seeded: the novel category imports go to.
@@ -244,6 +245,30 @@ fn record_alerts(app: &mut Headless) -> Arc<Mutex<Vec<String>>> {
     seen
 }
 
+fn with_library_test<T, F>(dir: &Path, f: impl FnOnce(Library) -> F) -> T
+where
+    F: Future<Output = Result<T, String>>,
+{
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let profile = dir.join("profile");
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let library = loop {
+            match Library::open(profile.clone(), |_, _| {}).await {
+                Ok(library) => break library,
+                Err(_) if Instant::now() < deadline => {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                Err(e) => panic!("open profile: {e}"),
+            }
+        };
+        f(library).await.unwrap()
+    })
+}
+
 #[test]
 fn picked_files_are_analyzed_and_imported_into_the_catalog() -> Result<(), String> {
     let (mut app, dir) = start(false);
@@ -253,10 +278,12 @@ fn picked_files_are_analyzed_and_imported_into_the_catalog() -> Result<(), Strin
     pick_files(&mut app, paths)?;
 
     app.wait_for("text:- 2 files")?;
-    // With the LLM off both are ready at once; the Ready tab comes up.
+    // With the LLM off both have no author, so they land in Review with a
+    // fallback notice, yet Import remains enabled and assigns `佚名`.
+    wait_shows(&mut app, "No author — will default to 佚名")?;
+    wait_shows(&mut app, "2 selected to import · 2 will use 佚名")?;
     wait_shows(&mut app, "Import 2")?;
     assert!(app.shows("2 of 2 selected"));
-    assert!(app.shows("2 selected to import"));
 
     app.press("text:Import 2")?;
     wait_shows(&mut app, "completed: 1")?;
@@ -266,6 +293,49 @@ fn picked_files_are_analyzed_and_imported_into_the_catalog() -> Result<(), Strin
             .any(|t| t.starts_with("catalog: [Dune.txt#") && t.contains("Emma.txt#"))
     })?;
     assert!(!app.shows("- 2 files"), "the dialog closed");
+    drop(app);
+
+    let files = with_library_test(dir.path(), |lib| async move {
+        file_list(lib, None, None, None, None, None, None, None, None, None).await
+    });
+    assert_eq!(files.files.len(), 2);
+    for file in &files.files {
+        assert_eq!(
+            file.authors.iter().map(|a| a.name.as_str()).collect::<Vec<_>>(),
+            ["佚名"]
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn assign_fallback_author_button_moves_missing_items_to_ready() -> Result<(), String> {
+    let (mut app, dir) = start(false);
+    app.wait_for_within("text:catalog: []", Duration::from_secs(30))?;
+    let sources = dir.path().join("sources");
+    let paths = vec![source(&sources, "Dune.txt"), source(&sources, "Emma.txt")];
+    pick_files(&mut app, paths)?;
+
+    wait_shows(&mut app, "Assign 佚名 (2)")?;
+    app.press("label:Assign 佚名 to missing authors")?;
+    app.wait_for_gone("label:Assign 佚名 to missing authors", Duration::from_secs(5))?;
+    wait_shows(&mut app, "2 selected to import")?;
+    assert!(!app.shows("will use 佚名"));
+
+    app.press("text:Import 2")?;
+    wait_shows(&mut app, "completed: 1")?;
+    drop(app);
+
+    let files = with_library_test(dir.path(), |lib| async move {
+        file_list(lib, None, None, None, None, None, None, None, None, None).await
+    });
+    assert_eq!(files.files.len(), 2);
+    for file in &files.files {
+        assert_eq!(
+            file.authors.iter().map(|a| a.name.as_str()).collect::<Vec<_>>(),
+            ["佚名"]
+        );
+    }
     Ok(())
 }
 

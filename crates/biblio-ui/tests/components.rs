@@ -7,6 +7,7 @@
 use biblio_core::{
     Library,
     commands::{
+        author::author_create,
         category::{category_for_slug, category_list},
         file::create_replace::file_create,
         settings::settings_set,
@@ -66,13 +67,16 @@ async fn seed(lib: Library, root: PathBuf) -> Result<Seeded, String> {
         Some(c) => c.id,
         None => category_for_slug(lib.clone(), "novel".into()).await?.id,
     };
+    let frank = author_create(lib.clone(), "Frank Herbert".into())
+        .await?
+        .id;
     let created = file_create(
         lib,
         source.to_string_lossy().into_owned(),
         "Dune".into(),
         Some(novel),
         first.map(|id| vec![id]),
-        None,
+        Some(vec![frank]),
         None,
         None,
         None,
@@ -411,6 +415,15 @@ fn the_edit_dialog_saves_through_the_file_store() -> Result<(), String> {
         app.screen().input_text("label:Display Name")?,
         Some("Dune Messiah")
     );
+    // Removing the last author disables Save until an author (or 佚名) is set.
+    app.wait_for("label:Remove author Frank Herbert")?;
+    app.press("label:Remove author Frank Herbert")?;
+    app.wait_for("text:At least one author is required.")?;
+    assert!(!app.screen().enabled("role:button[Save]")?);
+    app.press("role:button[Use 佚名]")?;
+    app.wait_for_gone("text:At least one author is required.", Duration::from_secs(5))?;
+    app.wait_for("label:Remove author 佚名")?;
+    assert!(app.screen().enabled("role:button[Save]")?);
     app.press("role:button[Cancel]")?;
     app.wait_for_gone("text:Edit File", Duration::from_secs(5))?;
     assert!(app.shows("row: Dune Messiah []"));

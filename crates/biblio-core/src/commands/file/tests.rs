@@ -248,6 +248,24 @@ mod filter_sql_tests {
         assert_eq!(sql, "");
         assert!(binds.is_empty());
     }
+
+    #[test]
+    fn authors_includes_any_builds_in_clause() {
+        let conditions = vec![FilterCondition {
+            field: "authors".to_string(),
+            op: "includes_any".to_string(),
+            author_ids: Some(vec![3, 7]),
+            ..Default::default()
+        }];
+
+        let (sql, binds) = build_filter_sql(&conditions, "f");
+
+        assert_eq!(
+            sql,
+            " AND EXISTS (SELECT 1 FROM file_authors WHERE file_id = f.id AND author_id IN (3, 7))"
+        );
+        assert!(binds.is_empty());
+    }
 }
 
 #[cfg(test)]

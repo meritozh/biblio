@@ -260,6 +260,19 @@ fn get_migrations() -> Vec<Migration> {
                   ALTER TABLE prompts DROP COLUMN mime_group;\
                   ALTER TABLE prompts DROP COLUMN category;",
         },
+        Migration {
+            version: 16,
+            description: "persistent duplicate pair dismissals",
+            sql: "CREATE TABLE IF NOT EXISTS duplicate_dismissals (\
+                      file_a INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE, \
+                      file_b INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE, \
+                      created_at TEXT NOT NULL DEFAULT (datetime('now')), \
+                      PRIMARY KEY (file_a, file_b), \
+                      CHECK (file_a < file_b)\
+                  );\
+                  CREATE INDEX IF NOT EXISTS idx_duplicate_dismissals_b \
+                      ON duplicate_dismissals(file_b);",
+        },
     ]
 }
 
@@ -425,7 +438,7 @@ mod tests {
         populate_legacy_database(dir.path(), 1).await.close().await;
         for _ in 0..2 {
             let pool = open(dir.path()).await.unwrap();
-            assert_ledger(&pool, 15).await;
+            assert_ledger(&pool, 16).await;
             assert_legacy_data(&pool).await;
             let categories: Vec<(String, String, Option<String>)> =
                 sqlx::query_as("SELECT schema_slug, name, view_config FROM categories ORDER BY id")
@@ -531,7 +544,7 @@ mod tests {
             .unwrap();
         old.close().await;
         let upgraded = open(dir.path()).await.unwrap();
-        assert_ledger(&upgraded, 15).await;
+        assert_ledger(&upgraded, 16).await;
         assert_legacy_data(&upgraded).await;
         upgraded.close().await;
     }
@@ -709,7 +722,7 @@ mod tests {
                     .collect()
             })
             .collect();
-        assert_eq!(ours.len(), 15);
+        assert_eq!(ours.len(), 16);
         assert_eq!(&ours[..MAIN.len()], &MAIN[..]);
     }
 
@@ -741,7 +754,7 @@ mod tests {
         db.close().await;
 
         let db = open(dir.path()).await.unwrap();
-        assert_ledger(&db, 15).await;
+        assert_ledger(&db, 16).await;
         let categories: Vec<(i64, String, String, Option<String>)> = sqlx::query_as(
             "SELECT id, name, schema_slug, view_config FROM categories ORDER BY schema_slug",
         )
@@ -826,7 +839,7 @@ mod tests {
         db.close().await;
 
         let db = open(dir.path()).await.unwrap();
-        assert_ledger(&db, 15).await;
+        assert_ledger(&db, 16).await;
         let legacy: Vec<(String, String, bool)> = sqlx::query_as(
             "SELECT name, schema_slug, is_default FROM prompts WHERE name LIKE 'Old %' ORDER BY name",
         )
@@ -918,6 +931,56 @@ mod tests {
                 .fetch_one(&db)
                 .await
                 .unwrap();
+        assert_eq!(remaining, 0);
+        db.close().await;
+    }
+
+    #[tokio::test]
+    async fn migration_v16_persists_duplicate_dismissals_and_cascades() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = open_through(dir.path(), 15).await.unwrap();
+        sqlx::raw_sql(
+            "INSERT INTO files(id, path, display_name) VALUES
+                (1, 'a.cbz', 'A'),
+                (2, 'b.cbz', 'B'),
+                (3, 'c.cbz', 'C');",
+        )
+        .execute(&old)
+        .await
+        .unwrap();
+        old.close().await;
+
+        let db = open(dir.path()).await.unwrap();
+        assert_ledger(&db, 16).await;
+
+        let reversed =
+            sqlx::query("INSERT INTO duplicate_dismissals(file_a, file_b) VALUES (2, 1)")
+                .execute(&db)
+                .await
+                .unwrap_err();
+        assert!(
+            reversed.to_string().contains("CHECK constraint"),
+            "{reversed}"
+        );
+
+        let same = sqlx::query("INSERT INTO duplicate_dismissals(file_a, file_b) VALUES (1, 1)")
+            .execute(&db)
+            .await
+            .unwrap_err();
+        assert!(same.to_string().contains("CHECK constraint"), "{same}");
+
+        sqlx::query("INSERT INTO duplicate_dismissals(file_a, file_b) VALUES (1, 2), (2, 3)")
+            .execute(&db)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM files WHERE id = 2")
+            .execute(&db)
+            .await
+            .unwrap();
+        let remaining: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM duplicate_dismissals")
+            .fetch_one(&db)
+            .await
+            .unwrap();
         assert_eq!(remaining, 0);
         db.close().await;
     }

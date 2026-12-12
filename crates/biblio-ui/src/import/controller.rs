@@ -17,8 +17,8 @@ use crate::ui;
 use biblio_core::{
     Library,
     commands::{
-        MetadataInput,
-        author::author_list,
+        Author, MetadataInput,
+        author::{FALLBACK_AUTHOR_NAME, author_get_or_create, author_list},
         cover::cover_get,
         file::{
             create_replace::{file_create, file_get},
@@ -92,6 +92,28 @@ pub(super) async fn core<T: Send + 'static>(
     future: impl Future<Output = Result<T, String>> + Send + 'static,
 ) -> Result<T, String> {
     run_service(future).await.and_then(|r| r)
+}
+
+async fn resolve_fallback_author_id(
+    cache: &mut Option<i64>,
+    lib: &Library,
+    authors: Signal<Vec<Author>>,
+) -> Result<i64, String> {
+    if let Some(id) = *cache {
+        return Ok(id);
+    }
+    let author = core(author_get_or_create(
+        lib.clone(),
+        FALLBACK_AUTHOR_NAME.to_owned(),
+    ))
+    .await?;
+    authors.update(|all| {
+        if !all.iter().any(|a| a.id == author.id) {
+            all.push(author.clone());
+        }
+    });
+    *cache = Some(author.id);
+    Ok(author.id)
 }
 
 /// `FileCreateRequest` as the commit sends it.
@@ -497,6 +519,70 @@ impl ImportController {
         self.update_item(path, |item| item.suggested_authors.retain(|a| a != name));
     }
 
+    async fn ensure_fallback_author(self) -> Result<Author, String> {
+        let key = normalize_catalog_name(FALLBACK_AUTHOR_NAME);
+        if let Some(existing) = self.actions.authors.with_untracked(|all| {
+            all.iter()
+                .find(|a| normalize_catalog_name(&a.name) == key)
+                .cloned()
+        }) {
+            return Ok(existing);
+        }
+        let lib = self.backend.library();
+        let author = core(author_get_or_create(lib, FALLBACK_AUTHOR_NAME.to_owned())).await?;
+        self.actions.authors.update(|all| {
+            if !all.iter().any(|a| a.id == author.id) {
+                all.push(author.clone());
+            }
+        });
+        Ok(author)
+    }
+
+    /// Assigns the fallback author (`佚名`) to every analyzed item that
+    /// still lacks an author.
+    pub(super) fn assign_fallback_author_to_missing(self) {
+        self.spawn_task(async move {
+            let author = match self.ensure_fallback_author().await {
+                Ok(a) => a,
+                Err(error) => {
+                    log::error!("Failed to resolve fallback author: {error}");
+                    ui::alert(format!("Failed to resolve fallback author: {error}"));
+                    return;
+                }
+            };
+            self.items.update(|items| {
+                for item in items.iter_mut() {
+                    if item.needs_author() {
+                        item.user_edited = true;
+                        if !item.form_values.author_ids.contains(&author.id) {
+                            item.form_values.author_ids.push(author.id);
+                        }
+                    }
+                }
+            });
+        });
+    }
+
+    /// Assigns the fallback author (`佚名`) to one item in the Review queue.
+    pub(super) fn assign_fallback_author_to_item(self, path: String) {
+        self.spawn_task(async move {
+            let author = match self.ensure_fallback_author().await {
+                Ok(a) => a,
+                Err(error) => {
+                    log::error!("Failed to resolve fallback author: {error}");
+                    ui::alert(format!("Failed to resolve fallback author: {error}"));
+                    return;
+                }
+            };
+            self.update_item(&path, |item| {
+                item.user_edited = true;
+                if !item.form_values.author_ids.contains(&author.id) {
+                    item.form_values.author_ids.push(author.id);
+                }
+            });
+        });
+    }
+
     /// `handleApproveSuggestedTag`: reuses a tag of the same name, else
     /// creates it (on `TAG_EXISTS`, finds it in a fresh list), then adds
     /// it to the file.
@@ -630,6 +716,7 @@ impl ImportController {
                 }
             }
             let mut errors = Vec::new();
+            let mut fallback_author_id: Option<i64> = None;
             for item in &to_process {
                 if item.duplicate_action == Some(DuplicateAction::Delete) {
                     if let Err(error) = core(file_delete_source(item.path.clone())).await {
@@ -643,12 +730,32 @@ impl ImportController {
                     .duplicate_of()
                     .filter(|_| item.duplicate_action == Some(DuplicateAction::Replace))
                     .map(|d| d.existing_file_id);
-                let result = match existing {
-                    Some(id) => match params.merge_existing(lib.clone(), id).await {
-                        Ok(merged) => merged.replace(lib.clone(), id).await,
-                        Err(error) => Err(error),
-                    },
-                    None => params.create(lib.clone()).await,
+                let prepared_params = match existing {
+                    Some(id) => params.merge_existing(lib.clone(), id).await,
+                    None => Ok(params),
+                };
+                let result = match prepared_params {
+                    Ok(mut p) => {
+                        let fallback_res = if p.author_ids.is_empty() {
+                            resolve_fallback_author_id(
+                                &mut fallback_author_id,
+                                &lib,
+                                self.actions.authors,
+                            )
+                            .await
+                            .map(|fid| p.author_ids.push(fid))
+                        } else {
+                            Ok(())
+                        };
+                        match fallback_res {
+                            Ok(()) => match existing {
+                                Some(id) => p.replace(lib.clone(), id).await,
+                                None => p.create(lib.clone()).await,
+                            },
+                            Err(error) => Err(error),
+                        }
+                    }
+                    Err(error) => Err(error),
                 };
                 if let Err(error) = result {
                     log::error!("Failed to import {}: {error}", item.file_name);
