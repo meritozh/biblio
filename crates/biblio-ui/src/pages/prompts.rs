@@ -184,7 +184,7 @@ impl Page {
         let payload = PromptCreate {
             name: name.trim().to_owned(),
             content: content.trim().to_owned(),
-            schema_slug: coerce_schema_slug(editing.schema_slug.as_deref()),
+            schema_slug: coerce_schema_slug(Some(&editing.schema_slug)),
             step: editing.step.clone(),
         };
         let id = editing.id;
@@ -404,7 +404,7 @@ fn prompt_card(page: Page, prompt: ReadSignal<Prompt>) -> View {
                                 )
                                 .child(ui::badge(BadgeVariant::Gray, move || {
                                     prompt.with(|p| {
-                                        let slug = coerce_schema_slug(p.schema_slug.as_deref());
+                                        let slug = coerce_schema_slug(Some(&p.schema_slug));
                                         let label = schema_label(Some(&slug));
                                         SharedString::from(format!(
                                             "{label} · {}",
@@ -632,7 +632,7 @@ fn edit_dialog(page: Page) -> impl IntoElement {
                             let Some(p) = page.editing.get() else {
                                 return SharedString::default();
                             };
-                            let slug = coerce_schema_slug(p.schema_slug.as_deref());
+                            let slug = coerce_schema_slug(Some(&p.schema_slug));
                             let step_label = prompt_steps_for(Some(&slug))
                                 .into_iter()
                                 .find(|e| e.step == p.step)
@@ -657,7 +657,7 @@ fn edit_dialog(page: Page) -> impl IntoElement {
                             ui::muted(move || {
                                 page.editing
                                     .get()
-                                    .map(|p| page.help(p.schema_slug.as_deref(), &p.step))
+                                    .map(|p| page.help(Some(&p.schema_slug), &p.step))
                                     .map_or_else(SharedString::default, SharedString::from)
                             })
                             .text_xs()
