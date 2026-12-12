@@ -1,22 +1,43 @@
 //! A row of mutually exclusive choices in shadcn's `TabsList` look: a
-//! `bg-muted rounded-xl p-1` track with the chosen item raised on the
-//! background.
+//! `bg-muted rounded-lg` track with the chosen item raised on the
+//! background. Every segmented control is `36px` tall: `28px` segments in a
+//! `3px` padded, `1px` bordered track.
 
+use super::{Icon, icon_sized};
 use nsh_base::{button, theme};
 use nsh_core::prelude::*;
 use std::rc::Rc;
 
-/// One choice of a [`segmented`] control: its key and its label (also its
-/// accessible name).
+/// One choice of a [`segmented`] control: its key, its label, an optional
+/// leading icon and an accessible name (the label unless [`Segment::named`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Segment {
     pub key: &'static str,
     pub label: &'static str,
+    pub icon: Option<Icon>,
+    pub name: Option<&'static str>,
 }
 
 impl Segment {
     pub const fn new(key: &'static str, label: &'static str) -> Self {
-        Self { key, label }
+        Self {
+            key,
+            label,
+            icon: None,
+            name: None,
+        }
+    }
+
+    /// The segment with `glyph` before its label.
+    pub const fn icon(mut self, glyph: Icon) -> Self {
+        self.icon = Some(glyph);
+        self
+    }
+
+    /// The segment named `name` for assistive technology.
+    pub const fn named(mut self, name: &'static str) -> Self {
+        self.name = Some(name);
+        self
     }
 }
 
@@ -35,7 +56,7 @@ pub fn segmented(
         .flex_wrap()
         .self_start()
         .gap_1()
-        .p_1()
+        .p(px(3.0))
         .rounded_lg()
         .border_1()
         .border_color(move || theme().border)
@@ -54,11 +75,12 @@ pub fn segmented(
                 .justify_center()
                 .h_7()
                 .px_3()
+                .gap_1p5()
                 .rounded_md()
                 .transition_colors()
                 .duration(120.0)
                 .ease_out()
-                .accessibility_label(segment.label)
+                .accessibility_label(segment.name.unwrap_or(segment.label))
                 .selected(active.clone())
                 .text_color(move || super::token("on-surface-variant"))
                 .hover(move |s| {
@@ -76,6 +98,7 @@ pub fn segmented(
                         .text_color(move || theme().primary_foreground)
                 })
                 .on_press(move || change(segment.key))
+                .child(segment.icon.map(|glyph| icon_sized(glyph, 15.0)))
                 .child(
                     text(segment.label)
                         .text_size(px(13.0))
