@@ -4,9 +4,12 @@
 use super::{Group, GroupFile, Page};
 use crate::{
     file_list::{card_status, reader},
+    runtime::Backend,
     ui::{self, BadgeVariant, BtnSize, Icon, Variant},
 };
-use biblio_core::commands::{cache::cache_open, file::duplicates::DuplicateTier};
+use biblio_core::commands::{
+    cache::cache_open, cover::cover_get, file::duplicates::DuplicateTier,
+};
 use nsh_base::{button, theme};
 use nsh_core::prelude::*;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -170,6 +173,20 @@ fn now_seconds() -> f64 {
         .unwrap_or(0.0)
 }
 
+pub(super) fn meaningful_progress(raw: Option<&str>) -> Option<&str> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty()
+        || matches!(
+            trimmed.to_ascii_lowercase().as_str(),
+            "null" | "none" | "nil" | "undefined" | "n/a" | "-"
+        )
+    {
+        None
+    } else {
+        Some(trimmed)
+    }
+}
+
 fn meta_line(file: &GroupFile, category: Option<String>) -> String {
     let mut parts = Vec::new();
     if !file.entry.authors.is_empty() {
@@ -179,13 +196,8 @@ fn meta_line(file: &GroupFile, category: Option<String>) -> String {
     if let Some(cat) = category.filter(|c| !c.is_empty()) {
         parts.push(cat);
     }
-    if let Some(progress) = file
-        .entry
-        .progress
-        .clone()
-        .filter(|p| !p.trim().is_empty())
-    {
-        parts.push(progress);
+    if let Some(progress) = meaningful_progress(file.entry.progress.as_deref()) {
+        parts.push(progress.to_owned());
     }
     if let Some(size) = format_file_size(file) {
         parts.push(size);
@@ -338,6 +350,57 @@ pub(super) fn duplicate_group_card(page: Page, group: Memo<Option<Group>>) -> im
         }))
 }
 
+fn row_cover_thumb(
+    backend: Backend,
+    file_id: i64,
+    storage_kind: Option<String>,
+    has_local_cache: bool,
+) -> AnyElement {
+    let loaded = signal(None::<(i64, SharedString)>);
+    effect(move || {
+        if untracked(|| loaded.with(|l| l.as_ref().is_some_and(|(i, _)| *i == file_id))) {
+            return;
+        }
+        let request = backend.call(move |lib| cover_get(lib, file_id));
+        spawn(async move {
+            if let Ok(cover) = request.await {
+                let uri = format!("data:{};base64,{}", cover.mime_type, cover.data);
+                let _ = loaded.try_set(Some((file_id, uri.into())));
+            }
+        });
+    });
+    let shown = move || {
+        loaded.with(|l| {
+            l.as_ref()
+                .filter(|(i, _)| *i == file_id)
+                .map(|(_, uri)| uri.clone())
+        })
+    };
+    let has_image = computed(move || shown().is_some());
+    when(has_image, move || {
+        view()
+            .w(px(32.0))
+            .h(px(44.0))
+            .rounded_sm()
+            .overflow_hidden()
+            .border_1()
+            .border_color(move || theme().border)
+            .flex_shrink_0()
+            .child(
+                image(move || nsh_core::element::ImageSrc::from(shown().unwrap_or_default()))
+                    .w_full()
+                    .h_full()
+                    .object_fit(ResizeMode::Cover)
+                    .label("Cover"),
+            )
+    })
+    .otherwise(move || {
+        let sk = storage_kind.clone();
+        card_status(move || sk.clone(), reader(|| false), move || has_local_cache)
+    })
+    .into_element()
+}
+
 fn file_row(page: Page, item: GroupFile, anchor_id: Option<i64>) -> impl IntoElement {
     let entry = item.entry.clone();
     let category = {
@@ -357,6 +420,7 @@ fn file_row(page: Page, item: GroupFile, anchor_id: Option<i64>) -> impl IntoEle
     let is_remote = entry.storage_kind.as_deref() == Some("remote");
     let has_local_cache = entry.local_cache_path.is_some();
     let has_local_copy = (!is_remote || has_local_cache) && !item.is_missing_on_disk;
+    let has_cover = item.has_cover;
     let name = entry.display_name.clone();
     let id = entry.id;
     let is_anchor = anchor_id == Some(id);
@@ -374,11 +438,16 @@ fn file_row(page: Page, item: GroupFile, anchor_id: Option<i64>) -> impl IntoEle
         .py(px(10.0))
         .border_t_1()
         .border_color(move || theme().border)
-        .child(card_status(
-            move || storage_kind.clone(),
-            reader(|| false),
-            move || has_local_cache,
-        ))
+        .child(if has_cover {
+            row_cover_thumb(backend, id, storage_kind, has_local_cache)
+        } else {
+            card_status(
+                move || storage_kind.clone(),
+                reader(|| false),
+                move || has_local_cache,
+            )
+            .into_element()
+        })
         .child(
             view()
                 .flex_1()

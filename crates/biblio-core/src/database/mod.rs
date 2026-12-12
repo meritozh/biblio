@@ -273,6 +273,61 @@ fn get_migrations() -> Vec<Migration> {
                   CREATE INDEX IF NOT EXISTS idx_duplicate_dismissals_b \
                       ON duplicate_dismissals(file_b);",
         },
+        Migration {
+            version: 17,
+            description: "local duplicate fingerprint caches",
+            sql: "CREATE TABLE IF NOT EXISTS cover_fingerprints (\
+                      file_id INTEGER PRIMARY KEY REFERENCES files(id) ON DELETE CASCADE, \
+                      version INTEGER NOT NULL, \
+                      cover_sha256 TEXT NOT NULL, \
+                      dhash_h INTEGER NOT NULL, \
+                      dhash_v INTEGER NOT NULL, \
+                      spread_left_h INTEGER, \
+                      spread_left_v INTEGER, \
+                      spread_right_h INTEGER, \
+                      spread_right_v INTEGER, \
+                      aspect_milli INTEGER NOT NULL, \
+                      color_sig BLOB NOT NULL, \
+                      is_low_contrast INTEGER NOT NULL DEFAULT 0, \
+                      is_grayscale INTEGER NOT NULL DEFAULT 0, \
+                      updated_at TEXT NOT NULL DEFAULT (datetime('now'))\
+                  );\
+                  CREATE INDEX IF NOT EXISTS idx_cover_fingerprints_sha256 \
+                      ON cover_fingerprints(cover_sha256);\
+                  CREATE TRIGGER IF NOT EXISTS trg_covers_fp_invalidate_insert \
+                  AFTER INSERT ON covers \
+                  BEGIN \
+                      DELETE FROM cover_fingerprints WHERE file_id = NEW.file_id; \
+                  END;\
+                  CREATE TRIGGER IF NOT EXISTS trg_covers_fp_invalidate_update \
+                  AFTER UPDATE OF data ON covers \
+                  BEGIN \
+                      DELETE FROM cover_fingerprints WHERE file_id = NEW.file_id; \
+                  END;\
+                  CREATE TRIGGER IF NOT EXISTS trg_covers_fp_invalidate_delete \
+                  AFTER DELETE ON covers \
+                  BEGIN \
+                      DELETE FROM cover_fingerprints WHERE file_id = OLD.file_id; \
+                  END;\
+                  CREATE TABLE IF NOT EXISTS file_fingerprints (\
+                      file_id INTEGER PRIMARY KEY REFERENCES files(id) ON DELETE CASCADE, \
+                      version INTEGER NOT NULL, \
+                      file_size INTEGER NOT NULL, \
+                      mtime_secs INTEGER NOT NULL, \
+                      plaintext_sha256 TEXT, \
+                      text_norm_len INTEGER, \
+                      text_shingles BLOB, \
+                      updated_at TEXT NOT NULL DEFAULT (datetime('now'))\
+                  );\
+                  CREATE INDEX IF NOT EXISTS idx_file_fingerprints_sha256 \
+                      ON file_fingerprints(plaintext_sha256) \
+                      WHERE plaintext_sha256 IS NOT NULL;",
+        },
+        Migration {
+            version: 18,
+            description: "preserve subsecond mtime on cached file fingerprints",
+            sql: "ALTER TABLE file_fingerprints ADD COLUMN mtime_nanos INTEGER NOT NULL DEFAULT 0;",
+        },
     ]
 }
 
@@ -438,7 +493,7 @@ mod tests {
         populate_legacy_database(dir.path(), 1).await.close().await;
         for _ in 0..2 {
             let pool = open(dir.path()).await.unwrap();
-            assert_ledger(&pool, 16).await;
+            assert_ledger(&pool, 18).await;
             assert_legacy_data(&pool).await;
             let categories: Vec<(String, String, Option<String>)> =
                 sqlx::query_as("SELECT schema_slug, name, view_config FROM categories ORDER BY id")
@@ -544,7 +599,7 @@ mod tests {
             .unwrap();
         old.close().await;
         let upgraded = open(dir.path()).await.unwrap();
-        assert_ledger(&upgraded, 16).await;
+        assert_ledger(&upgraded, 18).await;
         assert_legacy_data(&upgraded).await;
         upgraded.close().await;
     }
@@ -722,7 +777,7 @@ mod tests {
                     .collect()
             })
             .collect();
-        assert_eq!(ours.len(), 16);
+        assert_eq!(ours.len(), 18);
         assert_eq!(&ours[..MAIN.len()], &MAIN[..]);
     }
 
@@ -754,7 +809,7 @@ mod tests {
         db.close().await;
 
         let db = open(dir.path()).await.unwrap();
-        assert_ledger(&db, 16).await;
+        assert_ledger(&db, 18).await;
         let categories: Vec<(i64, String, String, Option<String>)> = sqlx::query_as(
             "SELECT id, name, schema_slug, view_config FROM categories ORDER BY schema_slug",
         )
@@ -839,7 +894,7 @@ mod tests {
         db.close().await;
 
         let db = open(dir.path()).await.unwrap();
-        assert_ledger(&db, 16).await;
+        assert_ledger(&db, 18).await;
         let legacy: Vec<(String, String, bool)> = sqlx::query_as(
             "SELECT name, schema_slug, is_default FROM prompts WHERE name LIKE 'Old %' ORDER BY name",
         )
@@ -951,7 +1006,7 @@ mod tests {
         old.close().await;
 
         let db = open(dir.path()).await.unwrap();
-        assert_ledger(&db, 16).await;
+        assert_ledger(&db, 18).await;
 
         let reversed =
             sqlx::query("INSERT INTO duplicate_dismissals(file_a, file_b) VALUES (2, 1)")
@@ -982,6 +1037,128 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(remaining, 0);
+        db.close().await;
+    }
+
+    #[tokio::test]
+    async fn migration_v17_creates_fingerprint_caches_and_triggers_invalidation() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = open_through(dir.path(), 16).await.unwrap();
+        sqlx::raw_sql(
+            "INSERT INTO files(id, path, display_name) VALUES (1, 'a.cbz', 'A'), (2, 'b.cbz', 'B');
+             INSERT INTO covers(file_id, data, mime_type) VALUES (1, X'0102', 'image/jpeg');",
+        )
+        .execute(&old)
+        .await
+        .unwrap();
+        old.close().await;
+
+        let db = open(dir.path()).await.unwrap();
+        assert_ledger(&db, 18).await;
+
+        let insert_fp = "INSERT INTO cover_fingerprints (file_id, version, cover_sha256, dhash_h, dhash_v, aspect_milli, color_sig, is_low_contrast, is_grayscale)
+                         VALUES (1, 1, 'abc', 10, 20, 750, X'000102', 0, 0)";
+        sqlx::query(insert_fp).execute(&db).await.unwrap();
+
+        // Trigger 1: INSERT OR REPLACE INTO covers clears cover_fingerprints for file_id.
+        sqlx::query("INSERT OR REPLACE INTO covers (file_id, data, mime_type) VALUES (1, X'0304', 'image/jpeg')")
+            .execute(&db)
+            .await
+            .unwrap();
+        let cnt: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM cover_fingerprints WHERE file_id = 1")
+            .fetch_one(&db)
+            .await
+            .unwrap();
+        assert_eq!(cnt, 0);
+
+        // Trigger 2: UPDATE covers SET data clears cover_fingerprints for file_id.
+        sqlx::query(insert_fp).execute(&db).await.unwrap();
+        sqlx::query("UPDATE covers SET data = X'0506' WHERE file_id = 1")
+            .execute(&db)
+            .await
+            .unwrap();
+        let cnt: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM cover_fingerprints WHERE file_id = 1")
+            .fetch_one(&db)
+            .await
+            .unwrap();
+        assert_eq!(cnt, 0);
+
+        // Trigger 3: DELETE FROM covers clears cover_fingerprints for file_id.
+        sqlx::query(insert_fp).execute(&db).await.unwrap();
+        sqlx::query("DELETE FROM covers WHERE file_id = 1")
+            .execute(&db)
+            .await
+            .unwrap();
+        let cnt: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM cover_fingerprints WHERE file_id = 1")
+            .fetch_one(&db)
+            .await
+            .unwrap();
+        assert_eq!(cnt, 0);
+
+        // Deleting a file cascades to both cover_fingerprints and file_fingerprints.
+        sqlx::query(insert_fp).execute(&db).await.unwrap();
+        sqlx::query(
+            "INSERT INTO file_fingerprints (file_id, version, file_size, mtime_secs, plaintext_sha256)
+             VALUES (1, 1, 1234, 5678, 'deadbeef')",
+        )
+        .execute(&db)
+        .await
+        .unwrap();
+        sqlx::query("DELETE FROM files WHERE id = 1")
+            .execute(&db)
+            .await
+            .unwrap();
+        let cover_left: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM cover_fingerprints")
+            .fetch_one(&db)
+            .await
+            .unwrap();
+        let file_left: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM file_fingerprints")
+            .fetch_one(&db)
+            .await
+            .unwrap();
+        assert_eq!(cover_left, 0);
+        assert_eq!(file_left, 0);
+        db.close().await;
+    }
+
+    #[tokio::test]
+    async fn migration_v18_adds_mtime_nanos_to_file_fingerprints() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = open_through(dir.path(), 17).await.unwrap();
+        sqlx::raw_sql(
+            "INSERT INTO files(id, path, display_name) VALUES (1, 'a.cbz', 'A'), (2, 'b.cbz', 'B');
+             INSERT INTO file_fingerprints (file_id, version, file_size, mtime_secs, plaintext_sha256)
+                 VALUES (1, 1, 100, 1700000000, 'abc');",
+        )
+        .execute(&old)
+        .await
+        .unwrap();
+        old.close().await;
+
+        let db = open(dir.path()).await.unwrap();
+        assert_ledger(&db, 18).await;
+
+        let existing_nanos: i64 =
+            sqlx::query_scalar("SELECT mtime_nanos FROM file_fingerprints WHERE file_id = 1")
+                .fetch_one(&db)
+                .await
+                .unwrap();
+        assert_eq!(existing_nanos, 0);
+
+        sqlx::query(
+            "INSERT INTO file_fingerprints (file_id, version, file_size, mtime_secs, mtime_nanos, plaintext_sha256)
+             VALUES (2, 2, 200, 1700000000, 123456789, 'def')",
+        )
+        .execute(&db)
+        .await
+        .unwrap();
+        let inserted: (i64, i64) = sqlx::query_as(
+            "SELECT mtime_secs, mtime_nanos FROM file_fingerprints WHERE file_id = 2",
+        )
+        .fetch_one(&db)
+        .await
+        .unwrap();
+        assert_eq!(inserted, (1_700_000_000, 123_456_789));
         db.close().await;
     }
 }

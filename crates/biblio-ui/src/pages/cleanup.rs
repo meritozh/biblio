@@ -16,9 +16,9 @@ use crate::{
     ui::{self, ActionDialog, BtnSize, Choice, Icon, Variant},
 };
 use biblio_core::commands::file::duplicates::{
-    DuplicateFileItem, DuplicateGroup, DuplicatePair, DuplicateScanResponse, DuplicateTier,
-    file_duplicate_dismiss, file_duplicate_groups, file_duplicate_reset_dismissals,
-    file_duplicate_undismiss,
+    DuplicateFileItem, DuplicateGroup, DuplicatePair, DuplicateScanOptions,
+    DuplicateScanResponse, DuplicateTier, file_duplicate_dismiss, file_duplicate_groups_with_options,
+    file_duplicate_reset_dismissals, file_duplicate_undismiss,
 };
 use nsh_base::theme;
 use nsh_core::prelude::*;
@@ -39,6 +39,7 @@ pub struct GroupFile {
     pub size_approximate: bool,
     pub is_missing_on_disk: bool,
     pub edition_markers: Vec<String>,
+    pub has_cover: bool,
 }
 
 impl From<DuplicateFileItem> for GroupFile {
@@ -49,6 +50,7 @@ impl From<DuplicateFileItem> for GroupFile {
             size_approximate: item.size_approximate,
             is_missing_on_disk: item.is_missing_on_disk,
             edition_markers: item.edition_markers,
+            has_cover: item.has_cover,
         }
     }
 }
@@ -164,6 +166,7 @@ struct Page {
     loading_groups: Signal<bool>,
     /// The duplicate scan's category; `None` scans every category independently.
     category_filter: Signal<Option<i64>>,
+    include_omnibus: Signal<bool>,
     tier_filter: Signal<Option<DuplicateTier>>,
     dismissed_pair_count: Signal<i64>,
     last_dismissed: Signal<Option<(String, Vec<DuplicatePair>)>>,
@@ -198,6 +201,7 @@ impl Page {
             groups,
             loading_groups: signal(true),
             category_filter: signal(None),
+            include_omnibus: signal(false),
             tier_filter,
             dismissed_pair_count: signal(0),
             last_dismissed: signal(None),
@@ -210,17 +214,24 @@ impl Page {
         }
     }
 
-    /// Fetch duplicate groups whenever the category filter or reload counter changes.
+    /// Fetch duplicate groups whenever the category filter, omnibus toggle, or reload counter changes.
     fn watch_groups(self) {
         self.owner.run(|| {
             effect(move || {
-                let category = self.category_filter.get();
+                let category_id = self.category_filter.get();
+                let include_omnibus = self.include_omnibus.get();
                 let _reload = self.reload_seq.get();
                 let seq = next_scan_seq(self.scan_seq);
                 untracked(|| self.loading_groups.set(true));
-                let result = self
-                    .backend
-                    .call(move |lib| file_duplicate_groups(lib, category));
+                let result = self.backend.call(move |lib| {
+                    file_duplicate_groups_with_options(
+                        lib,
+                        DuplicateScanOptions {
+                            category_id,
+                            include_omnibus,
+                        },
+                    )
+                });
                 spawn(async move {
                     let outcome = result.await;
                     apply_scan_if_latest(
@@ -575,6 +586,27 @@ fn similar_names_section(page: Page) -> impl IntoElement {
                                 page.tier_filter.set(parse_tier_choice(next.as_deref()));
                             }),
                         )
+                        .child(dynamic(move || {
+                            let active = page.include_omnibus.get();
+                            ui::button_with(
+                                if active {
+                                    Variant::Secondary
+                                } else {
+                                    Variant::Outline
+                                },
+                                BtnSize::Sm,
+                                active.then_some(Icon::Check),
+                                "Include omnibus",
+                            )
+                            .test_id("duplicate-include-omnibus")
+                            .on_press(move || {
+                                batch(|| {
+                                    page.last_dismissed.set(None);
+                                    page.include_omnibus.update(|v| *v = !*v);
+                                });
+                            })
+                            .into_element()
+                        }))
                         .child(when(
                             move || page.dismissed_pair_count.get() > 0,
                             move || {
@@ -604,7 +636,7 @@ fn similar_names_section(page: Page) -> impl IntoElement {
             untracked(move || match shown {
                 Shown::Loading => scanning("Scanning for duplicates…").into_element(),
                 Shown::NoGroups => ui::muted(
-                    "No potential duplicates found. Checked file contents, titles, editions, and VNDB IDs within each category.",
+                    "No potential duplicates found. Checked file hashes, titles, covers, editions, novel text, and VNDB IDs within each category.",
                 )
                 .text_sm()
                 .into_element(),
@@ -736,13 +768,7 @@ fn format_delete_safety_summary(file: &GroupFile) -> String {
         let names: Vec<&str> = file.entry.authors.iter().map(|a| a.name.as_str()).collect();
         parts.push(format!("Authors: {}", names.join(", ")));
     }
-    if let Some(progress) = file
-        .entry
-        .progress
-        .as_deref()
-        .map(str::trim)
-        .filter(|p| !p.is_empty())
-    {
+    if let Some(progress) = duplicate_group_card::meaningful_progress(file.entry.progress.as_deref()) {
         parts.push(format!("Progress: {progress}"));
     }
     if let Some(size) = duplicate_group_card::format_file_size(file) {
@@ -774,6 +800,7 @@ mod tests {
             size_approximate: false,
             is_missing_on_disk: false,
             edition_markers: Vec::new(),
+            has_cover: false,
         }
     }
 
@@ -887,6 +914,7 @@ mod tests {
                             size_approximate: false,
                             is_missing_on_disk: false,
                             edition_markers: Vec::new(),
+                            has_cover: false,
                         },
                         DuplicateFileItem {
                             file: FileListItem {
@@ -911,6 +939,7 @@ mod tests {
                             size_approximate: false,
                             is_missing_on_disk: false,
                             edition_markers: Vec::new(),
+                            has_cover: false,
                         },
                     ],
                 }],

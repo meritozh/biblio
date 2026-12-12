@@ -5,19 +5,40 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::Read;
 use std::path::PathBuf;
 
+mod cover_hash;
+mod fuzzy;
+mod novel_containment;
 mod parser;
 #[cfg(test)]
 mod tests;
 
+use cover_hash::{
+    CoverFingerprint, CoverRelation, compare_covers, compute_boilerplate_covers,
+    load_or_compute_cover_fingerprints,
+};
+use fuzzy::find_fuzzy_title_candidates;
+use novel_containment::{
+    CONTAINMENT_THRESHOLD, TEXT_FP_VERSION, compute_novel_shingles_from_path, containment_ratio,
+    decode_shingles, encode_shingles,
+};
 use parser::{
-    CategoryKind, Installment, InstallmentKind, InstallmentValue, ParsedTitle, ProgressRelation,
-    SecondaryFilenameEvidence, compare_progress, format_installments, parse_filename_secondary,
-    parse_title,
+    CategoryKind, ComicProgress, Installment, InstallmentKind, InstallmentValue, ParsedTitle,
+    ProgressRelation, SecondaryFilenameEvidence, compare_progress, format_installments,
+    parse_filename_secondary, parse_title, sanitize_progress_field,
 };
 
+const FILE_FP_VERSION: i64 = TEXT_FP_VERSION;
 const MAX_CLIQUE_SIZE: usize = 24;
 const MAX_STAR_LEAVES: usize = 24;
 const MAX_SHA_BUCKET_SIZE: usize = 64;
+const MAX_AUTHOR_COVER_BUCKET: usize = 80;
+const MAX_AUTHOR_NOVELS_FOR_TEXT: usize = 40;
+
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct DuplicateScanOptions {
+    pub category_id: Option<i64>,
+    pub include_omnibus: bool,
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -66,6 +87,7 @@ pub struct DuplicateFileItem {
     pub size_approximate: bool,
     pub is_missing_on_disk: bool,
     pub edition_markers: Vec<String>,
+    pub has_cover: bool,
 }
 
 #[derive(Clone, PartialEq, Debug, Serialize)]
@@ -105,14 +127,27 @@ struct ScanFileRow {
     remote_size: Option<i64>,
     remote_container: Option<String>,
     schema_slug: Option<String>,
+    has_cover: bool,
+}
+
+#[derive(Clone, Debug)]
+struct CachedFileFingerprint {
+    file_size: i64,
+    mtime_secs: i64,
+    mtime_nanos: i64,
+    plaintext_sha256: Option<String>,
+    text_norm_len: Option<i64>,
+    text_shingles: Option<Vec<u8>>,
 }
 
 #[derive(Clone, Debug)]
 struct FileMetaProbe {
     id: i64,
     category_id: Option<i64>,
+    is_remote: bool,
     abs_local_path: Option<PathBuf>,
     file_size: Option<u64>,
+    mtime: Option<(i64, i64)>,
     size_approximate: bool,
     is_missing_on_disk: bool,
 }
@@ -122,6 +157,7 @@ struct FileContext {
     row: ScanFileRow,
     abs_path_str: String,
     abs_cache_str: Option<String>,
+    local_readable_path: Option<PathBuf>,
     authors: Vec<Author>,
     credible_author_ids: HashSet<i64>,
     parsed: ParsedTitle,
@@ -129,6 +165,7 @@ struct FileContext {
     merged_editions: Vec<String>,
     vndb_id: Option<String>,
     file_size: Option<u64>,
+    mtime: Option<(i64, i64)>,
     size_approximate: bool,
     is_missing_on_disk: bool,
 }
@@ -146,18 +183,43 @@ enum AuthorRelation {
     Unknown,
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+struct CandidateSource {
+    exact_title: bool,
+    fuzzy_title: bool,
+    vndb: bool,
+    same_author: bool,
+    omnibus: bool,
+}
+
 pub async fn file_duplicate_groups(
     app: Library,
     category_id: Option<i64>,
 ) -> Result<DuplicateScanResponse, String> {
+    file_duplicate_groups_with_options(
+        app,
+        DuplicateScanOptions {
+            category_id,
+            include_omnibus: false,
+        },
+    )
+    .await
+}
+
+pub async fn file_duplicate_groups_with_options(
+    app: Library,
+    options: DuplicateScanOptions,
+) -> Result<DuplicateScanResponse, String> {
     let pool = app.pool.clone();
+    let category_id = options.category_id;
 
     let rows: Vec<ScanFileRow> = if let Some(cid) = category_id {
         sqlx::query_as(
             "SELECT f.id, f.path, f.display_name, f.category_id, f.file_status, f.in_storage,
                     f.original_path, f.progress, f.storage_kind, f.remote_provider,
                     f.local_cache_path, f.is_favorite, f.created_at, f.updated_at,
-                    f.remote_size, f.remote_container, c.schema_slug
+                    f.remote_size, f.remote_container, c.schema_slug,
+                    EXISTS (SELECT 1 FROM covers WHERE file_id = f.id) AS has_cover
              FROM files f
              LEFT JOIN categories c ON c.id = f.category_id
              WHERE f.category_id = ?",
@@ -170,7 +232,8 @@ pub async fn file_duplicate_groups(
             "SELECT f.id, f.path, f.display_name, f.category_id, f.file_status, f.in_storage,
                     f.original_path, f.progress, f.storage_kind, f.remote_provider,
                     f.local_cache_path, f.is_favorite, f.created_at, f.updated_at,
-                    f.remote_size, f.remote_container, c.schema_slug
+                    f.remote_size, f.remote_container, c.schema_slug,
+                    EXISTS (SELECT 1 FROM covers WHERE file_id = f.id) AS has_cover
              FROM files f
              LEFT JOIN categories c ON c.id = f.category_id",
         )
@@ -271,6 +334,9 @@ pub async fn file_duplicate_groups(
         }
     }
 
+    let all_file_ids: Vec<i64> = rows.iter().map(|r| r.id).collect();
+    let mut cached_file_fps = load_cached_file_fingerprints(&pool, &all_file_ids).await?;
+
     let mut resolved_paths: HashMap<i64, (String, Option<String>)> =
         HashMap::with_capacity(rows.len());
     let mut probes: Vec<FileMetaProbe> = Vec::with_capacity(rows.len());
@@ -283,11 +349,14 @@ pub async fn file_duplicate_groups(
             &roots.app_root,
         );
         let abs_path_str = abs_path.to_string_lossy().to_string();
-        let abs_cache_str = row.local_cache_path.as_ref().map(|p| {
-            crate::path_resolve::cache_to_absolute(p, &roots.storage_path)
-                .to_string_lossy()
-                .to_string()
-        });
+        let abs_cache_pb = row
+            .local_cache_path
+            .as_deref()
+            .filter(|p| !p.trim().is_empty())
+            .map(|p| crate::path_resolve::cache_to_absolute(p, &roots.storage_path));
+        let abs_cache_str = abs_cache_pb
+            .as_ref()
+            .map(|p| p.to_string_lossy().to_string());
         resolved_paths.insert(row.id, (abs_path_str, abs_cache_str));
 
         let is_remote = storage_kind_ref == "remote";
@@ -295,8 +364,10 @@ pub async fn file_duplicate_groups(
             probes.push(FileMetaProbe {
                 id: row.id,
                 category_id: row.category_id,
-                abs_local_path: None,
+                is_remote: true,
+                abs_local_path: abs_cache_pb,
                 file_size: row.remote_size.and_then(|s| u64::try_from(s).ok()),
+                mtime: None,
                 size_approximate: row.remote_container.as_deref() == Some("bbx1"),
                 is_missing_on_disk: row.file_status != "available",
             });
@@ -304,20 +375,61 @@ pub async fn file_duplicate_groups(
             probes.push(FileMetaProbe {
                 id: row.id,
                 category_id: row.category_id,
+                is_remote: false,
                 abs_local_path: Some(abs_path),
                 file_size: None,
+                mtime: None,
                 size_approximate: false,
                 is_missing_on_disk: row.file_status != "available",
             });
         }
     }
 
-    // Pass 1 (blocking I/O): stat local files and compute SHA-256 on same-size collisions.
-    let (probed_map, identical_edges) = tokio::task::spawn_blocking(move || {
-        probe_sizes_and_sha256(probes)
+    // Pass 1 (blocking I/O): stat local files and compute SHA-256 on same-size collisions
+    // using cached plaintext_sha256 entries whenever size & subsecond mtime still match.
+    let cached_sha_for_worker: HashMap<i64, (i64, i64, i64, String)> = cached_file_fps
+        .iter()
+        .filter_map(|(&id, fp)| {
+            fp.plaintext_sha256.as_ref().map(|sha| {
+                (
+                    id,
+                    (fp.file_size, fp.mtime_secs, fp.mtime_nanos, sha.clone()),
+                )
+            })
+        })
+        .collect();
+    let (probed_map, identical_edges, sha_updates) = tokio::task::spawn_blocking(move || {
+        probe_sizes_and_sha256(probes, &cached_sha_for_worker)
     })
     .await
     .map_err(|e| format!("Duplicate scan worker failed: {e}"))?;
+
+    if !sha_updates.is_empty() {
+        persist_plaintext_sha_updates(&pool, &sha_updates).await?;
+        for (id, file_size, mtime_secs, mtime_nanos, sha) in sha_updates {
+            let entry = cached_file_fps
+                .entry(id)
+                .or_insert_with(|| CachedFileFingerprint {
+                    file_size,
+                    mtime_secs,
+                    mtime_nanos,
+                    plaintext_sha256: Some(sha.clone()),
+                    text_norm_len: None,
+                    text_shingles: None,
+                });
+            if entry.file_size != file_size
+                || entry.mtime_secs != mtime_secs
+                || entry.mtime_nanos != mtime_nanos
+            {
+                entry.text_norm_len = None;
+                entry.text_shingles = None;
+            }
+            entry.file_size = file_size;
+            entry.mtime_secs = mtime_secs;
+            entry.mtime_nanos = mtime_nanos;
+            entry.plaintext_sha256 = Some(sha);
+        }
+    }
 
     // Build parsed contexts per file.
     let mut contexts: HashMap<i64, FileContext> = HashMap::with_capacity(rows.len());
@@ -327,8 +439,12 @@ pub async fn file_duplicate_groups(
         ordered_ids.push(id);
         let kind = CategoryKind::from_slug(row.schema_slug.as_deref());
         let parsed = parse_title(&row.display_name, kind, row.progress.as_deref());
-        let sec_source = row.original_path.as_deref().unwrap_or(&row.path);
-        let secondary = parse_filename_secondary(sec_source, kind);
+        let is_remote = row.storage_kind.as_deref() == Some("remote");
+        let secondary = match row.original_path.as_deref() {
+            Some(orig) => parse_filename_secondary(orig, kind),
+            None if !is_remote => parse_filename_secondary(&row.path, kind),
+            None => SecondaryFilenameEvidence::default(),
+        };
 
         let mut merged_editions = parsed.edition_markers.clone();
         merged_editions.extend(secondary.edition_markers.iter().cloned());
@@ -353,6 +469,7 @@ pub async fn file_duplicate_groups(
                 row,
                 abs_path_str,
                 abs_cache_str,
+                local_readable_path: probe.and_then(|p| p.abs_local_path.clone()),
                 authors,
                 credible_author_ids,
                 parsed,
@@ -360,12 +477,14 @@ pub async fn file_duplicate_groups(
                 merged_editions,
                 vndb_id,
                 file_size: probe.and_then(|p| p.file_size),
+                mtime: probe.and_then(|p| p.mtime),
                 size_approximate: probe.is_some_and(|p| p.size_approximate),
                 is_missing_on_disk: probe.is_some_and(|p| p.is_missing_on_disk),
             },
         );
     }
 
+    // Stage 1: exact SHA-256 hits never need downstream cover/text verification.
     let mut matched_edges: HashMap<DuplicatePair, PairMatch> = HashMap::new();
     for pair in identical_edges {
         matched_edges.insert(
@@ -377,81 +496,70 @@ pub async fn file_duplicate_groups(
         );
     }
 
-    // Pass 2a: category-scoped structured `(core, installments)` buckets.
-    let mut title_buckets: BTreeMap<(Option<i64>, String, Vec<Installment>), Vec<i64>> =
-        BTreeMap::new();
-    for &id in &ordered_ids {
-        let ctx = &contexts[&id];
-        if ctx.parsed.core.chars().count() < 2 {
-            continue;
+    // Stage 2: pure in-memory candidate generation followed by cheap early exclusions.
+    let mut candidates = collect_candidates(
+        &ordered_ids,
+        &contexts,
+        &matched_edges,
+        &dismissed_pairs,
+        options.include_omnibus,
+    );
+    candidates.retain(|pair, source| {
+        passes_cheap_precheck(&contexts[&pair.file_a], &contexts[&pair.file_b], *source)
+    });
+
+    // Stage 3: strictly on-demand cover fingerprinting & novel text containment ONLY for candidates
+    // that survived Stage 1 & Stage 2.
+    let mut need_cover_ids: BTreeSet<i64> = BTreeSet::new();
+    let mut need_novel_pairs: Vec<DuplicatePair> = Vec::new();
+    for (pair, source) in &candidates {
+        let a = &contexts[&pair.file_a];
+        let b = &contexts[&pair.file_b];
+        if a.row.has_cover && b.row.has_cover && pair_needs_cover(a, b, *source) {
+            need_cover_ids.insert(pair.file_a);
+            need_cover_ids.insert(pair.file_b);
         }
-        title_buckets
-            .entry((
-                ctx.row.category_id,
-                ctx.parsed.core.clone(),
-                ctx.parsed.installments.clone(),
-            ))
+        if !source.omnibus && local_txt_path(a).is_some() && local_txt_path(b).is_some() {
+            need_novel_pairs.push(*pair);
+        }
+    }
+
+    let need_cover_vec: Vec<i64> = need_cover_ids.into_iter().collect();
+    let cover_fps = load_or_compute_cover_fingerprints(&pool, &need_cover_vec).await?;
+
+    let mut loaded_cover_ids_by_cat: BTreeMap<Option<i64>, Vec<i64>> = BTreeMap::new();
+    for &id in cover_fps.keys() {
+        loaded_cover_ids_by_cat
+            .entry(contexts[&id].row.category_id)
             .or_default()
             .push(id);
     }
-
-    for (_, mut ids) in title_buckets {
-        if ids.len() < 2 {
-            continue;
-        }
-        ids.sort_unstable();
-        for i in 0..ids.len() {
-            for j in (i + 1)..ids.len() {
-                let Some(pair) = (DuplicatePair {
-                    file_a: ids[i],
-                    file_b: ids[j],
-                })
-                .canonical() else {
-                    continue;
-                };
-                if matched_edges.contains_key(&pair) {
-                    continue;
-                }
-                if let Some(m) = evaluate_title_pair(&contexts[&pair.file_a], &contexts[&pair.file_b]) {
-                    matched_edges.insert(pair, m);
-                }
-            }
-        }
+    let mut boilerplate_by_cat: HashMap<Option<i64>, HashSet<String>> = HashMap::new();
+    for (cat_id, cat_ids) in &loaded_cover_ids_by_cat {
+        let bp = compute_boilerplate_covers(cat_ids, |id| &contexts[&id].parsed.core, &cover_fps);
+        boilerplate_by_cat.insert(*cat_id, bp);
     }
+    let empty_boilerplate: HashSet<String> = HashSet::new();
 
-    // Pass 2b: VNDB cross-language work matching within each category.
-    let mut vndb_buckets: BTreeMap<(Option<i64>, String), Vec<i64>> = BTreeMap::new();
-    for &id in &ordered_ids {
-        let ctx = &contexts[&id];
-        if let Some(vid) = &ctx.vndb_id {
-            vndb_buckets
-                .entry((ctx.row.category_id, vid.to_lowercase()))
-                .or_default()
-                .push(id);
-        }
-    }
+    let novel_overlaps = compute_novel_overlaps(
+        &pool,
+        &need_novel_pairs,
+        &contexts,
+        &mut cached_file_fps,
+    )
+    .await?;
 
-    for (_, mut ids) in vndb_buckets {
-        if ids.len() < 2 {
-            continue;
-        }
-        ids.sort_unstable();
-        for i in 0..ids.len() {
-            for j in (i + 1)..ids.len() {
-                let Some(pair) = (DuplicatePair {
-                    file_a: ids[i],
-                    file_b: ids[j],
-                })
-                .canonical() else {
-                    continue;
-                };
-                if matched_edges.contains_key(&pair) {
-                    continue;
-                }
-                if let Some(m) = evaluate_vndb_pair(&contexts[&pair.file_a], &contexts[&pair.file_b]) {
-                    matched_edges.insert(pair, m);
-                }
-            }
+    // Stage 4: single unified classifier for all surviving candidates.
+    for (pair, source) in candidates {
+        let a = &contexts[&pair.file_a];
+        let b = &contexts[&pair.file_b];
+        let bp = boilerplate_by_cat
+            .get(&a.row.category_id)
+            .unwrap_or(&empty_boilerplate);
+        let cover_rel = cover_rel_for(a, b, &cover_fps, bp);
+        let overlap = novel_overlaps.get(&pair).copied();
+        if let Some(m) = classify_candidate_pair(a, b, source, cover_rel, overlap) {
+            matched_edges.insert(pair, m);
         }
     }
 
@@ -484,6 +592,7 @@ pub async fn file_duplicate_groups(
     for file_id in matched_file_ids {
         if let Some(ctx) = contexts.remove(&file_id) {
             let tags = tags_by_file.remove(&file_id).unwrap_or_default();
+            let has_cover = ctx.row.has_cover;
             hydrated_by_id.insert(
                 file_id,
                 DuplicateFileItem {
@@ -509,6 +618,7 @@ pub async fn file_duplicate_groups(
                     size_approximate: ctx.size_approximate,
                     is_missing_on_disk: ctx.is_missing_on_disk,
                     edition_markers: ctx.merged_editions,
+                    has_cover,
                 },
             );
         }
@@ -629,12 +739,138 @@ pub async fn file_duplicate_reset_dismissals(
     Ok(res.rows_affected() as i64)
 }
 
-// ── Blocking Size + SHA-256 Pass ──────────────────────────────────────────────
+// ── Blocking Size + Cached Plaintext SHA-256 Pass ─────────────────────────────
+
+#[derive(sqlx::FromRow)]
+struct FileFingerprintRow {
+    file_id: i64,
+    file_size: i64,
+    mtime_secs: i64,
+    mtime_nanos: i64,
+    plaintext_sha256: Option<String>,
+    text_norm_len: Option<i64>,
+    text_shingles: Option<Vec<u8>>,
+}
+
+async fn load_cached_file_fingerprints(
+    pool: &sqlx::SqlitePool,
+    file_ids: &[i64],
+) -> Result<HashMap<i64, CachedFileFingerprint>, String> {
+    let mut map = HashMap::new();
+    if file_ids.is_empty() {
+        return Ok(map);
+    }
+    for chunk in file_ids.chunks(500) {
+        let placeholders = std::iter::repeat("?")
+            .take(chunk.len())
+            .collect::<Vec<_>>()
+            .join(",");
+        let sql = format!(
+            "SELECT file_id, file_size, mtime_secs, mtime_nanos, plaintext_sha256, text_norm_len, text_shingles
+             FROM file_fingerprints
+             WHERE version = ? AND file_id IN ({placeholders})"
+        );
+        let mut q = sqlx::query_as::<_, FileFingerprintRow>(sqlx::AssertSqlSafe(sql))
+            .bind(FILE_FP_VERSION);
+        for id in chunk {
+            q = q.bind(id);
+        }
+        let rows = q
+            .fetch_all(pool)
+            .await
+            .map_err(|e| format!("Failed to load cached file fingerprints: {e}"))?;
+        for r in rows {
+            map.insert(
+                r.file_id,
+                CachedFileFingerprint {
+                    file_size: r.file_size,
+                    mtime_secs: r.mtime_secs,
+                    mtime_nanos: r.mtime_nanos,
+                    plaintext_sha256: r.plaintext_sha256,
+                    text_norm_len: r.text_norm_len,
+                    text_shingles: r.text_shingles,
+                },
+            );
+        }
+    }
+    Ok(map)
+}
+
+async fn persist_plaintext_sha_updates(
+    pool: &sqlx::SqlitePool,
+    updates: &[(i64, i64, i64, i64, String)],
+) -> Result<(), String> {
+    let mut tx = pool
+        .begin()
+        .await
+        .map_err(|e| format!("Failed to start file fingerprint transaction: {e}"))?;
+    for (file_id, file_size, mtime_secs, mtime_nanos, sha) in updates {
+        sqlx::query(
+            "INSERT INTO file_fingerprints (file_id, version, file_size, mtime_secs, mtime_nanos, plaintext_sha256)
+             VALUES (?, ?, ?, ?, ?, ?)
+             ON CONFLICT(file_id) DO UPDATE SET
+                 version = excluded.version,
+                 file_size = excluded.file_size,
+                 mtime_secs = excluded.mtime_secs,
+                 mtime_nanos = excluded.mtime_nanos,
+                 plaintext_sha256 = excluded.plaintext_sha256,
+                 text_norm_len = CASE
+                     WHEN file_fingerprints.version = excluded.version
+                      AND file_fingerprints.file_size = excluded.file_size
+                      AND file_fingerprints.mtime_secs = excluded.mtime_secs
+                      AND file_fingerprints.mtime_nanos = excluded.mtime_nanos
+                     THEN file_fingerprints.text_norm_len
+                     ELSE NULL
+                 END,
+                 text_shingles = CASE
+                     WHEN file_fingerprints.version = excluded.version
+                      AND file_fingerprints.file_size = excluded.file_size
+                      AND file_fingerprints.mtime_secs = excluded.mtime_secs
+                      AND file_fingerprints.mtime_nanos = excluded.mtime_nanos
+                     THEN file_fingerprints.text_shingles
+                     ELSE NULL
+                 END,
+                 updated_at = datetime('now')",
+        )
+        .bind(file_id)
+        .bind(FILE_FP_VERSION)
+        .bind(file_size)
+        .bind(mtime_secs)
+        .bind(mtime_nanos)
+        .bind(sha)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| format!("Failed to cache plaintext SHA-256: {e}"))?;
+    }
+    tx.commit()
+        .await
+        .map_err(|e| format!("Failed to commit plaintext SHA-256 cache: {e}"))?;
+    Ok(())
+}
+
+fn file_mtime(meta: &std::fs::Metadata) -> (i64, i64) {
+    let Ok(modified) = meta.modified() else {
+        return (0, 0);
+    };
+    match modified.duration_since(std::time::UNIX_EPOCH) {
+        Ok(d) => (d.as_secs() as i64, i64::from(d.subsec_nanos())),
+        Err(e) => {
+            let d = e.duration();
+            (-(d.as_secs() as i64), -(i64::from(d.subsec_nanos())))
+        }
+    }
+}
 
 fn probe_sizes_and_sha256(
     mut probes: Vec<FileMetaProbe>,
-) -> (HashMap<i64, FileMetaProbe>, Vec<DuplicatePair>) {
-    let mut size_buckets: HashMap<(Option<i64>, u64), Vec<(i64, PathBuf)>> = HashMap::new();
+    cached_sha: &HashMap<i64, (i64, i64, i64, String)>,
+) -> (
+    HashMap<i64, FileMetaProbe>,
+    Vec<DuplicatePair>,
+    Vec<(i64, i64, i64, i64, String)>,
+) {
+    let mut size_buckets: HashMap<(Option<i64>, u64), Vec<(i64, PathBuf, i64, i64, i64)>> =
+        HashMap::new();
     for probe in &mut probes {
         let Some(abs_path) = probe.abs_local_path.as_ref() else {
             continue;
@@ -642,30 +878,46 @@ fn probe_sizes_and_sha256(
         match std::fs::metadata(abs_path) {
             Ok(meta) if meta.is_file() => {
                 let len = meta.len();
+                let (mtime_secs, mtime_nanos) = file_mtime(&meta);
                 probe.file_size = Some(len);
+                probe.mtime = Some((mtime_secs, mtime_nanos));
+                probe.size_approximate = false;
                 if len > 0 {
                     size_buckets
                         .entry((probe.category_id, len))
                         .or_default()
-                        .push((probe.id, abs_path.clone()));
+                        .push((probe.id, abs_path.clone(), len as i64, mtime_secs, mtime_nanos));
                 }
             }
             _ => {
-                probe.file_size = None;
-                probe.is_missing_on_disk = true;
+                probe.abs_local_path = None;
+                if !probe.is_remote {
+                    probe.file_size = None;
+                    probe.is_missing_on_disk = true;
+                }
             }
         }
     }
 
     let mut hash_pairs: Vec<DuplicatePair> = Vec::new();
+    let mut sha_updates: Vec<(i64, i64, i64, i64, String)> = Vec::new();
     for ((_cid, _len), entries) in size_buckets {
         if entries.len() < 2 || entries.len() > MAX_SHA_BUCKET_SIZE {
             continue;
         }
-        let mut by_digest: HashMap<[u8; 32], Vec<i64>> = HashMap::new();
-        for (id, path) in entries {
-            if let Ok(digest) = stream_sha256(&path) {
-                by_digest.entry(digest).or_default().push(id);
+        let mut by_digest: HashMap<String, Vec<i64>> = HashMap::new();
+        for (id, path, file_size_i64, mtime_secs, mtime_nanos) in entries {
+            if let Some((c_size, c_secs, c_nanos, c_sha)) = cached_sha.get(&id)
+                && *c_size == file_size_i64
+                && *c_secs == mtime_secs
+                && *c_nanos == mtime_nanos
+            {
+                by_digest.entry(c_sha.clone()).or_default().push(id);
+                continue;
+            }
+            if let Ok(digest_hex) = stream_sha256_hex(&path) {
+                sha_updates.push((id, file_size_i64, mtime_secs, mtime_nanos, digest_hex.clone()));
+                by_digest.entry(digest_hex).or_default().push(id);
             }
         }
         for (_, mut ids) in by_digest {
@@ -689,10 +941,10 @@ fn probe_sizes_and_sha256(
     }
 
     let by_id = probes.into_iter().map(|p| (p.id, p)).collect();
-    (by_id, hash_pairs)
+    (by_id, hash_pairs, sha_updates)
 }
 
-fn stream_sha256(path: &std::path::Path) -> std::io::Result<[u8; 32]> {
+fn stream_sha256_hex(path: &std::path::Path) -> std::io::Result<String> {
     let mut file = std::fs::File::open(path)?;
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 64 * 1024];
@@ -703,10 +955,29 @@ fn stream_sha256(path: &std::path::Path) -> std::io::Result<[u8; 32]> {
         }
         hasher.update(&buf[..n]);
     }
-    Ok(hasher.finalize().into())
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write;
+        let _ = write!(out, "{b:02x}");
+    }
+    Ok(out)
 }
 
 // ── Pair Evaluation ───────────────────────────────────────────────────────────
+
+fn cover_rel_for(
+    a: &FileContext,
+    b: &FileContext,
+    cover_fps: &HashMap<i64, CoverFingerprint>,
+    boilerplate: &HashSet<String>,
+) -> CoverRelation {
+    compare_covers(
+        cover_fps.get(&a.row.id),
+        cover_fps.get(&b.row.id),
+        boilerplate,
+    )
+}
 
 fn is_placeholder_author(name: &str) -> bool {
     matches!(
@@ -726,26 +997,66 @@ fn compare_authors(a: &FileContext, b: &FileContext) -> AuthorRelation {
     }
 }
 
-fn have_corroborating_signal(a: &FileContext, b: &FileContext, author_rel: AuthorRelation) -> bool {
-    if author_rel == AuthorRelation::Shared {
-        return true;
-    }
-    if !a.size_approximate
+fn exact_same_non_approx_size(a: &FileContext, b: &FileContext) -> bool {
+    !a.size_approximate
         && !b.size_approximate
-        && let (Some(sa), Some(sb)) = (a.file_size, b.file_size)
-        && sa == sb
-        && sa > 0
-    {
+        && matches!((a.file_size, b.file_size), (Some(sa), Some(sb)) if sa == sb && sa > 0)
+}
+
+fn have_copy_suffix_corroboration(
+    a: &FileContext,
+    b: &FileContext,
+    author_rel: AuthorRelation,
+    cover_rel: CoverRelation,
+    kind: CategoryKind,
+) -> bool {
+    if matches!(
+        cover_rel,
+        CoverRelation::MatchStrong | CoverRelation::MatchModerate
+    ) {
         return true;
     }
-    if a.parsed.progress.is_some()
+    if exact_same_non_approx_size(a, b) {
+        return true;
+    }
+    if kind == CategoryKind::Novel
+        && a.parsed.progress.is_some()
         && b.parsed.progress.is_some()
         && compare_progress(a.parsed.progress.as_ref(), b.parsed.progress.as_ref())
             != ProgressRelation::Disjoint
     {
         return true;
     }
+    if author_rel == AuthorRelation::Shared
+        && let (Some(sa), Some(sb)) = (a.file_size, b.file_size)
+        && sa > 0
+        && sb > 0
+    {
+        let ratio = sa.max(sb) as f64 / sa.min(sb) as f64;
+        if ratio <= 1.05 {
+            return true;
+        }
+    }
     false
+}
+
+fn have_strong_copy_corroboration(
+    a: &FileContext,
+    b: &FileContext,
+    cover_rel: CoverRelation,
+) -> bool {
+    matches!(
+        cover_rel,
+        CoverRelation::MatchStrong | CoverRelation::MatchModerate
+    ) || exact_same_non_approx_size(a, b)
+}
+
+fn incompatible_copy_suffix(a: &FileContext, b: &FileContext) -> Result<Option<u32>, ()> {
+    match (a.parsed.ambiguous_copy_suffix, b.parsed.ambiguous_copy_suffix) {
+        (Some(n1), Some(n2)) if n1 != n2 => Err(()),
+        (Some(n), None) | (None, Some(n)) => Ok(Some(n)),
+        (Some(_), Some(_)) | (None, None) => Ok(None),
+    }
 }
 
 fn diff_edition_label(ed_a: &[String], ed_b: &[String]) -> Option<String> {
@@ -759,22 +1070,707 @@ fn diff_edition_label(ed_a: &[String], ed_b: &[String]) -> Option<String> {
     }
 }
 
-fn evaluate_title_pair(a: &FileContext, b: &FileContext) -> Option<PairMatch> {
-    // 1. Copy suffix `(N)` guard.
-    let copy_suffix = match (a.parsed.ambiguous_copy_suffix, b.parsed.ambiguous_copy_suffix) {
-        (Some(n1), Some(n2)) if n1 != n2 => return None,
-        (Some(n), None) | (None, Some(n)) => Some(n),
-        (Some(_), Some(_)) | (None, None) => None,
-    };
+fn is_year_only_edition_diff(ed_a: &[String], ed_b: &[String]) -> bool {
+    let sa: BTreeSet<&str> = ed_a.iter().map(String::as_str).collect();
+    let sb: BTreeSet<&str> = ed_b.iter().map(String::as_str).collect();
+    let mut any = false;
+    for marker in sa.symmetric_difference(&sb) {
+        any = true;
+        if !marker.starts_with("year:") {
+            return false;
+        }
+    }
+    any
+}
 
-    // 2. Secondary filename explicit installment conflicts.
-    if has_secondary_installment_conflict(a, b) {
+enum ComicProgressDecision {
+    Compatible,
+    EditionDiff(String),
+    NeedsReviewDiff(String),
+    Exclude,
+}
+
+fn comic_progress_label(ctx: &FileContext) -> Option<String> {
+    match ctx.parsed.comic_progress.as_ref()? {
+        ComicProgress::Complete(s) => Some(s.clone()),
+        ComicProgress::RawMarker(s) => sanitize_progress_field(ctx.row.progress.as_deref())
+            .map(str::to_owned)
+            .or_else(|| Some(s.clone())),
+        ComicProgress::Installment(inst) => sanitize_progress_field(ctx.row.progress.as_deref())
+            .map(str::to_owned)
+            .or_else(|| format_installments(std::slice::from_ref(inst))),
+    }
+}
+
+fn evaluate_comic_progress(
+    a: &FileContext,
+    b: &FileContext,
+    cover_rel: CoverRelation,
+) -> ComicProgressDecision {
+    let covers_match = matches!(
+        cover_rel,
+        CoverRelation::MatchStrong | CoverRelation::MatchModerate
+    );
+    match (&a.parsed.comic_progress, &b.parsed.comic_progress) {
+        (None, None) | (Some(ComicProgress::Complete(_)), Some(ComicProgress::Complete(_))) => {
+            ComicProgressDecision::Compatible
+        }
+        (Some(ComicProgress::Installment(ia)), Some(ComicProgress::Installment(ib))) => {
+            if ia == ib {
+                ComicProgressDecision::Compatible
+            } else {
+                ComicProgressDecision::Exclude
+            }
+        }
+        (Some(ComicProgress::RawMarker(ra)), Some(ComicProgress::RawMarker(rb))) => {
+            if ra == rb {
+                ComicProgressDecision::Compatible
+            } else {
+                ComicProgressDecision::Exclude
+            }
+        }
+        (Some(ComicProgress::Installment(_)), Some(ComicProgress::RawMarker(_)))
+        | (Some(ComicProgress::RawMarker(_)), Some(ComicProgress::Installment(_))) => {
+            ComicProgressDecision::Exclude
+        }
+        (Some(ComicProgress::Complete(_)), Some(ComicProgress::Installment(_) | ComicProgress::RawMarker(_)))
+        | (Some(ComicProgress::Installment(_) | ComicProgress::RawMarker(_)), Some(ComicProgress::Complete(_))) => {
+            if covers_match {
+                let ra = comic_progress_label(a).unwrap_or_default();
+                let rb = comic_progress_label(b).unwrap_or_default();
+                ComicProgressDecision::EditionDiff(format!("Different progress ({ra} vs {rb})"))
+            } else {
+                ComicProgressDecision::Exclude
+            }
+        }
+        (Some(ComicProgress::Installment(_) | ComicProgress::RawMarker(_)), None) => {
+            if covers_match {
+                let ra = comic_progress_label(a).unwrap_or_default();
+                ComicProgressDecision::EditionDiff(format!("Different progress ({ra})"))
+            } else {
+                ComicProgressDecision::Exclude
+            }
+        }
+        (None, Some(ComicProgress::Installment(_) | ComicProgress::RawMarker(_))) => {
+            if covers_match {
+                let rb = comic_progress_label(b).unwrap_or_default();
+                ComicProgressDecision::EditionDiff(format!("Different progress ({rb})"))
+            } else {
+                ComicProgressDecision::Exclude
+            }
+        }
+        (Some(ComicProgress::Complete(c)), None) | (None, Some(ComicProgress::Complete(c))) => {
+            if cover_rel == CoverRelation::Different {
+                ComicProgressDecision::Exclude
+            } else if covers_match {
+                ComicProgressDecision::EditionDiff(format!("Different progress ({c})"))
+            } else {
+                ComicProgressDecision::NeedsReviewDiff(format!("Different progress ({c})"))
+            }
+        }
+    }
+}
+
+fn cover_reason_label(cover_rel: CoverRelation) -> Option<&'static str> {
+    match cover_rel {
+        CoverRelation::MatchStrong => Some("Matching cover"),
+        CoverRelation::MatchModerate => Some("Similar cover"),
+        CoverRelation::Different | CoverRelation::UnavailableOrInconclusive => None,
+    }
+}
+
+// ── Stage 2: Pure In-Memory Candidate Generation & Early Exclusions ───────────
+
+fn add_candidate(
+    candidates: &mut BTreeMap<DuplicatePair, CandidateSource>,
+    matched_edges: &HashMap<DuplicatePair, PairMatch>,
+    dismissed_pairs: &HashSet<DuplicatePair>,
+    id_a: i64,
+    id_b: i64,
+    mark: impl FnOnce(&mut CandidateSource),
+) {
+    let Some(pair) = (DuplicatePair {
+        file_a: id_a,
+        file_b: id_b,
+    })
+    .canonical() else {
+        return;
+    };
+    if matched_edges.contains_key(&pair) || dismissed_pairs.contains(&pair) {
+        return;
+    }
+    mark(candidates.entry(pair).or_default());
+}
+
+fn collect_candidates(
+    ordered_ids: &[i64],
+    contexts: &HashMap<i64, FileContext>,
+    matched_edges: &HashMap<DuplicatePair, PairMatch>,
+    dismissed_pairs: &HashSet<DuplicatePair>,
+    include_omnibus: bool,
+) -> BTreeMap<DuplicatePair, CandidateSource> {
+    let mut candidates: BTreeMap<DuplicatePair, CandidateSource> = BTreeMap::new();
+
+    // 1. Exact structured `(category_id, core, installments)` buckets.
+    let mut title_buckets: BTreeMap<(Option<i64>, String, Vec<Installment>), Vec<i64>> =
+        BTreeMap::new();
+    for &id in ordered_ids {
+        let ctx = &contexts[&id];
+        if ctx.parsed.core.chars().count() < 2 {
+            continue;
+        }
+        title_buckets
+            .entry((
+                ctx.row.category_id,
+                ctx.parsed.core.clone(),
+                ctx.parsed.installments.clone(),
+            ))
+            .or_default()
+            .push(id);
+    }
+    for (_, mut ids) in title_buckets {
+        if ids.len() < 2 {
+            continue;
+        }
+        ids.sort_unstable();
+        for i in 0..ids.len() {
+            for j in (i + 1)..ids.len() {
+                add_candidate(
+                    &mut candidates,
+                    matched_edges,
+                    dismissed_pairs,
+                    ids[i],
+                    ids[j],
+                    |s| s.exact_title = true,
+                );
+            }
+        }
+    }
+
+    // 2. VNDB cross-language work buckets.
+    let mut vndb_buckets: BTreeMap<(Option<i64>, String), Vec<i64>> = BTreeMap::new();
+    for &id in ordered_ids {
+        let ctx = &contexts[&id];
+        if let Some(vid) = &ctx.vndb_id {
+            vndb_buckets
+                .entry((ctx.row.category_id, vid.to_lowercase()))
+                .or_default()
+                .push(id);
+        }
+    }
+    for (_, mut ids) in vndb_buckets {
+        if ids.len() < 2 {
+            continue;
+        }
+        ids.sort_unstable();
+        for i in 0..ids.len() {
+            for j in (i + 1)..ids.len() {
+                add_candidate(
+                    &mut candidates,
+                    matched_edges,
+                    dismissed_pairs,
+                    ids[i],
+                    ids[j],
+                    |s| s.vndb = true,
+                );
+            }
+        }
+    }
+
+    // 3. Bounded fuzzy title matching within `(category_id, installments)`.
+    let mut fuzzy_partitions: BTreeMap<(Option<i64>, Vec<Installment>), Vec<i64>> = BTreeMap::new();
+    for &id in ordered_ids {
+        let ctx = &contexts[&id];
+        fuzzy_partitions
+            .entry((ctx.row.category_id, ctx.parsed.installments.clone()))
+            .or_default()
+            .push(id);
+    }
+    for (_, mut part_ids) in fuzzy_partitions {
+        if part_ids.len() < 2 {
+            continue;
+        }
+        part_ids.sort_unstable();
+        for (pair, _sim) in find_fuzzy_title_candidates(&part_ids, |id| &contexts[&id].parsed.core) {
+            add_candidate(
+                &mut candidates,
+                matched_edges,
+                dismissed_pairs,
+                pair.file_a,
+                pair.file_b,
+                |s| s.fuzzy_title = true,
+            );
+        }
+    }
+
+    // 4. Same credible author buckets for cross-language covers (non-Novel) & novel text containment.
+    let mut by_author_cover: HashMap<(Option<i64>, i64), Vec<i64>> = HashMap::new();
+    let mut by_author_novel: HashMap<(Option<i64>, i64), Vec<i64>> = HashMap::new();
+    for &id in ordered_ids {
+        let ctx = &contexts[&id];
+        let kind = CategoryKind::from_slug(ctx.row.schema_slug.as_deref());
+        let is_local_novel = local_txt_path(ctx).is_some();
+        for &author_id in &ctx.credible_author_ids {
+            if kind != CategoryKind::Novel && ctx.row.has_cover {
+                by_author_cover
+                    .entry((ctx.row.category_id, author_id))
+                    .or_default()
+                    .push(id);
+            }
+            if is_local_novel {
+                by_author_novel
+                    .entry((ctx.row.category_id, author_id))
+                    .or_default()
+                    .push(id);
+            }
+        }
+    }
+
+    for (_, mut ids) in by_author_cover {
+        ids.sort_unstable();
+        ids.dedup();
+        if ids.len() < 2 || ids.len() > MAX_AUTHOR_COVER_BUCKET {
+            continue;
+        }
+        for i in 0..ids.len() {
+            for j in (i + 1)..ids.len() {
+                let a = &contexts[&ids[i]];
+                let b = &contexts[&ids[j]];
+                if a.parsed.installments == b.parsed.installments {
+                    add_candidate(
+                        &mut candidates,
+                        matched_edges,
+                        dismissed_pairs,
+                        ids[i],
+                        ids[j],
+                        |s| s.same_author = true,
+                    );
+                }
+            }
+        }
+    }
+
+    for (_, mut ids) in by_author_novel {
+        ids.sort_unstable();
+        ids.dedup();
+        if ids.len() < 2 || ids.len() > MAX_AUTHOR_NOVELS_FOR_TEXT {
+            continue;
+        }
+        for i in 0..ids.len() {
+            for j in (i + 1)..ids.len() {
+                let a = &contexts[&ids[i]];
+                let b = &contexts[&ids[j]];
+                if a.parsed.installments == b.parsed.installments {
+                    add_candidate(
+                        &mut candidates,
+                        matched_edges,
+                        dismissed_pairs,
+                        ids[i],
+                        ids[j],
+                        |s| s.same_author = true,
+                    );
+                }
+            }
+        }
+    }
+
+    // 5. Optional omnibus coverage (`include_omnibus == true`).
+    if include_omnibus {
+        let mut by_core: BTreeMap<(Option<i64>, String), Vec<i64>> = BTreeMap::new();
+        for &id in ordered_ids {
+            let ctx = &contexts[&id];
+            if ctx.parsed.core.chars().count() < 2 {
+                continue;
+            }
+            by_core
+                .entry((ctx.row.category_id, ctx.parsed.core.clone()))
+                .or_default()
+                .push(id);
+        }
+        for (_, mut ids) in by_core {
+            if ids.len() < 2 {
+                continue;
+            }
+            ids.sort_unstable();
+            let mut omnibuses = Vec::new();
+            let mut singles = Vec::new();
+            for id in ids {
+                let insts = &contexts[&id].parsed.installments;
+                let has_omni = insts.iter().any(|i| i.kind == InstallmentKind::Omnibus);
+                let has_excluded = insts.iter().any(|i| {
+                    matches!(
+                        i.kind,
+                        InstallmentKind::Omnibus | InstallmentKind::Spinoff | InstallmentKind::Extra
+                    )
+                });
+                if has_omni {
+                    omnibuses.push(id);
+                } else if !has_excluded {
+                    singles.push(id);
+                }
+            }
+            if omnibuses.is_empty() || singles.is_empty() {
+                continue;
+            }
+            for &omni_id in &omnibuses {
+                for &single_id in &singles {
+                    if compare_authors(&contexts[&omni_id], &contexts[&single_id])
+                        != AuthorRelation::Disjoint
+                    {
+                        add_candidate(
+                            &mut candidates,
+                            matched_edges,
+                            dismissed_pairs,
+                            omni_id,
+                            single_id,
+                            |s| s.omnibus = true,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    candidates
+}
+
+fn passes_cheap_precheck(a: &FileContext, b: &FileContext, source: CandidateSource) -> bool {
+    if incompatible_copy_suffix(a, b).is_err() {
+        return false;
+    }
+    if source.omnibus
+        && !source.exact_title
+        && !source.fuzzy_title
+        && !source.vndb
+        && !source.same_author
+    {
+        return true;
+    }
+
+    if a.parsed.installments != b.parsed.installments {
+        return false;
+    }
+    if has_explicit_secondary_installment_conflict(a, b) {
+        return false;
+    }
+
+    let has_both_covers = a.row.has_cover && b.row.has_cover;
+    if !has_both_covers
+        && has_bare_secondary_installment_conflict(a, b, CoverRelation::UnavailableOrInconclusive)
+    {
+        return false;
+    }
+
+    let kind = CategoryKind::from_slug(a.row.schema_slug.as_deref());
+    if kind == CategoryKind::Novel {
+        if compare_progress(a.parsed.progress.as_ref(), b.parsed.progress.as_ref())
+            == ProgressRelation::Disjoint
+        {
+            return false;
+        }
+    } else {
+        let max_cover = if has_both_covers {
+            CoverRelation::MatchStrong
+        } else {
+            CoverRelation::UnavailableOrInconclusive
+        };
+        if matches!(
+            evaluate_comic_progress(a, b, max_cover),
+            ComicProgressDecision::Exclude
+        ) {
+            return false;
+        }
+    }
+
+    if source.fuzzy_title
+        && !source.exact_title
+        && !source.vndb
+        && compare_authors(a, b) != AuthorRelation::Shared
+        && !has_both_covers
+        && !(local_txt_path(a).is_some() && local_txt_path(b).is_some())
+    {
+        return false;
+    }
+
+    true
+}
+
+fn pair_needs_cover(a: &FileContext, b: &FileContext, source: CandidateSource) -> bool {
+    let kind = CategoryKind::from_slug(a.row.schema_slug.as_deref());
+    kind == CategoryKind::Comic
+        || (source.same_author
+            && !source.exact_title
+            && !source.fuzzy_title
+            && !source.vndb
+            && !source.omnibus)
+        || source.fuzzy_title
+        || source.vndb
+        || incompatible_copy_suffix(a, b).is_ok_and(|c| c.is_some())
+        || compare_authors(a, b) == AuthorRelation::Disjoint
+}
+
+// ── Stage 3: On-Demand Novel Text Containment ─────────────────────────────────
+
+async fn compute_novel_overlaps(
+    pool: &sqlx::SqlitePool,
+    candidate_pairs: &[DuplicatePair],
+    contexts: &HashMap<i64, FileContext>,
+    cached_file_fps: &mut HashMap<i64, CachedFileFingerprint>,
+) -> Result<HashMap<DuplicatePair, f64>, String> {
+    let mut overlaps = HashMap::new();
+    if candidate_pairs.is_empty() {
+        return Ok(overlaps);
+    }
+
+    let mut candidate_file_ids: BTreeSet<i64> = BTreeSet::new();
+    for pair in candidate_pairs {
+        candidate_file_ids.insert(pair.file_a);
+        candidate_file_ids.insert(pair.file_b);
+    }
+
+    let mut shingles_by_file: HashMap<i64, Vec<u64>> = HashMap::new();
+    let mut to_compute: Vec<(i64, PathBuf, i64, i64, i64, Option<String>)> = Vec::new();
+    for fid in candidate_file_ids {
+        let ctx = &contexts[&fid];
+        let Some(path) = local_txt_path(ctx) else {
+            continue;
+        };
+        let cur_size = ctx.file_size.unwrap_or(0) as i64;
+        let (cur_mtime_secs, cur_mtime_nanos) = ctx.mtime.unwrap_or((0, 0));
+        if let Some(cached) = cached_file_fps.get(&fid)
+            && cached.file_size == cur_size
+            && cached.mtime_secs == cur_mtime_secs
+            && cached.mtime_nanos == cur_mtime_nanos
+            && let Some(raw_shingles) = cached.text_shingles.as_ref()
+        {
+            shingles_by_file.insert(fid, decode_shingles(raw_shingles));
+            continue;
+        }
+        let existing_sha = cached_file_fps
+            .get(&fid)
+            .filter(|c| {
+                c.file_size == cur_size
+                    && c.mtime_secs == cur_mtime_secs
+                    && c.mtime_nanos == cur_mtime_nanos
+            })
+            .and_then(|c| c.plaintext_sha256.clone());
+        to_compute.push((
+            fid,
+            path.clone(),
+            cur_size,
+            cur_mtime_secs,
+            cur_mtime_nanos,
+            existing_sha,
+        ));
+    }
+
+    if !to_compute.is_empty() {
+        let computed = tokio::task::spawn_blocking(move || {
+            to_compute
+                .into_iter()
+                .filter_map(|(fid, path, size, mtime_secs, mtime_nanos, existing_sha)| {
+                    let (norm_len, shingles) = compute_novel_shingles_from_path(&path)?;
+                    let encoded = encode_shingles(&shingles);
+                    Some((
+                        fid,
+                        size,
+                        mtime_secs,
+                        mtime_nanos,
+                        existing_sha,
+                        norm_len,
+                        shingles,
+                        encoded,
+                    ))
+                })
+                .collect::<Vec<_>>()
+        })
+        .await
+        .map_err(|e| format!("Novel containment worker failed: {e}"))?;
+
+        if !computed.is_empty() {
+            let mut tx = pool
+                .begin()
+                .await
+                .map_err(|e| format!("Failed to start novel fingerprint transaction: {e}"))?;
+            for (
+                fid,
+                size,
+                mtime_secs,
+                mtime_nanos,
+                existing_sha,
+                norm_len,
+                shingles,
+                encoded,
+            ) in computed
+            {
+                sqlx::query(
+                    "INSERT INTO file_fingerprints (
+                         file_id, version, file_size, mtime_secs, mtime_nanos, plaintext_sha256, text_norm_len, text_shingles
+                     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                     ON CONFLICT(file_id) DO UPDATE SET
+                         version = excluded.version,
+                         file_size = excluded.file_size,
+                         mtime_secs = excluded.mtime_secs,
+                         mtime_nanos = excluded.mtime_nanos,
+                         plaintext_sha256 = COALESCE(
+                             CASE
+                                 WHEN file_fingerprints.version = excluded.version
+                                  AND file_fingerprints.file_size = excluded.file_size
+                                  AND file_fingerprints.mtime_secs = excluded.mtime_secs
+                                  AND file_fingerprints.mtime_nanos = excluded.mtime_nanos
+                                 THEN file_fingerprints.plaintext_sha256
+                                 ELSE NULL
+                             END,
+                             excluded.plaintext_sha256
+                         ),
+                         text_norm_len = excluded.text_norm_len,
+                         text_shingles = excluded.text_shingles,
+                         updated_at = datetime('now')",
+                )
+                .bind(fid)
+                .bind(FILE_FP_VERSION)
+                .bind(size)
+                .bind(mtime_secs)
+                .bind(mtime_nanos)
+                .bind(existing_sha)
+                .bind(norm_len)
+                .bind(&encoded)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| format!("Failed to persist novel text fingerprint: {e}"))?;
+
+                let cache_entry = cached_file_fps
+                    .entry(fid)
+                    .or_insert_with(|| CachedFileFingerprint {
+                        file_size: size,
+                        mtime_secs,
+                        mtime_nanos,
+                        plaintext_sha256: None,
+                        text_norm_len: Some(norm_len),
+                        text_shingles: Some(encoded.clone()),
+                    });
+                cache_entry.file_size = size;
+                cache_entry.mtime_secs = mtime_secs;
+                cache_entry.mtime_nanos = mtime_nanos;
+                cache_entry.text_norm_len = Some(norm_len);
+                cache_entry.text_shingles = Some(encoded);
+                shingles_by_file.insert(fid, shingles);
+            }
+            tx.commit()
+                .await
+                .map_err(|e| format!("Failed to commit novel text fingerprints: {e}"))?;
+        }
+    }
+
+    for &pair in candidate_pairs {
+        let (Some(sh_a), Some(sh_b)) = (
+            shingles_by_file.get(&pair.file_a),
+            shingles_by_file.get(&pair.file_b),
+        ) else {
+            continue;
+        };
+        if let Some(ratio) = containment_ratio(sh_a, sh_b)
+            && ratio >= CONTAINMENT_THRESHOLD
+        {
+            overlaps.insert(pair, ratio);
+        }
+    }
+
+    Ok(overlaps)
+}
+
+// ── Stage 4: Unified Pair Classification ──────────────────────────────────────
+
+struct NovelOverlapInfo {
+    reason: String,
+    is_partial: bool,
+    target_tier: DuplicateTier,
+}
+
+fn build_novel_overlap_info(
+    a: &FileContext,
+    b: &FileContext,
+    ratio: f64,
+    has_cumulative_progress: bool,
+) -> NovelOverlapInfo {
+    let pct = (ratio * 100.0).round() as u32;
+    let size_disparity = match (a.file_size, b.file_size) {
+        (Some(sa), Some(sb)) if sa > 0 && sb > 0 => (sa.max(sb) as f64 / sa.min(sb) as f64) > 1.15,
+        _ => false,
+    };
+    let is_partial = size_disparity || has_cumulative_progress;
+    let reason = if is_partial {
+        format!("Novel text overlap ({pct}%) — shorter version contained in longer")
+    } else {
+        format!("Novel text overlap ({pct}%)")
+    };
+    let target_tier = if is_partial
+        || a.merged_editions != b.merged_editions
+        || a.parsed.core != b.parsed.core
+    {
+        DuplicateTier::DifferentEditions
+    } else {
+        DuplicateTier::LikelySameWork
+    };
+    NovelOverlapInfo {
+        reason,
+        is_partial,
+        target_tier,
+    }
+}
+
+fn apply_novel_overlap(
+    tier: &mut DuplicateTier,
+    reasons: &mut Vec<String>,
+    novel: Option<&NovelOverlapInfo>,
+) {
+    let Some(novel) = novel else {
+        return;
+    };
+    if !reasons.iter().any(|r| r.starts_with("Novel text overlap")) {
+        reasons.push(novel.reason.clone());
+    }
+    if *tier == DuplicateTier::NeedsReview {
+        *tier = novel.target_tier;
+    } else if *tier == DuplicateTier::LikelySameWork
+        && novel.is_partial
+        && novel.target_tier == DuplicateTier::DifferentEditions
+    {
+        *tier = DuplicateTier::DifferentEditions;
+    }
+}
+
+fn classify_candidate_pair(
+    a: &FileContext,
+    b: &FileContext,
+    source: CandidateSource,
+    cover_rel: CoverRelation,
+    novel_overlap: Option<f64>,
+) -> Option<PairMatch> {
+    let copy_suffix = incompatible_copy_suffix(a, b).ok()?;
+    let author_rel = compare_authors(a, b);
+    let kind = CategoryKind::from_slug(a.row.schema_slug.as_deref());
+
+    if source.omnibus
+        && !source.exact_title
+        && !source.fuzzy_title
+        && !source.vndb
+        && !source.same_author
+    {
+        return classify_omnibus_match(author_rel, cover_rel);
+    }
+
+    if a.parsed.installments != b.parsed.installments {
+        return None;
+    }
+    if has_secondary_installment_conflict(a, b, cover_rel) {
         return None;
     }
 
-    // 3. Novel cumulative vs disjoint progress.
     let mut cumulative_progress: Option<(&str, &str)> = None;
-    if CategoryKind::from_slug(a.row.schema_slug.as_deref()) == CategoryKind::Novel {
+    let mut comic_edition_reason: Option<String> = None;
+    let mut comic_needs_review_reason: Option<String> = None;
+    if kind == CategoryKind::Novel {
         match compare_progress(a.parsed.progress.as_ref(), b.parsed.progress.as_ref()) {
             ProgressRelation::Disjoint => return None,
             ProgressRelation::Cumulative => {
@@ -784,32 +1780,152 @@ fn evaluate_title_pair(a: &FileContext, b: &FileContext) -> Option<PairMatch> {
             }
             ProgressRelation::EqualOrCompatible => {}
         }
+    } else {
+        match evaluate_comic_progress(a, b, cover_rel) {
+            ComicProgressDecision::Exclude => return None,
+            ComicProgressDecision::EditionDiff(r) => comic_edition_reason = Some(r),
+            ComicProgressDecision::NeedsReviewDiff(r) => comic_needs_review_reason = Some(r),
+            ComicProgressDecision::Compatible => {}
+        }
     }
 
-    // 4. Author & edition evidence.
-    let author_rel = compare_authors(a, b);
+    let novel_info = novel_overlap
+        .map(|ratio| build_novel_overlap_info(a, b, ratio, cumulative_progress.is_some()));
+
+    if source.vndb {
+        return classify_vndb_match(
+            a,
+            b,
+            kind,
+            copy_suffix,
+            author_rel,
+            cover_rel,
+            novel_info.as_ref(),
+        );
+    }
+
+    if source.exact_title {
+        return classify_exact_title_match(
+            a,
+            b,
+            kind,
+            copy_suffix,
+            author_rel,
+            cover_rel,
+            cumulative_progress,
+            comic_edition_reason,
+            comic_needs_review_reason,
+            novel_info.as_ref(),
+        );
+    }
+
+    if source.fuzzy_title {
+        return classify_fuzzy_title_match(
+            a,
+            b,
+            kind,
+            author_rel,
+            cover_rel,
+            cumulative_progress,
+            comic_edition_reason,
+            comic_needs_review_reason,
+            novel_info.as_ref(),
+        );
+    }
+
+    if source.same_author {
+        return classify_same_author_discovery(
+            a,
+            b,
+            kind,
+            author_rel,
+            cover_rel,
+            cumulative_progress,
+            comic_edition_reason.or(comic_needs_review_reason),
+            novel_info.as_ref(),
+        );
+    }
+
+    None
+}
+
+fn classify_vndb_match(
+    a: &FileContext,
+    b: &FileContext,
+    kind: CategoryKind,
+    copy_suffix: Option<u32>,
+    author_rel: AuthorRelation,
+    cover_rel: CoverRelation,
+    novel_info: Option<&NovelOverlapInfo>,
+) -> Option<PairMatch> {
+    if let Some(n) = copy_suffix
+        && n >= 2
+        && !have_copy_suffix_corroboration(a, b, author_rel, cover_rel, kind)
+    {
+        return None;
+    }
+
+    let vid = a.vndb_id.as_deref().unwrap_or("vndb");
+    let mut reasons = vec![format!("Same VNDB ID ({vid})")];
+    if a.parsed.core == b.parsed.core && !a.parsed.core.is_empty() {
+        reasons.push("Same title".to_string());
+    }
+    if let Some(cr) = cover_reason_label(cover_rel) {
+        reasons.push(cr.to_string());
+    }
+    if let Some(r) = diff_edition_label(&a.merged_editions, &b.merged_editions) {
+        reasons.push(r);
+    }
+
+    let mut tier = if a.parsed.core == b.parsed.core
+        && a.parsed.installments == b.parsed.installments
+        && a.merged_editions == b.merged_editions
+        && author_rel != AuthorRelation::Disjoint
+        && copy_suffix.is_none()
+    {
+        DuplicateTier::LikelySameWork
+    } else {
+        DuplicateTier::DifferentEditions
+    };
+    apply_novel_overlap(&mut tier, &mut reasons, novel_info);
+    Some(PairMatch { tier, reasons })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn classify_exact_title_match(
+    a: &FileContext,
+    b: &FileContext,
+    kind: CategoryKind,
+    copy_suffix: Option<u32>,
+    author_rel: AuthorRelation,
+    cover_rel: CoverRelation,
+    cumulative_progress: Option<(&str, &str)>,
+    comic_edition_reason: Option<String>,
+    comic_needs_review_reason: Option<String>,
+    novel_info: Option<&NovelOverlapInfo>,
+) -> Option<PairMatch> {
     let editions_differ = a.merged_editions != b.merged_editions;
     let edition_reason = diff_edition_label(&a.merged_editions, &b.merged_editions);
-
-    // 5. Classify tier & explainable reasons.
-    if author_rel == AuthorRelation::Disjoint {
-        if copy_suffix.is_some() {
-            return None;
-        }
-        let mut reasons = vec!["Same title".to_string(), "Different authors".to_string()];
-        if let Some(r) = edition_reason {
-            reasons.push(r);
-        }
-        return Some(PairMatch {
-            tier: DuplicateTier::NeedsReview,
-            reasons,
-        });
+    let year_only_edition_diff =
+        kind == CategoryKind::Comic && is_year_only_edition_diff(&a.merged_editions, &b.merged_editions);
+    if year_only_edition_diff && cover_rel == CoverRelation::Different {
+        return None;
     }
 
-    if let Some(n) = copy_suffix {
-        let corroborated = have_corroborating_signal(a, b, author_rel);
+    let mut result = if let Some(n) = copy_suffix {
+        if author_rel == AuthorRelation::Disjoint || cover_rel == CoverRelation::Different {
+            return None;
+        }
+        let corroborated = have_copy_suffix_corroboration(a, b, author_rel, cover_rel, kind);
         if n == 1 && corroborated {
-            let tier = if editions_differ || cumulative_progress.is_some() {
+            let force_needs_review = comic_needs_review_reason.is_some()
+                || (year_only_edition_diff && cover_rel == CoverRelation::UnavailableOrInconclusive);
+            let tier = if force_needs_review {
+                DuplicateTier::NeedsReview
+            } else if editions_differ
+                || cumulative_progress.is_some()
+                || comic_edition_reason.is_some()
+            {
                 DuplicateTier::DifferentEditions
             } else {
                 DuplicateTier::LikelySameWork
@@ -820,15 +1936,20 @@ fn evaluate_title_pair(a: &FileContext, b: &FileContext) -> Option<PairMatch> {
                 "Same title".to_string()
             }];
             reasons.push(format!("Copy-like suffix ({n})"));
+            if let Some(cr) = cover_reason_label(cover_rel) {
+                reasons.push(cr.to_string());
+            }
             if let Some(r) = edition_reason {
                 reasons.push(r);
             }
             if let Some((pa, pb)) = cumulative_progress {
                 reasons.push(format!("Different progress ({pa} vs {pb})"));
             }
-            return Some(PairMatch { tier, reasons });
-        }
-        if n == 1 && !corroborated {
+            if let Some(r) = comic_edition_reason.or(comic_needs_review_reason) {
+                reasons.push(r);
+            }
+            PairMatch { tier, reasons }
+        } else if n == 1 {
             let mut reasons = vec![
                 "Same title".to_string(),
                 "Copy-like suffix (1) — review carefully".to_string(),
@@ -836,28 +1957,127 @@ fn evaluate_title_pair(a: &FileContext, b: &FileContext) -> Option<PairMatch> {
             if let Some(r) = edition_reason {
                 reasons.push(r);
             }
-            return Some(PairMatch {
+            if let Some(r) = comic_edition_reason.or(comic_needs_review_reason) {
+                reasons.push(r);
+            }
+            PairMatch {
                 tier: DuplicateTier::NeedsReview,
                 reasons,
-            });
+            }
+        } else {
+            if !have_strong_copy_corroboration(a, b, cover_rel) {
+                return None;
+            }
+            let mut reasons = vec![
+                "Same title".to_string(),
+                format!("Copy-like suffix ({n}) — review carefully"),
+            ];
+            if let Some(cr) = cover_reason_label(cover_rel) {
+                reasons.push(cr.to_string());
+            }
+            if let Some(r) = edition_reason {
+                reasons.push(r);
+            }
+            if let Some(r) = comic_edition_reason.or(comic_needs_review_reason) {
+                reasons.push(r);
+            }
+            PairMatch {
+                tier: DuplicateTier::NeedsReview,
+                reasons,
+            }
         }
-        if !corroborated {
+    } else if author_rel == AuthorRelation::Disjoint {
+        if kind == CategoryKind::Comic && cover_rel == CoverRelation::Different {
+            if !editions_differ {
+                return None;
+            }
+            let mut reasons = vec![
+                "Same title".to_string(),
+                "Different authors".to_string(),
+                "Different covers".to_string(),
+            ];
+            if let Some(r) = edition_reason {
+                reasons.push(r);
+            }
+            PairMatch {
+                tier: DuplicateTier::NeedsReview,
+                reasons,
+            }
+        } else {
+            let mut reasons = vec!["Same title".to_string(), "Different authors".to_string()];
+            if let Some(cr) = cover_reason_label(cover_rel) {
+                reasons.push(cr.to_string());
+            }
+            if let Some(r) = edition_reason {
+                reasons.push(r);
+            }
+            if let Some((pa, pb)) = cumulative_progress {
+                reasons.push(format!("Different progress ({pa} vs {pb})"));
+            }
+            if let Some(r) = comic_edition_reason.or_else(|| comic_needs_review_reason.clone()) {
+                reasons.push(r);
+            }
+            let tier = if cover_rel == CoverRelation::MatchStrong
+                && comic_needs_review_reason.is_none()
+                && !year_only_edition_diff
+            {
+                DuplicateTier::DifferentEditions
+            } else {
+                DuplicateTier::NeedsReview
+            };
+            PairMatch { tier, reasons }
+        }
+    } else if kind == CategoryKind::Comic && cover_rel == CoverRelation::Different {
+        if !editions_differ {
             return None;
         }
-        let mut reasons = vec![
-            "Same title".to_string(),
-            format!("Copy-like suffix ({n}) — review carefully"),
-        ];
+        let mut reasons = vec!["Same title".to_string()];
+        if author_rel == AuthorRelation::Shared {
+            reasons.push("Same author".to_string());
+        }
+        reasons.push("Different covers".to_string());
         if let Some(r) = edition_reason {
             reasons.push(r);
         }
-        return Some(PairMatch {
+        if let Some(r) = comic_edition_reason.or(comic_needs_review_reason) {
+            reasons.push(r);
+        }
+        PairMatch {
             tier: DuplicateTier::NeedsReview,
             reasons,
-        });
-    }
-
-    if editions_differ || cumulative_progress.is_some() {
+        }
+    } else if let Some(nr_reason) = comic_needs_review_reason {
+        let mut reasons = vec!["Same title".to_string()];
+        if author_rel == AuthorRelation::Shared {
+            reasons.push("Same author".to_string());
+        }
+        if let Some(cr) = cover_reason_label(cover_rel) {
+            reasons.push(cr.to_string());
+        }
+        if let Some(r) = edition_reason {
+            reasons.push(r);
+        }
+        reasons.push(nr_reason);
+        PairMatch {
+            tier: DuplicateTier::NeedsReview,
+            reasons,
+        }
+    } else if kind == CategoryKind::Comic
+        && cover_rel == CoverRelation::UnavailableOrInconclusive
+        && !editions_differ
+        && comic_edition_reason.is_none()
+        && matches!((a.file_size, b.file_size), (Some(sa), Some(sb)) if sa > 0 && sb > 0 && (sa.max(sb) as f64 / sa.min(sb) as f64) >= 2.5)
+    {
+        let mut reasons = vec!["Same title".to_string()];
+        if author_rel == AuthorRelation::Shared {
+            reasons.push("Same author".to_string());
+        }
+        reasons.push("Large file size difference".to_string());
+        PairMatch {
+            tier: DuplicateTier::NeedsReview,
+            reasons,
+        }
+    } else if year_only_edition_diff && cover_rel == CoverRelation::UnavailableOrInconclusive {
         let mut reasons = vec!["Same title".to_string()];
         if author_rel == AuthorRelation::Shared {
             reasons.push("Same author".to_string());
@@ -865,36 +2085,215 @@ fn evaluate_title_pair(a: &FileContext, b: &FileContext) -> Option<PairMatch> {
         if let Some(r) = edition_reason {
             reasons.push(r);
         }
+        if let Some(r) = comic_edition_reason {
+            reasons.push(r);
+        }
+        PairMatch {
+            tier: DuplicateTier::NeedsReview,
+            reasons,
+        }
+    } else if editions_differ || cumulative_progress.is_some() || comic_edition_reason.is_some() {
+        let mut reasons = vec!["Same title".to_string()];
+        if author_rel == AuthorRelation::Shared {
+            reasons.push("Same author".to_string());
+        }
+        if let Some(cr) = cover_reason_label(cover_rel) {
+            reasons.push(cr.to_string());
+        }
+        if let Some(r) = edition_reason {
+            reasons.push(r);
+        }
+        if let Some((pa, pb)) = cumulative_progress {
+            reasons.push(format!("Different progress ({pa} vs {pb})"));
+        }
+        if let Some(r) = comic_edition_reason {
+            reasons.push(r);
+        }
+        PairMatch {
+            tier: DuplicateTier::DifferentEditions,
+            reasons,
+        }
+    } else {
+        let mut reasons = vec![if author_rel == AuthorRelation::Shared {
+            "Same title & author".to_string()
+        } else {
+            "Same title".to_string()
+        }];
+        if let Some(cr) = cover_reason_label(cover_rel) {
+            reasons.push(cr.to_string());
+        }
+        if !a.parsed.installments.is_empty() {
+            reasons.push("Same installment".to_string());
+        }
+        PairMatch {
+            tier: DuplicateTier::LikelySameWork,
+            reasons,
+        }
+    };
+
+    apply_novel_overlap(&mut result.tier, &mut result.reasons, novel_info);
+    Some(result)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn classify_fuzzy_title_match(
+    a: &FileContext,
+    b: &FileContext,
+    kind: CategoryKind,
+    author_rel: AuthorRelation,
+    cover_rel: CoverRelation,
+    cumulative_progress: Option<(&str, &str)>,
+    comic_edition_reason: Option<String>,
+    comic_needs_review_reason: Option<String>,
+    novel_info: Option<&NovelOverlapInfo>,
+) -> Option<PairMatch> {
+    if kind == CategoryKind::Comic && cover_rel == CoverRelation::Different {
+        return None;
+    }
+    if author_rel == AuthorRelation::Disjoint
+        && cover_rel != CoverRelation::MatchStrong
+        && novel_info.is_none()
+    {
+        return None;
+    }
+    let covers_match = matches!(
+        cover_rel,
+        CoverRelation::MatchStrong | CoverRelation::MatchModerate
+    );
+    if !covers_match && author_rel != AuthorRelation::Shared && novel_info.is_none() {
+        return None;
+    }
+
+    let editions_differ = a.merged_editions != b.merged_editions;
+    let mut reasons = vec!["Similar title".to_string()];
+    if let Some(cr) = cover_reason_label(cover_rel) {
+        reasons.push(cr.to_string());
+    }
+    match author_rel {
+        AuthorRelation::Shared => reasons.push("Same author".to_string()),
+        AuthorRelation::Disjoint => reasons.push("Different authors".to_string()),
+        AuthorRelation::Unknown => {}
+    }
+    if let Some(r) = diff_edition_label(&a.merged_editions, &b.merged_editions) {
+        reasons.push(r);
+    }
+    if let Some((pa, pb)) = cumulative_progress {
+        reasons.push(format!("Different progress ({pa} vs {pb})"));
+    }
+    if let Some(r) = comic_edition_reason
+        .clone()
+        .or_else(|| comic_needs_review_reason.clone())
+    {
+        reasons.push(r);
+    }
+
+    let mut tier = if comic_needs_review_reason.is_some() {
+        DuplicateTier::NeedsReview
+    } else if cover_rel == CoverRelation::MatchStrong {
+        if editions_differ || cumulative_progress.is_some() || comic_edition_reason.is_some() {
+            DuplicateTier::DifferentEditions
+        } else {
+            DuplicateTier::LikelySameWork
+        }
+    } else if editions_differ || cumulative_progress.is_some() || comic_edition_reason.is_some() {
+        DuplicateTier::DifferentEditions
+    } else {
+        DuplicateTier::NeedsReview
+    };
+
+    apply_novel_overlap(&mut tier, &mut reasons, novel_info);
+    Some(PairMatch { tier, reasons })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn classify_same_author_discovery(
+    a: &FileContext,
+    b: &FileContext,
+    kind: CategoryKind,
+    author_rel: AuthorRelation,
+    cover_rel: CoverRelation,
+    cumulative_progress: Option<(&str, &str)>,
+    comic_prog_reason: Option<String>,
+    novel_info: Option<&NovelOverlapInfo>,
+) -> Option<PairMatch> {
+    if author_rel != AuthorRelation::Shared {
+        return None;
+    }
+
+    if kind == CategoryKind::Novel {
+        let novel = novel_info?;
+        let mut reasons = vec!["Same author".to_string(), novel.reason.clone()];
+        if let Some(r) = diff_edition_label(&a.merged_editions, &b.merged_editions) {
+            reasons.push(r);
+        }
         if let Some((pa, pb)) = cumulative_progress {
             reasons.push(format!("Different progress ({pa} vs {pb})"));
         }
         return Some(PairMatch {
-            tier: DuplicateTier::DifferentEditions,
+            tier: novel.target_tier,
             reasons,
         });
     }
 
-    let mut reasons = vec![if author_rel == AuthorRelation::Shared {
-        "Same title & author".to_string()
-    } else {
-        "Same title".to_string()
-    }];
-    if !a.parsed.installments.is_empty() {
-        reasons.push("Same installment".to_string());
+    if cover_rel != CoverRelation::MatchStrong {
+        return None;
     }
-    Some(PairMatch {
-        tier: DuplicateTier::LikelySameWork,
-        reasons,
-    })
+
+    let same_core = a.parsed.core == b.parsed.core && !a.parsed.core.is_empty();
+    let editions_differ = a.merged_editions != b.merged_editions;
+    let mut reasons = vec!["Matching cover".to_string(), "Same author".to_string()];
+    if !same_core {
+        reasons.push("Different titles".to_string());
+    }
+    if let Some(r) = diff_edition_label(&a.merged_editions, &b.merged_editions) {
+        reasons.push(r);
+    }
+    if let Some(r) = comic_prog_reason {
+        reasons.push(r);
+    }
+    let tier = if same_core
+        && !editions_differ
+        && reasons.iter().all(|r| !r.starts_with("Different progress"))
+    {
+        DuplicateTier::LikelySameWork
+    } else {
+        DuplicateTier::DifferentEditions
+    };
+    Some(PairMatch { tier, reasons })
 }
 
-fn has_secondary_installment_conflict(a: &FileContext, b: &FileContext) -> bool {
+fn classify_omnibus_match(
+    author_rel: AuthorRelation,
+    cover_rel: CoverRelation,
+) -> Option<PairMatch> {
+    if author_rel == AuthorRelation::Disjoint {
+        return None;
+    }
+    let covers_match = matches!(
+        cover_rel,
+        CoverRelation::MatchStrong | CoverRelation::MatchModerate
+    );
+    let tier = if author_rel == AuthorRelation::Shared || covers_match {
+        DuplicateTier::DifferentEditions
+    } else {
+        DuplicateTier::NeedsReview
+    };
+    let mut reasons = vec!["Omnibus may cover single volume/part".to_string()];
+    if author_rel == AuthorRelation::Shared {
+        reasons.push("Same author".to_string());
+    }
+    if let Some(cr) = cover_reason_label(cover_rel) {
+        reasons.push(cr.to_string());
+    }
+    Some(PairMatch { tier, reasons })
+}
+
+fn has_explicit_secondary_installment_conflict(a: &FileContext, b: &FileContext) -> bool {
     let exp_a = combined_explicit_installments(a);
     let exp_b = combined_explicit_installments(b);
     if exp_a == exp_b {
         return false;
     }
-
     // When both display titles share the same bare-number installment (e.g. `Series 1`),
     // tolerate one filename explicitly spelling it out (e.g. `Series Vol.1.cbz` vs `download.cbz`)
     // as long as the extra filename markers only restate those bare numbers.
@@ -906,6 +2305,9 @@ fn has_secondary_installment_conflict(a: &FileContext, b: &FileContext) -> bool 
         (false, true) => &a.secondary.explicit_installments,
         _ => return true,
     };
+    if a.parsed.installments != b.parsed.installments {
+        return true;
+    }
     let bare_values: HashSet<&InstallmentValue> = a
         .parsed
         .installments
@@ -926,6 +2328,30 @@ fn has_secondary_installment_conflict(a: &FileContext, b: &FileContext) -> bool 
     !only_restates_bare
 }
 
+fn has_bare_secondary_installment_conflict(
+    a: &FileContext,
+    b: &FileContext,
+    cover_rel: CoverRelation,
+) -> bool {
+    a.parsed.installments.is_empty()
+        && b.parsed.installments.is_empty()
+        && !a.secondary.bare_numbers.is_empty()
+        && !b.secondary.bare_numbers.is_empty()
+        && a.secondary.core == b.secondary.core
+        && !a.secondary.core.is_empty()
+        && a.secondary.bare_numbers != b.secondary.bare_numbers
+        && cover_rel != CoverRelation::MatchStrong
+}
+
+fn has_secondary_installment_conflict(
+    a: &FileContext,
+    b: &FileContext,
+    cover_rel: CoverRelation,
+) -> bool {
+    has_explicit_secondary_installment_conflict(a, b)
+        || has_bare_secondary_installment_conflict(a, b, cover_rel)
+}
+
 fn combined_explicit_installments(ctx: &FileContext) -> Vec<Installment> {
     let mut all: Vec<Installment> = ctx
         .parsed
@@ -940,45 +2366,16 @@ fn combined_explicit_installments(ctx: &FileContext) -> Vec<Installment> {
     all
 }
 
-fn evaluate_vndb_pair(a: &FileContext, b: &FileContext) -> Option<PairMatch> {
-    let exp_a = combined_explicit_installments(a);
-    let exp_b = combined_explicit_installments(b);
-    if exp_a != exp_b {
+fn local_txt_path(ctx: &FileContext) -> Option<&PathBuf> {
+    if CategoryKind::from_slug(ctx.row.schema_slug.as_deref()) != CategoryKind::Novel {
         return None;
     }
-    let copy_suffix = match (a.parsed.ambiguous_copy_suffix, b.parsed.ambiguous_copy_suffix) {
-        (Some(n1), Some(n2)) if n1 != n2 => return None,
-        (Some(n), None) | (None, Some(n)) => Some(n),
-        _ => None,
-    };
-    let author_rel = compare_authors(a, b);
-    if let Some(n) = copy_suffix
-        && n >= 2
-        && !have_corroborating_signal(a, b, author_rel)
-    {
-        return None;
-    }
-
-    let vid = a.vndb_id.as_deref().unwrap_or("vndb");
-    let mut reasons = vec![format!("Same VNDB ID ({vid})")];
-    if a.parsed.core == b.parsed.core && !a.parsed.core.is_empty() {
-        reasons.push("Same title".to_string());
-    }
-    if let Some(r) = diff_edition_label(&a.merged_editions, &b.merged_editions) {
-        reasons.push(r);
-    }
-
-    let tier = if a.parsed.core == b.parsed.core
-        && a.parsed.installments == b.parsed.installments
-        && a.merged_editions == b.merged_editions
-        && author_rel != AuthorRelation::Disjoint
-        && copy_suffix.is_none()
-    {
-        DuplicateTier::LikelySameWork
-    } else {
-        DuplicateTier::DifferentEditions
-    };
-    Some(PairMatch { tier, reasons })
+    let p = ctx.local_readable_path.as_ref()?;
+    let is_txt = p
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("txt"));
+    if is_txt { Some(p) } else { None }
 }
 
 // ── Conflict-Free 3-Phase Grouping ────────────────────────────────────────────
