@@ -39,12 +39,6 @@ pub fn search_bar(
         .flex_row()
         .items_center()
         .child(
-            icon_sized(Icon::Search, 16.0)
-                .absolute()
-                .left_3()
-                .text_color(move || theme().muted_foreground),
-        )
-        .child(
             field_style(input())
                 .pl_9()
                 .pr_9()
@@ -54,6 +48,15 @@ pub fn search_bar(
                 .on_submit(move |_: &str| submit(value.get_untracked()))
                 .placeholder(placeholder)
                 .label(label),
+        )
+        // After the field, which paints its card background over anything
+        // drawn before it; clicks pass through to the field.
+        .child(
+            icon_sized(Icon::Search, 16.0)
+                .absolute()
+                .left_3()
+                .pointer_events(PointerEvents::None)
+                .text_color(move || theme().muted_foreground),
         )
         .child(when(
             move || value.with(|v| !v.is_empty()),

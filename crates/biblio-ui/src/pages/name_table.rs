@@ -522,7 +522,7 @@ fn header_actions(table: Table) -> AnyElement {
                     };
                     ui::button_with(
                         variant,
-                        BtnSize::Sm,
+                        BtnSize::Default,
                         None,
                         if on { "Done" } else { "Select" },
                     )
@@ -533,13 +533,13 @@ fn header_actions(table: Table) -> AnyElement {
         }))
         .child(kind.selectable.then(|| {
             when(selection_mode, move || {
-                ui::btn(Variant::Default, BtnSize::Sm)
+                ui::btn(Variant::Default, BtnSize::Default)
                     .disabled(move || selected.with(Vec::is_empty))
                     .on_press(move || table.apply_selection())
                     .child(ui::icon_sized(Icon::Filter, 14.0))
                     .child(ui::btn_label(
                         move || format!("Filter Library ({})", selected.with(Vec::len)),
-                        BtnSize::Sm,
+                        BtnSize::Default,
                     ))
             })
         }))
