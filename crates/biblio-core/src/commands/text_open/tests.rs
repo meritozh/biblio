@@ -1,7 +1,5 @@
 use super::*;
-use crate::commands::cache::{cache_open, cache_open_with};
-use crate::manga_reader::store::{MangaOpener, MangaPreferenceEdit, MangaStore};
-use crate::text_reader::store::Preference;
+use crate::commands::cache::{ExternalOpener, cache_open, cache_open_with};
 use std::{cell::RefCell, fs, path::PathBuf};
 
 async fn library(profile: &Path) -> Library {
@@ -81,7 +79,7 @@ impl ExternalOpener for RecordingOpener {
 }
 
 #[tokio::test]
-async fn txt_uses_global_opener_and_other_formats_keep_category_opener() {
+async fn txt_always_uses_builtin_reader_and_other_formats_keep_category_opener() {
     let profile = tempfile::tempdir().unwrap();
     let db = library(profile.path()).await;
     sqlx::raw_sql(
@@ -91,26 +89,17 @@ async fn txt_uses_global_opener_and_other_formats_keep_category_opener() {
          (2, 100, 'Map', 'map.pdf', 'local', NULL, NULL),
          (3, NULL, 'Map', 'old/map.pdf', 'remote', NULL, '.cache/3_map.pdf'),
          (4, 100, 'Map', 'old/uncached.pdf', 'remote', NULL, NULL),
-         (5, NULL, 'Note', 'uncached', 'remote', 'field/note.txt', NULL)",
+         (5, NULL, 'Note', 'uncached', 'remote', 'field/note.txt', NULL);
+         UPDATE reader_preferences SET external_app = 'Text Editor' WHERE id = 1;",
     )
     .execute(&db.pool)
     .await
     .unwrap();
-    let store = ReaderStore::new(db.clone());
-    store
-        .preference(Preference::Opener(TxtOpener::External(
-            "Text Editor".into(),
-        )))
-        .await
-        .unwrap();
     for id in [1, 5] {
         for entry in [Entry::Shelf, Entry::DetailOpen] {
             assert_eq!(
                 target(&db, id, entry).await.unwrap(),
-                OpenTarget::ExternalTxt {
-                    id,
-                    program: "Text Editor".into()
-                }
+                OpenTarget::Reader(id)
             );
         }
     }
@@ -140,15 +129,6 @@ async fn txt_uses_global_opener_and_other_formats_keep_category_opener() {
     );
     assert!(matches!(cache_open(db.clone(), 4).await, Err(e) if e == "CACHE_NOT_FOUND"));
     assert!(matches!(cache_open(db.clone(), 99).await, Err(e) if e == "FILE_NOT_FOUND"));
-
-    store
-        .preference(Preference::Opener(TxtOpener::BuiltIn))
-        .await
-        .unwrap();
-    assert_eq!(
-        target(&db, 5, Entry::Shelf).await.unwrap(),
-        OpenTarget::Reader(5)
-    );
 }
 
 #[tokio::test]
@@ -173,38 +153,6 @@ async fn category_launch_reports_the_opener_error_once() {
         *opener.calls.borrow(),
         [(profile.path().join("map.pdf"), Some("Field Viewer".into()))]
     );
-}
-
-#[cfg(target_os = "macos")]
-#[tokio::test]
-async fn external_txt_reports_system_launch_failure_for_a_missing_program() {
-    let profile = tempfile::tempdir().unwrap();
-    let db = library(profile.path()).await;
-    sqlx::query("INSERT INTO files (id, path, display_name) VALUES (1, 'note.txt', 'Note')")
-        .execute(&db.pool)
-        .await
-        .unwrap();
-    let source = profile.path().join("note.txt");
-    fs::write(&source, b"note").unwrap();
-    let missing = profile.path().join("missing.app");
-    ReaderStore::new(db.clone())
-        .preference(Preference::Opener(TxtOpener::External(
-            missing.to_str().unwrap().to_owned(),
-        )))
-        .await
-        .unwrap();
-    let OpenTarget::ExternalTxt { id, program } = target(&db, 1, Entry::Shelf).await.unwrap()
-    else {
-        panic!("expected an external TXT target")
-    };
-    assert_eq!(Path::new(&program), missing);
-    let copy = readable_copy(&db, id).await.unwrap();
-    let CopyState::Ready(path) = copy.borrow().clone() else {
-        panic!("expected a ready path")
-    };
-    assert_eq!(path, source);
-    let error = SystemOpener.launch(&path, Some(&program)).unwrap_err();
-    assert!(error.starts_with("Failed to open:"), "{error}");
 }
 
 #[tokio::test]
@@ -256,29 +204,14 @@ async fn routes_comic_archives_by_extension_and_schema_while_isolating_galgame()
         }
     }
 
-    let manga_store = MangaStore::new(db.clone());
-    manga_store
-        .edit_preference(MangaPreferenceEdit::Opener(MangaOpener::External(
-            "Simple Comic".into(),
-        )))
+    sqlx::query("UPDATE manga_preferences SET external_app = 'Simple Comic' WHERE id = 1")
+        .execute(&db.pool)
         .await
         .unwrap();
     for id in [10, 13] {
         assert_eq!(
             target(&db, id, Entry::Shelf).await.unwrap(),
-            OpenTarget::ExternalManga {
-                id,
-                program: "Simple Comic".into(),
-            }
+            OpenTarget::MangaReader(id)
         );
     }
-
-    manga_store
-        .edit_preference(MangaPreferenceEdit::Opener(MangaOpener::BuiltIn))
-        .await
-        .unwrap();
-    assert_eq!(
-        target(&db, 10, Entry::Shelf).await.unwrap(),
-        OpenTarget::MangaReader(10)
-    );
 }

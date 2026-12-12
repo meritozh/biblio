@@ -16,9 +16,7 @@ use crate::ui::{self, BtnSize, Choice, Icon, Segment, Variant};
 use biblio_core::text_reader::{
     book::{Encoding, TextBook},
     rules::{Contents, SavedRule},
-    store::{
-        BookEdit, BookRule, Preference, ReaderState, ReaderStore, RuleEdit, TxtOpener, Typography,
-    },
+    store::{BookEdit, BookRule, Preference, ReaderState, ReaderStore, RuleEdit, Typography},
 };
 use nsh_base::theme;
 use nsh_core::prelude::*;
@@ -305,8 +303,7 @@ impl Controls {
             ))
     }
 
-    /// The typography, Refine paragraphs and the chapter rules; Settings
-    /// also shows how TXT files open.
+    /// The typography, Refine paragraphs and the chapter rules.
     pub(super) fn panel(self) -> AnyElement {
         let in_panel = self.session.is_some();
         let fonts = fonts::installed();
@@ -321,9 +318,6 @@ impl Controls {
         } else {
             view().gap_6()
         };
-        if !in_panel {
-            panel = panel.child(self.opening()).child(ui::separator());
-        }
         let family = ui::select_field(
             move || choices.clone(),
             move || {
@@ -508,63 +502,6 @@ impl Controls {
             "Default · {default} · {}",
             counted(custom, "custom rule", "custom rules")
         )
-    }
-
-    fn opening(self) -> AnyElement {
-        let saved = match &self.state.get_untracked().opener {
-            TxtOpener::BuiltIn => None,
-            TxtOpener::External(s) => Some(s.clone()),
-        };
-        let program = signal(saved.clone().unwrap_or_default());
-        let external = signal(saved.is_some());
-        view()
-            .gap_3()
-            .child(section_heading(
-                "Open TXT files",
-                "Clicking a TXT file in the library opens it here.",
-            ))
-            .child(ui::segmented(
-                "TXT opening preference",
-                vec![
-                    Segment::new("reader", "Text Reader"),
-                    Segment::new("external", "External application"),
-                ],
-                move || if external.get() { "external" } else { "reader" },
-                move |key| {
-                    external.set(key == "external");
-                    if key == "reader" {
-                        self.prefer(Preference::Opener(TxtOpener::BuiltIn));
-                    }
-                },
-            ))
-            .child(when(
-                move || external.get(),
-                move || {
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .gap_2()
-                        .child(
-                            ui::text_field(program)
-                                .label("Application name or path")
-                                .placeholder("Application name or path")
-                                .flex_1(),
-                        )
-                        .child(action_labelled(
-                            Variant::Default,
-                            BtnSize::Default,
-                            "Save",
-                            "Save external application",
-                            None,
-                            move || {
-                                self.prefer(Preference::Opener(TxtOpener::External(
-                                    program.get_untracked(),
-                                )))
-                            },
-                        ))
-                },
-            ))
-            .into_element()
     }
 }
 

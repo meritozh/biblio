@@ -4,14 +4,14 @@
 use super::session::MangaSession;
 use crate::{
     reader::{
-        kit::{action_labelled, error_banner, error_line, note, section_heading, setting, stepper},
+        kit::{error_banner, error_line, note, section_heading, setting, stepper},
         navigation::reader_nav,
     },
-    ui::{self, BtnSize, Segment, Variant},
+    ui::{self, Segment},
 };
 use biblio_core::manga_reader::{
     layout::{FitMode, PageMode, ReadingDirection, StageBackground},
-    store::{MangaBookEdit, MangaOpener, MangaPreferenceEdit, MangaReaderState, MangaStore},
+    store::{MangaBookEdit, MangaPreferenceEdit, MangaReaderState, MangaStore},
 };
 use nsh_base::theme;
 use nsh_core::prelude::*;
@@ -105,8 +105,6 @@ fn settings_panel(
 
     view()
         .gap_6()
-        .child(opening_section(state, commit))
-        .child(ui::separator())
         .child(shared_controls(
             move || state.get(),
             None,
@@ -114,67 +112,6 @@ fn settings_panel(
             |_| {},
         ))
         .child(error_banner(move || error.get()))
-        .into_element()
-}
-
-fn opening_section(
-    state: Signal<Rc<MangaReaderState>>,
-    commit: impl Fn(MangaPreferenceEdit) + Copy + 'static,
-) -> AnyElement {
-    let saved = match &state.get_untracked().prefs.opener {
-        MangaOpener::BuiltIn => None,
-        MangaOpener::External(s) => Some(s.clone()),
-    };
-    let program = signal(saved.clone().unwrap_or_default());
-    let external = signal(saved.is_some());
-
-    view()
-        .gap_3()
-        .child(section_heading(
-            "Open comic archives",
-            "Clicking a comic archive in the library opens it in Manga Reader.",
-        ))
-        .child(ui::segmented(
-            "Comic opening preference",
-            vec![
-                Segment::new("reader", "Manga Reader"),
-                Segment::new("external", "External comic app"),
-            ],
-            move || if external.get() { "external" } else { "reader" },
-            move |key| {
-                external.set(key == "external");
-                if key == "reader" {
-                    commit(MangaPreferenceEdit::Opener(MangaOpener::BuiltIn));
-                }
-            },
-        ))
-        .child(when(
-            move || external.get(),
-            move || {
-                view()
-                    .flex_row()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        ui::text_field(program)
-                            .label("Comic application name or path")
-                            .placeholder("Comic application name or path")
-                            .flex_1(),
-                    )
-                    .child(action_labelled(
-                        Variant::Default,
-                        BtnSize::Default,
-                        "Save",
-                        "Save external comic application",
-                        None,
-                        move || {
-                            commit(MangaPreferenceEdit::Opener(MangaOpener::External(
-                                program.get_untracked(),
-                            )))
-                        },
-                    ))
-            },
-        ))
         .into_element()
 }
 

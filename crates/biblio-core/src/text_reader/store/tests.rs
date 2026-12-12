@@ -86,7 +86,6 @@ fn reopen_restores_book_offsets_and_global_preferences() {
         let store = ReaderStore::new(db.clone());
         let initial = store.load(Some(file)).await.unwrap();
         assert_eq!(initial.book, Some(BookState::default()));
-        assert_eq!(initial.opener, TxtOpener::BuiltIn);
         assert_eq!(initial.typography, Typography::default());
         assert!(initial.collapse_blanks);
         assert_eq!(initial.default_rule, DefaultRule::Auto);
@@ -112,7 +111,6 @@ fn reopen_restores_book_offsets_and_global_preferences() {
         tokio::try_join!(
             store.preference(Preference::Type(typography())),
             store.preference(Preference::Collapse(false)),
-            store.preference(Preference::Opener(TxtOpener::External("Text Edit".into()))),
             store.edit_book(file, BookEdit::Rule(BookRule::Auto)),
             store.edit_book(file, BookEdit::Encoding(Some(Encoding::Big5))),
         )
@@ -130,7 +128,6 @@ fn reopen_restores_book_offsets_and_global_preferences() {
         let store = ReaderStore::new(db.clone());
         let global = store.load(None).await.unwrap();
         assert_eq!(global.book, None);
-        assert_eq!(global.opener, TxtOpener::External("Text Edit".into()));
         assert_eq!(global.typography, typography());
         assert!(!global.collapse_blanks);
         assert_eq!(global.default_rule, DefaultRule::Fixed(default_id.clone()));
@@ -182,7 +179,6 @@ async fn type_reset_changes_only_the_four_typography_fields() {
     let file = add_file(&db, &dir.path().join("example.txt")).await;
     let store = ReaderStore::new(db);
     tokio::try_join!(
-        store.preference(Preference::Opener(TxtOpener::External("My Reader".into()))),
         store.preference(Preference::Collapse(false)),
         store.preference(Preference::Type(typography())),
         store.preference(Preference::Default(DefaultRule::Fixed("english".into()))),
@@ -207,12 +203,6 @@ async fn type_reset_changes_only_the_four_typography_fields() {
     ] {
         assert!(store.preference(Preference::Type(bad)).await.is_err());
     }
-    assert!(
-        store
-            .preference(Preference::Opener(TxtOpener::External(" \t ".into())))
-            .await
-            .is_err()
-    );
     assert_eq!(store.load(Some(file)).await.unwrap(), expected);
     store.preference(Preference::ResetType).await.unwrap();
     expected.typography = Typography {
@@ -221,12 +211,6 @@ async fn type_reset_changes_only_the_four_typography_fields() {
         leading: 1.6,
         spacing: 0.0,
     };
-    assert_eq!(store.load(Some(file)).await.unwrap(), expected);
-    store
-        .preference(Preference::Opener(TxtOpener::BuiltIn))
-        .await
-        .unwrap();
-    expected.opener = TxtOpener::BuiltIn;
     assert_eq!(store.load(Some(file)).await.unwrap(), expected);
     store
         .preference(Preference::Default(DefaultRule::Auto))

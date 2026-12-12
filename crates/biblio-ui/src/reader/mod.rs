@@ -2,10 +2,10 @@
 //! paragraph where the reader left it.
 //!
 //! A press on a file card goes through [`ReaderNav::activate`], which asks
-//! `commands::text_open::target` where it leads: the reader, the external
-//! application chosen in Settings › Reader, or the old behavior for other
-//! files. The reader waits for a remote file's download, then shows the
-//! text at once while the outline builds on a background lane.
+//! `commands::text_open::target` where it leads: the built-in Text or Manga
+//! reader, or the old behavior for other files. The reader waits for a remote
+//! file's download, then shows the text at once while the outline builds on a
+//! background lane.
 //!
 //! - [`navigation`] owns an open request and the layer over the window.
 //! - [`session`] holds the decoded book and its lanes: viewport windows,

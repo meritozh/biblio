@@ -9,18 +9,6 @@ use super::{
 use crate::Library;
 use sqlx::{Row, SqliteConnection, types::Json};
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum TxtOpener {
-    BuiltIn,
-    External(String),
-}
-
-impl TxtOpener {
-    fn from_program(program: Option<String>) -> Self {
-        program.map_or(Self::BuiltIn, Self::External)
-    }
-}
-
 #[derive(Clone, Debug, PartialEq)]
 pub struct Typography {
     pub family: Option<String>,
@@ -63,7 +51,6 @@ pub struct BookState {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct ReaderState {
-    pub opener: TxtOpener,
     pub typography: Typography,
     pub collapse_blanks: bool,
     pub default_rule: DefaultRule,
@@ -85,7 +72,6 @@ impl ReaderState {
 
 #[derive(Clone, Debug)]
 pub enum Preference {
-    Opener(TxtOpener),
     Type(Typography),
     ResetType,
     Collapse(bool),
@@ -147,20 +133,11 @@ impl ReaderStore {
         Self { db }
     }
 
-    /// Resolve an open request without loading the rule library or book state.
-    pub async fn opener(&self) -> Result<TxtOpener, StoreError> {
-        let program =
-            sqlx::query_scalar("SELECT external_app FROM reader_preferences WHERE id = 1")
-                .fetch_one(&self.db.pool)
-                .await?;
-        Ok(TxtOpener::from_program(program))
-    }
-
     pub async fn load(&self, file: Option<i64>) -> Result<ReaderState, StoreError> {
         // Rule deletion can change all three tables. Read them from one snapshot.
         let mut tx = self.db.pool.begin().await?;
         let prefs = sqlx::query(
-            "SELECT external_app, font_family, size_pt, line_ratio, spacing_pt, collapse_blanks,
+            "SELECT font_family, size_pt, line_ratio, spacing_pt, collapse_blanks,
                     default_rule FROM reader_preferences WHERE id = 1",
         )
         .fetch_one(&mut *tx)
@@ -206,7 +183,6 @@ impl ReaderStore {
         tx.commit().await?;
         let default: Option<String> = prefs.try_get("default_rule")?;
         Ok(ReaderState {
-            opener: TxtOpener::from_program(prefs.try_get("external_app")?),
             typography: Typography {
                 family: prefs.try_get("font_family")?,
                 size: prefs.try_get("size_pt")?,
@@ -224,17 +200,6 @@ impl ReaderStore {
 
     pub async fn preference(&self, change: Preference) -> Result<(), StoreError> {
         let update = match change {
-            Preference::Opener(opener) => {
-                let program = match opener {
-                    TxtOpener::BuiltIn => None,
-                    TxtOpener::External(program) if program.trim().is_empty() => {
-                        return Err(StoreError::Invalid("Choose an external application"));
-                    }
-                    TxtOpener::External(program) => Some(program),
-                };
-                sqlx::query("UPDATE reader_preferences SET external_app = ? WHERE id = 1")
-                    .bind(program)
-            }
             Preference::Type(value) => return self.set_typography(value).await,
             Preference::ResetType => return self.set_typography(Typography::default()).await,
             Preference::Collapse(value) => {

@@ -1,12 +1,8 @@
-//! Resolve a catalog action before starting a download, entering the reader, or launching an app.
-use crate::{
-    Library,
-    manga_reader::store::{MangaOpener, MangaStore},
-    text_reader::store::{ReaderStore, TxtOpener},
-};
+//! Resolve a catalog action before starting a download or entering a reader.
+use crate::Library;
 use std::path::Path;
 
-pub use super::cache::{CopyState, ExternalOpener, SystemOpener, readable_copy};
+pub use super::cache::{CopyState, readable_copy};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Entry {
@@ -19,9 +15,7 @@ pub enum OpenTarget {
     Details(i64),
     CategoryFile(i64),
     Reader(i64),
-    ExternalTxt { id: i64, program: String },
     MangaReader(i64),
-    ExternalManga { id: i64, program: String },
 }
 
 #[derive(sqlx::FromRow)]
@@ -79,14 +73,7 @@ pub async fn target(db: &Library, id: i64, entry: Entry) -> Result<OpenTarget, S
         .map(str::to_ascii_lowercase);
 
     if extension.as_deref() == Some("txt") {
-        let opener = ReaderStore::new(db.clone())
-            .opener()
-            .await
-            .map_err(|e| e.to_string())?;
-        return Ok(match opener {
-            TxtOpener::BuiltIn => OpenTarget::Reader(id),
-            TxtOpener::External(program) => OpenTarget::ExternalTxt { id, program },
-        });
+        return Ok(OpenTarget::Reader(id));
     }
 
     let is_dedicated_comic = matches!(
@@ -102,14 +89,7 @@ pub async fn target(db: &Library, id: i64, entry: Entry) -> Result<OpenTarget, S
         .is_some_and(|t| t.eq_ignore_ascii_case("comic"));
 
     if is_dedicated_comic || is_comic_archive {
-        let opener = MangaStore::new(db.clone())
-            .opener()
-            .await
-            .map_err(|e| e.to_string())?;
-        return Ok(match opener {
-            MangaOpener::BuiltIn => OpenTarget::MangaReader(id),
-            MangaOpener::External(program) => OpenTarget::ExternalManga { id, program },
-        });
+        return Ok(OpenTarget::MangaReader(id));
     }
 
     Ok(match entry {

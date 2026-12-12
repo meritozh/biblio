@@ -1,12 +1,11 @@
 //! The Text Reader in the real window, on temp profiles holding TXT files
 //! the tests write: opening from the library and back, resuming, the
-//! outline, find, chapter rules, encodings, the Settings section and the
-//! external application.
+//! outline, find, chapter rules, encodings, and the Settings section.
 
 use biblio_core::{
     Library,
     commands::{
-        cache::{CopyState, ExternalOpener},
+        cache::CopyState,
         category::category_create,
         file::create_replace::{file_create, file_get},
         settings::settings_set,
@@ -15,7 +14,7 @@ use biblio_core::{
         CancellationToken,
         book::{Encoding, ReadingPosition, TextBook},
         rules,
-        store::{BookEdit, BookRule, DefaultRule, ReaderState, ReaderStore, TxtOpener},
+        store::{BookEdit, BookRule, DefaultRule, ReaderState, ReaderStore},
     },
 };
 use biblio_ui::reader::{FontFamilies, OpenServices, Scanner};
@@ -190,18 +189,6 @@ fn open(w: &mut Headless, name: &str) -> Result<(), String> {
 /// Lets the window run a moment (a late result would show by then).
 fn pause(w: &mut Headless) {
     let _ = w.wait_until("a moment passes", Duration::from_millis(400), |_| false);
-}
-
-/// Runs the window until `done` holds (for effects outside the screen).
-fn until(w: &mut Headless, what: &str, done: impl Fn() -> bool) -> Result<(), String> {
-    let deadline = std::time::Instant::now() + WAIT;
-    while !done() {
-        if std::time::Instant::now() > deadline {
-            return Err(format!("{what} never happened"));
-        }
-        let _ = w.wait_until(what, Duration::from_millis(50), |_| false);
-    }
-    Ok(())
 }
 
 fn back(w: &mut Headless) -> Result<(), String> {
@@ -559,6 +546,7 @@ fn settings_and_the_reader_share_the_reading_preferences() -> Result<(), String>
     let mut w = books
         .window_with(|| provide_context(FontFamilies(vec!["Test Reader Serif".into()].into())));
     settings_reader(&mut w)?;
+    assert!(!w.screen().matches("label:External application")?);
     click(&mut w, "Font family")?;
     w.press("text:Test Reader Serif")?;
     click(&mut w, "Increase font size")?;
@@ -603,51 +591,6 @@ fn settings_and_the_reader_share_the_reading_preferences() -> Result<(), String>
     Ok(())
 }
 
-struct Launcher(Arc<Mutex<Vec<(PathBuf, String)>>>);
-
-impl ExternalOpener for Launcher {
-    fn launch(&self, path: &Path, program: Option<&str>) -> Result<(), String> {
-        self.0
-            .lock()
-            .unwrap()
-            .push((path.to_owned(), program.unwrap_or_default().into()));
-        Ok(())
-    }
-}
-
-#[test]
-fn the_external_application_opens_txt_without_the_reader() -> Result<(), String> {
-    let books = Books::new(&[("Book", b"Built-in text")]);
-    let calls = Arc::new(Mutex::new(Vec::new()));
-    let launched = calls.clone();
-    let mut w = books.window_with(move || {
-        provide_context(OpenServices {
-            launcher: Rc::new(Launcher(launched.clone())),
-            ..Default::default()
-        })
-    });
-    settings_reader(&mut w)?;
-    click(&mut w, "External application")?;
-    w.type_text("label:Application name or path", "Example Reader")?;
-    click(&mut w, "Save external application")?;
-    click(&mut w, "Close")?;
-    open(&mut w, "Book")?;
-    until(&mut w, "the program opens the book", || {
-        calls.lock().unwrap().len() == 1
-    })?;
-    assert!(!w.screen().matches("id:reader")?);
-    assert_eq!(
-        *calls.lock().unwrap(),
-        vec![(books.paths[0].1.clone(), "Example Reader".into())]
-    );
-    drop(w);
-    assert_eq!(
-        books.state(0).opener,
-        TxtOpener::External("Example Reader".into())
-    );
-    Ok(())
-}
-
 #[test]
 fn a_remote_book_waits_for_its_download_retries_and_goes_back() -> Result<(), String> {
     let books = Books::new(&[("Book", b"Downloaded words")]);
@@ -665,7 +608,6 @@ fn a_remote_book_waits_for_its_download_retries_and_goes_back() -> Result<(), St
                 let rx = source.subscribe();
                 Box::pin(async move { Ok(rx) })
             }),
-            ..Default::default()
         })
     });
     open(&mut w, "Book")?;
