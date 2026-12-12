@@ -145,7 +145,7 @@ impl Page {
                             self.create_open.set(false);
                             self.new_name.set(String::new());
                             self.new_content.set(String::new());
-                            self.new_slug.set("novel".to_owned());
+                            self.new_slug.set(biblio_core::category::ALL[0].slug.to_owned());
                             self.new_step.set("content".to_owned());
                         });
                         self.load();

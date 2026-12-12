@@ -188,7 +188,7 @@ fn file_card_content(props: FileCardProps) -> View {
         let category_id = file.with(|f| f.as_ref().and_then(|f| f.category_id));
         schema_slug(state, category_id)
     });
-    let is_novel = computed(move || slug.with(|s| s == "novel"));
+    let typeset = computed(move || slug.with(|s| ui::typeset_covers(s)));
     let card_fields = computed(move || {
         let category_id = file.with(|f| f.as_ref().and_then(|f| f.category_id));
         state
@@ -241,7 +241,7 @@ fn file_card_content(props: FileCardProps) -> View {
                     .items_center()
                     .justify_center()
                     .child(
-                        when(is_novel, move || novel_cover_of(file, true))
+                        when(typeset, move || novel_cover_of(file, true))
                             .otherwise(move || artwork_cover(backend, move || id.get(), true)),
                     )
                     .child(view().absolute().bottom(px(7.0)).left(px(10.0)).child(
@@ -306,15 +306,15 @@ fn file_card_content(props: FileCardProps) -> View {
             let remote_novel = remote_enabled.clone();
             view()
                 .absolute()
-                .top(move || px(if is_novel.get() { 23.0 } else { 16.0 }))
-                .right(move || px(if is_novel.get() { 23.0 } else { 16.0 }))
+                .top(move || px(if typeset.get() { 23.0 } else { 16.0 }))
+                .right(move || px(if typeset.get() { 23.0 } else { 16.0 }))
                 .z_index(10)
                 .opacity(0.0)
                 .group_hover(|s| s.opacity(1.0))
                 .focus_within(|s| s.opacity(1.0))
                 .style_when(selection_mode, |s| s.hidden())
                 .child(
-                    when(is_novel, move || {
+                    when(typeset, move || {
                         file_context_menu_with_style(
                             std::rc::Rc::new(move || file.get()),
                             on_edit_novel.clone(),
@@ -361,7 +361,7 @@ fn file_card_content(props: FileCardProps) -> View {
                     })
             };
             let make_checkbox_novel = make_checkbox.clone();
-            when(is_novel, move || {
+            when(typeset, move || {
                 view()
                     .absolute()
                     .top(px(23.0))
@@ -394,8 +394,8 @@ fn file_card_content(props: FileCardProps) -> View {
         .child(
             view()
                 .absolute()
-                .top(move || px(if is_novel.get() { 23.0 } else { 16.0 }))
-                .left(move || px(if is_novel.get() { 23.0 } else { 16.0 }))
+                .top(move || px(if typeset.get() { 23.0 } else { 16.0 }))
+                .left(move || px(if typeset.get() { 23.0 } else { 16.0 }))
                 .z_index(10)
                 .opacity(0.0)
                 .group_hover(|s| s.opacity(1.0))
@@ -405,7 +405,7 @@ fn file_card_content(props: FileCardProps) -> View {
                     |s| s.opacity(1.0),
                 )
                 .style_when(selection_mode, |s| s.hidden())
-                .child(favorite_toggle(files, backend, file, is_novel)),
+                .child(favorite_toggle(files, backend, file, typeset, slug)),
         )
         .child(menu)
 }
@@ -586,7 +586,8 @@ fn favorite_toggle(
     files: FileStore,
     backend: Backend,
     file: Memo<Option<FileEntry>>,
-    is_novel: Memo<bool>,
+    typeset: Memo<bool>,
+    slug: Memo<String>,
 ) -> impl IntoElement {
     // The id being saved, so a recycled cell shows its own row's state.
     let saving = signal(None::<i64>);
@@ -657,7 +658,7 @@ fn favorite_toggle(
     view()
         .tooltip(ui::hint(move || SharedString::from(label())))
         .child(
-            when(is_novel, move || {
+            when(typeset, move || {
                 wire_novel(
                     button()
                         .size(px(22.0))
@@ -668,7 +669,7 @@ fn favorite_toggle(
                         .hover(|s| s.bg(move || theme().foreground.opacity(0.07)))
                         .text_color(move || {
                             if is_favorite() {
-                                ui::schema_color("novel")
+                                slug.with(|s| ui::schema_color(s))
                             } else {
                                 theme().muted_foreground
                             }
@@ -992,8 +993,12 @@ fn collection_card_content(
         move || collection.with(|c| c.as_ref().map(|c| c.title.clone()).unwrap_or_default());
     let count = move || collection.with(|c| c.as_ref().map_or(0, |c| c.file_ids.len()));
     let cover_id = computed(move || collection.with(|c| c.as_ref().and_then(|c| c.cover_file_id)));
-    let is_novel =
-        computed(move || collection.with(|c| c.as_ref().is_some_and(|c| c.schema_slug == "novel")));
+    let typeset = computed(move || {
+        collection.with(|c| {
+            c.as_ref()
+                .is_some_and(|c| ui::typeset_covers(&c.schema_slug))
+        })
+    });
     view()
         .relative()
         .w(px(CARD_WIDTH))
@@ -1041,7 +1046,7 @@ fn collection_card_content(
                                 .items_center()
                                 .justify_center()
                                 .child(
-                                    when(is_novel, move || {
+                                    when(typeset, move || {
                                         // `NovelCollectionCover`: the preview row
                                         // from the cache, the book icon until the
                                         // page hydrates it.

@@ -6,7 +6,10 @@ use crate::components::{
     cover_placeholder, existing_cover_preview, inline_cover_preview, staged_cover_preview,
 };
 use crate::ui::{self, Icon};
-use biblio_core::commands::processing::DuplicateInfo;
+use biblio_core::{
+    category::{Builtin, FieldKind},
+    commands::processing::DuplicateInfo,
+};
 use nsh_base::{radio, radio_group, theme};
 use nsh_core::prelude::*;
 use std::rc::Rc;
@@ -112,19 +115,30 @@ pub fn duplicate_warning(
             let slug = slug.get();
             let new = new.clone();
             let info = info.clone();
-            untracked(move || match slug.as_str() {
-                "novel" => compare_row(
-                    "Progress",
-                    info.existing_progress
-                        .clone()
-                        .unwrap_or_else(|| "None".into()),
-                    move || new().progress.unwrap_or_else(|| "None".into()),
-                )
-                .into_element(),
-                "comic" | "galgame" => {
-                    cover_row(info.existing_file_id, move || new()).into_element()
+            // The rows of the category's fields that tell copies apart.
+            let has = |builtin: Builtin| {
+                biblio_core::category::for_slug(&slug)
+                    .fields
+                    .iter()
+                    .any(|f| f.kind == FieldKind::Builtin(builtin))
+            };
+            let (progress, cover) = (has(Builtin::Progress), has(Builtin::Cover));
+            untracked(move || {
+                let mut rows = view().gap_3();
+                if progress {
+                    let new = new.clone();
+                    rows = rows.child(compare_row(
+                        "Progress",
+                        info.existing_progress
+                            .clone()
+                            .unwrap_or_else(|| "None".into()),
+                        move || new().progress.unwrap_or_else(|| "None".into()),
+                    ));
                 }
-                _ => view().into_element(),
+                if cover {
+                    rows = rows.child(cover_row(info.existing_file_id, move || new()));
+                }
+                rows.into_element()
             })
         })
     };

@@ -41,7 +41,9 @@ pub fn serif() -> SharedString {
     theme()
         .font("font-serif")
         .map(SharedString::from)
-        .unwrap_or_else(|| SharedString::from("Newsreader, Cormorant Garamond, Noto Serif SC, serif"))
+        .unwrap_or_else(|| {
+            SharedString::from("Newsreader, Cormorant Garamond, Noto Serif SC, serif")
+        })
 }
 
 /// Text in the editorial serif, matching the design system's medium-weight headings.
@@ -51,14 +53,26 @@ pub fn serif_text(content: impl IntoReactive<SharedString>) -> Text {
         .font_weight(FontWeight::MEDIUM)
 }
 
-/// The category accent color for a schema slug (`comic`, `galgame`, `novel`).
+/// The accent color of the category stored as `slug` (its `Look::accent`
+/// token), `on-surface-variant` for a slug no category has.
 pub fn schema_color(slug: &str) -> AdaptiveColor {
-    match slug {
-        "comic" => token("comic"),
-        "galgame" => token("galgame"),
-        "novel" => token("novel"),
-        _ => token("on-surface-variant"),
+    match biblio_core::category::by_slug(slug) {
+        Some(category) => token(category.look.accent),
+        None => token("on-surface-variant"),
     }
+}
+
+/// The sidebar icon of the category stored as `slug` (its `Look::icon`),
+/// a folder for a slug no category has or an icon the set lacks.
+pub fn schema_icon(slug: &str) -> Icon {
+    biblio_core::category::by_slug(slug)
+        .and_then(|c| Icon::named(c.look.icon))
+        .unwrap_or(Icon::Folder)
+}
+
+/// Whether the category stored as `slug` draws typeset covers.
+pub fn typeset_covers(slug: &str) -> bool {
+    biblio_core::category::for_slug(slug).look.cover == biblio_core::category::CoverStyle::Typeset
 }
 
 /// Serif italic, as `.font-serif-italic` set hints and counts.
@@ -83,4 +97,36 @@ pub fn icon(icon: Icon) -> Svg {
 /// An icon of `size` points.
 pub fn icon_sized(icon_name: Icon, size: f32) -> Svg {
     icon(icon_name).size(px(size))
+}
+
+#[cfg(test)]
+mod look_tests {
+    use super::{Icon, schema_icon, typeset_covers};
+
+    #[test]
+    fn every_category_look_names_an_icon_and_a_theme_token() {
+        let theme = include_str!("../../resources/theme.json");
+        for category in biblio_core::category::ALL {
+            let look = category.look;
+            assert!(
+                Icon::named(look.icon).is_some(),
+                "{}: icon {}",
+                category.slug,
+                look.icon
+            );
+            // Both the light and the dark palette define the accent.
+            let key = format!("\"{}\":", look.accent);
+            assert_eq!(
+                theme.matches(&key).count(),
+                2,
+                "{}: token {}",
+                category.slug,
+                look.accent
+            );
+        }
+        assert_eq!(schema_icon("novel"), Icon::BookOpen);
+        assert_eq!(schema_icon("podcast"), Icon::Folder);
+        assert!(typeset_covers("novel"));
+        assert!(!typeset_covers("comic"));
+    }
 }
