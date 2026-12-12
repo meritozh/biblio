@@ -134,20 +134,10 @@ pub async fn file_move_category(
     // `_uncategorized` fallback was retired with the Debug-section
     // migration helper.
     let cat_id = category_id.ok_or_else(|| "CATEGORY_REQUIRED".to_string())?;
-    let cat_result: Option<(Option<String>, String)> =
-        sqlx::query_as("SELECT folder_name, name FROM categories WHERE id = ?")
-            .bind(cat_id)
-            .fetch_optional(&pool)
-            .await
-            .map_err(|e| e.to_string())?;
-    let folder_name = match cat_result {
-        Some((Some(folder), _)) => folder,
-        Some((None, name)) => sanitize_folder_name(&name),
-        None => return Err("CATEGORY_NOT_FOUND".to_string()),
-    };
+    let category = crate::category::of_row(&pool, cat_id).await?;
 
     // Create destination folder if needed
-    let dest_folder = storage_canonical.join(&folder_name);
+    let dest_folder = storage_canonical.join(category.folder);
     if !dest_folder.exists() {
         fs::create_dir_all(&dest_folder).map_err(|e| format!("Failed to create folder: {}", e))?;
     }

@@ -7,7 +7,7 @@ use biblio_core::{
     Library,
     commands::{
         author::{author_assign, author_create, author_list},
-        category::category_create,
+        category::category_for_slug,
         file::{
             create_replace::file_create, listing::file_list,
             reanalyze::file_count_authorless_in_category,
@@ -36,8 +36,7 @@ fn seed() -> (tempfile::TempDir, tempfile::TempDir) {
     let sources_path = sources.path().to_owned();
     with_library(profile.path(), move |lib| async move {
         settings_set(lib.clone(), "storage_path".into(), storage_path).await?;
-        let category =
-            category_create(lib.clone(), "Comics".into(), None, "comic".into(), None).await?;
+        let category = category_for_slug(lib.clone(), "comic".into()).await?;
         for name in NAMES {
             let source = sources_path.join(format!("{name}.cbz"));
             std::fs::write(&source, b"PK").unwrap();

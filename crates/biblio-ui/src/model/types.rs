@@ -1,6 +1,6 @@
 //! The frontend types of v0.10.0's `src/types/index.ts` and
 //! `src/stores/index.ts` that `biblio_core` has no Rust type for. Rows the
-//! backend returns (`Category`, `Tag`, `Author`, `SchemaDefinition`,
+//! backend returns (`Category`, `Tag`, `Author`,
 //! `Collection`, ...) are used as they are.
 
 use biblio_core::commands::{

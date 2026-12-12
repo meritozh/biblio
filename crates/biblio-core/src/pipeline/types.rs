@@ -155,7 +155,6 @@ pub struct FileContext {
     // ── Phase 2 outputs (final values returned to the frontend) ──────
     pub display_name: Option<String>,
     pub progress: Option<String>,
-    pub category_id: Option<i64>,
     pub tag_ids: Vec<i64>,
     pub suggested_tags: Vec<String>,
     pub author_ids: Vec<i64>,
@@ -198,7 +197,6 @@ impl FileContext {
             cover_candidates: Vec::new(),
             display_name: None,
             progress: None,
-            category_id: None,
             tag_ids: Vec::new(),
             suggested_tags: Vec::new(),
             author_ids: Vec::new(),

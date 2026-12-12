@@ -7,7 +7,9 @@
 use biblio_core::{
     Library,
     commands::{
-        author::author_create, category::category_create, file::create_replace::file_create,
+        author::author_create,
+        category::{category_for_slug, category_view_config_set},
+        file::create_replace::file_create,
         settings::settings_set,
     },
 };
@@ -22,8 +24,8 @@ struct Seed {
     storage: bool,
     /// Turns remote storage on (no account, so uploads fail).
     remote: bool,
-    /// "Comics" with Alpha, Bravo (both by Kurosawa) and Charlie, then
-    /// "Novels", grouped by author and filtered to non-favorites by its
+    /// "Comic" with Alpha, Bravo (both by Kurosawa) and Charlie, then
+    /// "Novel", grouped by author and filtered to non-favorites by its
     /// view_config, with Delta and Echo by Tolstoy.
     categories: bool,
 }
@@ -79,23 +81,24 @@ fn seed(seed: Seed) -> Profile {
 
 /// The two categories and their files of [`Seed::categories`].
 async fn seed_categories(lib: &Library, sources: &Path) {
-    let comics = category_create(lib.clone(), "Comics".into(), None, "comic".into(), None)
+    let comics = category_for_slug(lib.clone(), "comic".into())
         .await
         .unwrap()
         .id;
-    let novels = category_create(
+    let novels = category_for_slug(lib.clone(), "novel".into())
+        .await
+        .unwrap()
+        .id;
+    category_view_config_set(
         lib.clone(),
-        "Novels".into(),
-        None,
-        "novel".into(),
+        novels,
         Some(
             r#"{"view_mode":"author","conditions":[{"id":"seed","field":"favorite","op":"is","value":false}]}"#
                 .into(),
         ),
     )
     .await
-    .unwrap()
-    .id;
+    .unwrap();
     let kurosawa = author_create(lib.clone(), "Kurosawa".into())
         .await
         .unwrap()
@@ -141,10 +144,12 @@ fn start(profile: &Path) -> Headless {
     .unwrap()
 }
 
-/// The app on a seeded profile, once the first category's files show.
+/// The app on a seeded profile, once the comic category's files show.
 fn opened(s: Seed) -> Result<(Headless, Profile), String> {
     let profile = seed(s);
     let mut app = start(profile.profile.path());
+    app.wait_for_within("text:Comic", Duration::from_secs(30))?;
+    app.press("text:Comic")?;
     app.wait_for_within("text:— 3 volumes", Duration::from_secs(30))?;
     app.wait_for("label:View Alpha")?;
     Ok((app, profile))
@@ -159,19 +164,19 @@ fn listed() -> Seed {
 }
 
 #[test]
-fn an_empty_library_points_to_the_categories_page() -> Result<(), String> {
+fn an_empty_library_lists_the_three_categories() -> Result<(), String> {
     let profile = seed(Seed {
         storage: true,
         ..Seed::default()
     });
     let mut app = start(profile.profile.path());
-    app.wait_for_within("text:No categories yet", Duration::from_secs(30))?;
-    app.wait_for("text:— 0 volumes")?;
-    assert!(!app.screen().enabled("role:button[Lucky]")?);
+    app.wait_for_within("text:— 0 volumes", Duration::from_secs(30))?;
+    for name in ["Novel", "Comic", "Galgame"] {
+        app.wait_for(&format!("text:{name}"))?;
+    }
     assert!(!app.screen().shows("Storage path not configured"));
-    app.press("role:button[Manage Categories]")?;
-    app.wait_for_gone("text:No categories yet", Duration::from_secs(5))?;
-    app.wait_for("role:header[Categories]")?;
+    assert!(!app.screen().matches("role:button[Categories]")?);
+    assert!(!app.screen().matches("role:button[Schemas]")?);
     Ok(())
 }
 
@@ -230,7 +235,7 @@ fn sorting_reorders_and_the_view_mode_groups_into_collections() -> Result<(), St
 #[test]
 fn switching_categories_seeds_the_view_from_its_config() -> Result<(), String> {
     let (mut app, _profile) = opened(listed())?;
-    app.press("text:Novels")?;
+    app.press("text:Novel")?;
     app.wait_for_within("label:Open Tolstoy (2 items)", Duration::from_secs(10))?;
     app.wait_for("text:— 2 volumes")?;
     app.press("label:Open Tolstoy (2 items)")?;
@@ -239,7 +244,7 @@ fn switching_categories_seeds_the_view_from_its_config() -> Result<(), String> {
     // the token search shows it as a chip.
     assert_eq!(app.screen().count("label:Remove Not favorited")?, 1);
     // Back to a category without a config: the flat view.
-    app.press("text:Comics")?;
+    app.press("text:Comic")?;
     app.wait_for_within("label:View Alpha", Duration::from_secs(10))?;
     app.wait_for("text:— 3 volumes")?;
     assert!(!app.screen().matches("label:Back to collections")?);
@@ -362,23 +367,12 @@ fn files_picked_with_add_import_into_the_selected_category() -> Result<(), Strin
         storage: true,
         ..Seed::default()
     });
-    tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .unwrap()
-        .block_on(async {
-            let lib = Library::open(profile.profile.path().to_owned(), |_, _| {})
-                .await
-                .unwrap();
-            category_create(lib, "Novels".into(), None, "novel".into(), None)
-                .await
-                .unwrap();
-        });
     let source = profile._sources.path().join("Foxtrot.txt");
     std::fs::write(&source, "A short novel.").unwrap();
 
     let mut app = start(profile.profile.path());
     app.wait_for_within("text:— 0 volumes", Duration::from_secs(30))?;
+    app.press("text:Novel")?;
     app.on_pick_paths(vec![source])?;
     app.press("label:Add to library")?;
     app.press("label:Choose files…")?;
@@ -430,7 +424,7 @@ fn privacy_mode_replaces_grid_items_with_placeholders() -> Result<(), String> {
     }
 
     // Grouped collection view also shows collection placeholders with no real data.
-    app.press("text:Novels")?;
+    app.press("text:Novel")?;
     app.wait_for("text:— 2 volumes")?;
     app.wait_until(
         "1 collection placeholder",
@@ -445,6 +439,8 @@ fn privacy_mode_replaces_grid_items_with_placeholders() -> Result<(), String> {
 
     // Restarting on the same profile opens directly into placeholder cards without real data.
     let mut app = start(profile.profile.path());
+    app.wait_for_within("text:Comic", Duration::from_secs(30))?;
+    app.press("text:Comic")?;
     app.wait_for_within("text:— 3 volumes", Duration::from_secs(30))?;
     app.wait_until(
         "3 file placeholders on restart",
@@ -517,7 +513,7 @@ fn library_command_bar_grid_alignment_and_shortcut_keycap() -> Result<(), String
         )
         .await
         .unwrap();
-        let comics = category_create(lib.clone(), "Comics".into(), None, "comic".into(), None)
+        let comics = category_for_slug(lib.clone(), "comic".into())
             .await
             .unwrap()
             .id;
@@ -546,6 +542,8 @@ fn library_command_bar_grid_alignment_and_shortcut_keycap() -> Result<(), String
     drop(runtime);
 
     let mut app = start(profile.path());
+    app.wait_for_within("text:Comic", Duration::from_secs(30))?;
+    app.press("text:Comic")?;
     app.wait_for_within("text:— 8 volumes", Duration::from_secs(30))?;
     app.wait_for("label:View Book 00")?;
 

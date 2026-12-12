@@ -339,15 +339,14 @@ impl ImportController {
             .category_id
             .or_else(|| self.category_id.get_untracked())
             .or_else(|| {
-                let schemas = self.app.schemas.get_untracked();
                 let slug = if result.source_is_directory {
                     Some("comic".to_owned())
                 } else {
-                    schema_for_path(&schemas, Some(&item_path)).map(|s| s.slug)
+                    schema_for_path(Some(&item_path)).map(|s| s.slug)
                 }?;
                 self.actions
                     .categories
-                    .with_untracked(|c| default_category_id_for_schema(&schemas, &slug, c))
+                    .with_untracked(|c| default_category_id_for_schema(&slug, c))
             });
         let duplicate = result.duplicate_of.is_some();
         batch(|| {
@@ -371,8 +370,7 @@ impl ImportController {
     /// the import worker. `folder_roots` maps each scanned path to the
     /// folder the user picked; empty for files.
     pub fn files_selected(self, paths: Vec<String>, folder_roots: HashMap<String, String>) {
-        let schemas = self.app.schemas.get_untracked();
-        let (kept, kept_roots, skipped) = filter_importable(&schemas, paths, &folder_roots);
+        let (kept, kept_roots, skipped) = filter_importable(paths, &folder_roots);
         if skipped > 0 {
             ui::alert(skipped_alert(skipped));
         }

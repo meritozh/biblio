@@ -6,7 +6,6 @@ use crate::{
     errors::translate_error,
     model::category_schema::{all_schemas, coerce_schema_slug, prompt_steps_for, schema_label},
     runtime::{Backend, backend},
-    store::{AppState, app},
     ui::{self, ActionDialog, BadgeVariant, BtnSize, Icon, Variant},
 };
 use biblio_core::commands::prompts::{
@@ -61,7 +60,6 @@ pub fn truncate_text(text: &str, max: usize) -> String {
 struct Page {
     /// The page's owner: the tasks its dialogs start outlive the dialogs.
     owner: Owner,
-    app: AppState,
     backend: Backend,
     prompts: Signal<Vec<Prompt>>,
     loading: Signal<bool>,
@@ -85,7 +83,6 @@ impl Page {
     fn new() -> Self {
         Self {
             owner: Owner::current(),
-            app: app(),
             backend: backend(),
             prompts: signal(Vec::new()),
             loading: signal(true),
@@ -128,16 +125,12 @@ impl Page {
 
     /// `isValidStep`.
     fn is_valid_step(self, slug: &str, step: &str) -> bool {
-        self.app.schemas.with(|s| {
-            prompt_steps_for(s, Some(slug))
-                .iter()
-                .any(|e| e.step == step)
-        })
+        prompt_steps_for(Some(slug)).iter().any(|e| e.step == step)
     }
 
     /// The help line of a prompt of `slug` (coerced) and `step`.
     fn help(self, slug: Option<&str>, step: &str) -> &'static str {
-        let slug = self.app.schemas.with(|s| coerce_schema_slug(s, slug));
+        let slug = coerce_schema_slug(slug);
         prompt_help_text(&slug, step)
     }
 
@@ -203,10 +196,7 @@ impl Page {
         let payload = PromptCreate {
             name: name.trim().to_owned(),
             content: content.trim().to_owned(),
-            schema_slug: self
-                .app
-                .schemas
-                .with_untracked(|s| coerce_schema_slug(s, editing.schema_slug.as_deref())),
+            schema_slug: coerce_schema_slug(editing.schema_slug.as_deref()),
             step: editing.step.clone(),
         };
         let id = editing.id;
@@ -382,7 +372,6 @@ fn info_banner() -> View {
 /// One prompt: name, `schema · step` badge, `Active` badge, the first
 /// lines of its content, and Edit, Set as active and Delete.
 fn prompt_card(page: Page, prompt: ReadSignal<Prompt>) -> View {
-    let schemas = page.app.schemas;
     let is_default = move || prompt.with(|p| p.is_default);
     let name = move || prompt.with(|p| SharedString::from(p.name.clone()));
     view()
@@ -427,11 +416,8 @@ fn prompt_card(page: Page, prompt: ReadSignal<Prompt>) -> View {
                                 )
                                 .child(ui::badge(BadgeVariant::Gray, move || {
                                     prompt.with(|p| {
-                                        let label = schemas.with(|s| {
-                                            let slug =
-                                                coerce_schema_slug(s, p.schema_slug.as_deref());
-                                            schema_label(s, Some(&slug))
-                                        });
+                                        let slug = coerce_schema_slug(p.schema_slug.as_deref());
+                                        let label = schema_label(Some(&slug));
                                         SharedString::from(format!(
                                             "{label} · {}",
                                             step_badge_label(&p.step)
@@ -526,7 +512,6 @@ fn form_dialog(
 
 /// The "Create Prompt" dialog.
 fn create_dialog(page: Page) -> impl IntoElement {
-    let schemas = page.app.schemas;
     form_dialog(
         page.create_open,
         "Create Prompt",
@@ -543,30 +528,22 @@ fn create_dialog(page: Page) -> impl IntoElement {
                                     .accessibility_label("Schema")
                                     .gap_2()
                                     .child(each(
-                                        // The built-in seeds until the
-                                        // library's schemas arrive, as the
-                                        // step list already does.
-                                        move || schemas.with(|s| all_schemas(s).to_vec()),
-                                        |d| d.schema.id.clone(),
-                                        move |def, _| {
-                                            let id = def.get_untracked().schema.id;
+                                        || all_schemas().to_vec(),
+                                        |c| c.slug,
+                                        move |spec, _| {
+                                            let spec = spec.get_untracked();
+                                            let id = spec.slug.to_owned();
                                             let checked = {
                                                 let id = id.clone();
                                                 move || page.new_slug.with(|s| *s == id)
                                             };
-                                            ui::radio_option(
-                                                checked,
-                                                def.get_untracked().schema.name,
-                                            )
-                                            .on_change(
+                                            ui::radio_option(checked, spec.label).on_change(
                                                 move |_: &bool| {
                                                     // Reset step to the first valid one for the
                                                     // new schema.
-                                                    let first = schemas.with_untracked(|s| {
-                                                        prompt_steps_for(s, Some(&id))
-                                                            .into_iter()
-                                                            .next()
-                                                    });
+                                                    let first = prompt_steps_for(Some(&id))
+                                                        .into_iter()
+                                                        .next();
                                                     if let Some(first) = first {
                                                         batch(|| {
                                                             page.new_slug.set(id.clone());
@@ -587,7 +564,7 @@ fn create_dialog(page: Page) -> impl IntoElement {
                                     .child(each(
                                         move || {
                                             let slug = page.new_slug.get();
-                                            schemas.with(|s| prompt_steps_for(s, Some(&slug)))
+                                            prompt_steps_for(Some(&slug))
                                         },
                                         |e| e.step.clone(),
                                         move |entry, _| {
@@ -655,7 +632,6 @@ fn create_dialog(page: Page) -> impl IntoElement {
 
 /// The "Edit Prompt" dialog.
 fn edit_dialog(page: Page) -> impl IntoElement {
-    let schemas = page.app.schemas;
     form_dialog(
         page.edit_open,
         "Edit Prompt",
@@ -668,14 +644,12 @@ fn edit_dialog(page: Page) -> impl IntoElement {
                             let Some(p) = page.editing.get() else {
                                 return SharedString::default();
                             };
-                            schemas.with(|s| {
-                                let slug = coerce_schema_slug(s, p.schema_slug.as_deref());
-                                let step_label = prompt_steps_for(s, Some(&slug))
-                                    .into_iter()
-                                    .find(|e| e.step == p.step)
-                                    .map_or_else(|| p.step.clone(), |e| e.label);
-                                format!("{} · {step_label}", schema_label(s, Some(&slug))).into()
-                            })
+                            let slug = coerce_schema_slug(p.schema_slug.as_deref());
+                            let step_label = prompt_steps_for(Some(&slug))
+                                .into_iter()
+                                .find(|e| e.step == p.step)
+                                .map_or_else(|| p.step.clone(), |e| e.label);
+                            format!("{} · {step_label}", schema_label(Some(&slug))).into()
                         })
                         .text_sm(),
                     ),

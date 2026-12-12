@@ -25,15 +25,13 @@ pub async fn file_list(
     // Default mirrors the previous hardcoded `ORDER BY created_at DESC`.
     let sort_desc = sort_desc.unwrap_or(true);
     let (sort_join, order_by) = match sort_by.as_deref() {
-        Some(s) if s.starts_with("field:") => {
-            match custom_sort_clause(&pool, s, sort_desc, "f").await {
-                Some((join, order)) => (join, order),
-                None => (
-                    String::new(),
-                    order_by_clause(sort_by.as_deref(), sort_desc, "f"),
-                ),
-            }
-        }
+        Some(s) if s.starts_with("field:") => match custom_sort_clause(s, sort_desc, "f") {
+            Some((join, order)) => (join, order),
+            None => (
+                String::new(),
+                order_by_clause(sort_by.as_deref(), sort_desc, "f"),
+            ),
+        },
         _ => (
             String::new(),
             order_by_clause(sort_by.as_deref(), sort_desc, "f"),

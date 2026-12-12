@@ -1,3 +1,4 @@
+pub mod category;
 pub mod commands;
 pub mod database;
 pub mod library;
@@ -6,7 +7,6 @@ pub use library::{Library, Services};
 mod path_resolve;
 mod pipeline;
 mod providers;
-mod schema;
 mod services;
 pub mod text_reader;
 

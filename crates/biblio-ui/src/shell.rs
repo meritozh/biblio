@@ -15,9 +15,7 @@ const SIDEBAR_MIN: f32 = 180.0;
 const SIDEBAR_MAX: f32 = 320.0;
 const SIDEBAR_DEFAULT: f32 = 240.0;
 
-const NAV_LINKS: [(Route, &str, Icon); 6] = [
-    (Route::Categories, "Categories", Icon::LayoutGrid),
-    (Route::Schemas, "Schemas", Icon::Shapes),
+const NAV_LINKS: [(Route, &str, Icon); 4] = [
     (Route::Tags, "Tags", Icon::Tag),
     (Route::Authors, "Authors", Icon::User),
     (Route::Cleanup, "Cleanup", Icon::Sparkles),
@@ -31,7 +29,6 @@ pub fn shell() -> impl IntoElement {
     crate::model::file_store::provide_file_store();
     crate::transfers::provide_transfers();
     let book = reader::provide_reader();
-    state.load_schemas();
     state.load_categories();
     state.load_privacy_mode();
     on_key("mod+,", move |_| {

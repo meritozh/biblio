@@ -21,44 +21,51 @@ pub(super) fn order_by_clause(sort_by: Option<&str>, sort_desc: bool, alias: &st
     format!("ORDER BY {} {}", column, direction)
 }
 
-/// Sort on a custom (user-defined) schema field. `sort_by` arrives as
-/// `field:<key>`; the key is interpolated into the JOIN's ON clause, so
-/// it must pass the identifier shape check AND exist as a sortable
-/// `schema_fields` row — anything else falls back to the default
-/// `created_at` ordering (the caller falls back to `order_by_clause`)
-/// rather than erroring the whole list.
+/// Sort on a `metadata` value field of a category (`crate::category`).
+/// `sort_by` arrives as `field:<key>`; the key is interpolated into the
+/// JOIN's ON clause, so it must pass the identifier shape check AND name a
+/// sortable value field of some category — anything else falls back to
+/// the default `created_at` ordering (the caller falls back to
+/// `order_by_clause`) rather than erroring the whole list.
 ///
 /// Returns the JOIN fragment and the ORDER BY fragment. Files without
 /// a value for the key always sort last, regardless of direction.
 /// Numeric-ish types (number / rating) compare as REAL; everything
 /// else (text / enum / ISO dates) compares case-insensitively as text,
 /// which also orders ISO dates correctly.
-pub(super) async fn custom_sort_clause(
-    pool: &sqlx::SqlitePool,
+pub(super) fn custom_sort_clause(
     sort_by: &str,
     sort_desc: bool,
     alias: &str,
 ) -> Option<(String, String)> {
+    let fields = crate::category::ALL.iter().flat_map(|c| c.fields.iter());
+    custom_sort_clause_in(fields, sort_by, sort_desc, alias)
+}
+
+fn custom_sort_clause_in<'a>(
+    mut fields: impl Iterator<Item = &'a crate::category::Field>,
+    sort_by: &str,
+    sort_desc: bool,
+    alias: &str,
+) -> Option<(String, String)> {
+    use crate::category::{FieldKind, ValueType};
     let key = sort_by.strip_prefix("field:")?;
     if !is_valid_metadata_key(key) {
         return None;
     }
-    let row: Option<(String,)> = sqlx::query_as(
-        "SELECT field_type FROM schema_fields WHERE field_key = ? AND sortable = 1 LIMIT 1",
-    )
-    .bind(key)
-    .fetch_optional(pool)
-    .await
-    .ok()
-    .flatten();
-    let (field_type,) = row?;
+    let ty = fields.find_map(|f| match f.kind {
+        FieldKind::Value {
+            ty, sortable: true, ..
+        } if f.key == key => Some(ty),
+        _ => None,
+    })?;
     let prefix = if alias.is_empty() {
         String::new()
     } else {
         format!("{}.", alias)
     };
-    let value_expr = match field_type.as_str() {
-        "number" | "rating" => "CAST(ms.value AS REAL)",
+    let value_expr = match ty {
+        ValueType::Number | ValueType::Rating => "CAST(ms.value AS REAL)",
         _ => "LOWER(ms.value)",
     };
     let direction = if sort_desc { "DESC" } else { "ASC" };
@@ -71,10 +78,69 @@ pub(super) async fn custom_sort_clause(
     ))
 }
 
+#[cfg(test)]
+mod custom_sort_tests {
+    use super::custom_sort_clause_in;
+    use crate::category::{Field, FieldKind, ValueType};
+
+    const fn value(key: &'static str, ty: ValueType, sortable: bool) -> Field {
+        Field {
+            key,
+            label: key,
+            kind: FieldKind::Value {
+                ty,
+                sortable,
+                filterable: false,
+            },
+            on_card: false,
+        }
+    }
+
+    const FIELDS: &[Field] = &[
+        value("rating", ValueType::Rating, true),
+        value("publisher", ValueType::Text, true),
+        value("internal_note", ValueType::Text, false),
+    ];
+
+    fn clause(sort_by: &str, desc: bool, alias: &str) -> Option<(String, String)> {
+        custom_sort_clause_in(FIELDS.iter(), sort_by, desc, alias)
+    }
+
+    #[test]
+    fn numeric_field_sorts_as_real() {
+        let (join, order) = clause("field:rating", true, "").unwrap();
+        assert_eq!(
+            join,
+            " LEFT JOIN metadata ms ON ms.file_id = id AND ms.key = 'rating'"
+        );
+        assert_eq!(
+            order,
+            "ORDER BY ms.value IS NULL, CAST(ms.value AS REAL) DESC"
+        );
+    }
+
+    #[test]
+    fn text_field_sorts_case_insensitive_asc() {
+        let (_, order) = clause("field:publisher", false, "f").unwrap();
+        assert_eq!(order, "ORDER BY ms.value IS NULL, LOWER(ms.value) ASC");
+    }
+
+    #[test]
+    fn non_sortable_or_malformed_keys_fall_back() {
+        // Not marked sortable → no custom clause.
+        assert!(clause("field:internal_note", true, "").is_none());
+        // Identifier-shape violation (would be an injection sink) → none.
+        assert!(clause("field:x'; DROP TABLE files;--", true, "").is_none());
+        // Unknown key → none.
+        assert!(clause("field:missing", true, "").is_none());
+        // Not a field sort at all → none.
+        assert!(clause("name", true, "").is_none());
+    }
+}
+
 /// Identifier shape for custom sort keys: lowercase alpha start, then
-/// alnum/underscore. Matches the schema editor's field-key rules — the
-/// key is interpolated into the JOIN, so this check is the
-/// SQL-injection guard.
+/// alnum/underscore. The key is interpolated into the JOIN, so this check
+/// is the SQL-injection guard.
 fn is_valid_metadata_key(key: &str) -> bool {
     let mut chars = key.chars();
     match chars.next() {

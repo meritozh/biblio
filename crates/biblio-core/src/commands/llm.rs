@@ -4,6 +4,8 @@ use rig::providers::openai;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use crate::commands::prompts::prompt_get_active;
+
 #[derive(PartialEq, Debug, Clone, Serialize, Deserialize)]
 pub struct LlmConfig {
     pub enabled: bool,
@@ -39,12 +41,9 @@ pub struct LlmFilenameMetadata {
     pub progress: Option<String>,
 }
 
-/// Schema for Call 2: analyze content samples for classification
+/// Schema for Call 2: analyze content samples for tags
 #[derive(Clone, PartialEq, Debug, Deserialize, Serialize, JsonSchema)]
 pub struct LlmContentMetadata {
-    /// Category from the available list
-    #[serde(default, deserialize_with = "lenient_opt_string")]
-    pub category: Option<String>,
     /// Genre/theme tags
     #[serde(default, deserialize_with = "lenient_string_vec")]
     pub tags: Vec<String>,
@@ -228,29 +227,9 @@ const MAX_CONTENT_TAGS: usize = 6;
 /// Chinese regardless of which active prompt the user has chosen.
 const LANGUAGE_INSTRUCTION: &str = "Output all Chinese text in Simplified Chinese (简体中文). Never use Traditional Chinese (繁體中文) characters.";
 
-/// Resolve the active prompt for (slug, step), falling back to the
-/// pipeline template's slug when the custom schema has no active prompt
-/// for the step. This is what lets a user-created schema run imports
-/// out of the box: it inherits its template's prompts until the user
-/// writes their own on the Prompts page.
-async fn prompt_with_fallback(
-    pool: &sqlx::SqlitePool,
-    schema_slug: &str,
-    fallback_slug: &str,
-    step: &str,
-) -> Result<String, String> {
-    match crate::commands::prompts::prompt_get_active(pool, schema_slug, step).await {
-        Ok(p) => Ok(p),
-        Err(e) if schema_slug != fallback_slug && e.starts_with("NO_ACTIVE_PROMPT") => {
-            crate::commands::prompts::prompt_get_active(pool, fallback_slug, step).await
-        }
-        Err(e) => Err(e),
-    }
-}
-
 /// Call 1: Extract display_name, authors, progress from filename only.
 /// Preamble is loaded from the active `(schema_slug, step)` prompt in
-/// the DB, falling back to `(fallback_slug, step)`. Step is normally
+/// the DB. Step is normally
 /// `"filename"`; the comic pipeline passes `"filename_folder"` instead
 /// when the source is an image folder so the LLM uses different rules
 /// (folder name doesn't carry the author).
@@ -259,11 +238,10 @@ pub async fn extract_filename_metadata(
     pool: &sqlx::SqlitePool,
     file_name: &str,
     schema_slug: &str,
-    fallback_slug: &str,
     step: &str,
 ) -> Result<LlmFilenameMetadata, String> {
     let client = build_client(config)?;
-    let user_preamble = prompt_with_fallback(pool, schema_slug, fallback_slug, step).await?;
+    let user_preamble = prompt_get_active(pool, schema_slug, step).await?;
     let preamble = format!("{}\n\n{}", LANGUAGE_INSTRUCTION, user_preamble);
 
     let input = format!("File name: {}", file_name);
@@ -283,28 +261,21 @@ pub async fn extract_filename_metadata(
     }
 }
 
-/// Call 2: Analyze content samples for classification.
+/// Call 2: Analyze content samples for tags.
 /// Rules are loaded from the active `content` prompt in the DB; the
-/// context header (available categories, existing tags) is prepended
-/// here so the stored prompt can focus on rules only.
+/// context header (existing tags) is prepended here so the stored prompt
+/// can focus on rules only.
 pub async fn extract_content_metadata(
     config: &LlmConfig,
     pool: &sqlx::SqlitePool,
     content: &str,
     display_name_hint: Option<&str>,
-    categories: &[String],
     tags: &[String],
     schema_slug: &str,
-    fallback_slug: &str,
 ) -> Result<LlmContentMetadata, String> {
     let client = build_client(config)?;
-    let rules = prompt_with_fallback(pool, schema_slug, fallback_slug, "content").await?;
+    let rules = prompt_get_active(pool, schema_slug, "content").await?;
 
-    let categories_str = if categories.is_empty() {
-        "None defined yet".to_string()
-    } else {
-        categories.join(", ")
-    };
     let tags_str = if tags.is_empty() {
         "None defined yet".to_string()
     } else {
@@ -314,10 +285,9 @@ pub async fn extract_content_metadata(
     let preamble = format!(
         "{}\n\n\
         Analyze the content samples to classify this novel.\n\
-        Available categories: {}\n\
         Existing tags: {}\n\n\
         Rules:\n{}",
-        LANGUAGE_INSTRUCTION, categories_str, tags_str, rules
+        LANGUAGE_INSTRUCTION, tags_str, rules
     );
 
     let mut input = String::new();
@@ -356,11 +326,9 @@ pub async fn extract_cover_candidates(
     pool: &sqlx::SqlitePool,
     entry_names: &[&str],
     schema_slug: &str,
-    fallback_slug: &str,
 ) -> Result<Vec<String>, String> {
     let client = build_client(config)?;
-    let user_preamble =
-        prompt_with_fallback(pool, schema_slug, fallback_slug, "cover_pick").await?;
+    let user_preamble = prompt_get_active(pool, schema_slug, "cover_pick").await?;
     let preamble = format!("{}\n\n{}", LANGUAGE_INSTRUCTION, user_preamble);
 
     let input = format!("Filenames (archive order):\n{}", entry_names.join("\n"));

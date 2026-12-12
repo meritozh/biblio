@@ -2,16 +2,14 @@
 //! picked through the Add menu are analyzed (the LLM is off) and land in
 //! the catalog; a duplicate waits for a decision and Replace swaps the
 //! row; the review list scrolling inside the dialog; Cancel, minimize
-//! and expand; the unsupported-file alert; OS file
-//! drops, including an empty folder; and the review's VNDB panel following
-//! the galgame schema's `vndb` step.
+//! and expand; the unsupported-file alert; and OS file drops, including
+//! an empty folder.
 
 use biblio_core::{
     Library,
     commands::{
-        category::{category_create, category_list},
+        category::category_for_slug,
         file::{create_replace::file_create, listing::file_list},
-        schema_admin::{SchemaStepInput, schema_steps_update},
         settings::settings_set,
     },
 };
@@ -35,23 +33,15 @@ use std::{
     time::Duration,
 };
 
-/// What the harness seeded.
+/// What the harness seeded: the novel category imports go to.
 #[derive(Clone, PartialEq, Debug)]
 struct Seeded {
     novel: i64,
-    /// The category imports go to: the novel one, or the galgame one.
-    target: i64,
 }
 
-/// A storage folder, a novel category and, when asked, the file
-/// `Dune.txt` already in it. With `galgame`, a galgame category that
-/// imports go to, its schema's `vndb` step turned off.
-async fn seed(
-    lib: Library,
-    root: PathBuf,
-    with_dune: bool,
-    galgame: bool,
-) -> Result<Seeded, String> {
+/// A storage folder and, when asked, the file `Dune.txt` already in the
+/// novel category.
+async fn seed(lib: Library, root: PathBuf, with_dune: bool) -> Result<Seeded, String> {
     let storage = root.join("storage");
     std::fs::create_dir_all(&storage).map_err(|e| e.to_string())?;
     settings_set(
@@ -60,46 +50,7 @@ async fn seed(
         storage.to_string_lossy().into_owned(),
     )
     .await?;
-    let novel = match category_list(lib.clone())
-        .await?
-        .into_iter()
-        .find(|c| c.schema_slug == "novel")
-    {
-        Some(c) => c.id,
-        None => {
-            category_create(lib.clone(), "Novels".into(), None, "novel".into(), None)
-                .await?
-                .id
-        }
-    };
-    let target = if galgame {
-        let step = |key: &str, label: &str, enabled, order_index| SchemaStepInput {
-            step_key: key.into(),
-            label: label.into(),
-            enabled,
-            order_index,
-        };
-        schema_steps_update(
-            lib.clone(),
-            "galgame".into(),
-            vec![
-                step("filename", "Filename extraction", true, 0),
-                step("vndb", "VNDB metadata lookup", false, 1),
-            ],
-        )
-        .await?;
-        category_create(
-            lib.clone(),
-            "Visual Novels".into(),
-            None,
-            "galgame".into(),
-            None,
-        )
-        .await?
-        .id
-    } else {
-        novel
-    };
+    let novel = category_for_slug(lib.clone(), "novel".into()).await?.id;
     if with_dune {
         let old = root.join("old");
         std::fs::create_dir_all(&old).map_err(|e| e.to_string())?;
@@ -121,21 +72,19 @@ async fn seed(
         )
         .await?;
     }
-    Ok(Seeded { novel, target })
+    Ok(Seeded { novel })
 }
 
 #[derive(Clone, PartialEq, Props)]
 struct HarnessProps {
     directory: Prop<SharedString>,
     with_dune: Prop<bool>,
-    galgame: Prop<bool>,
 }
 
 #[component]
 fn Harness(props: HarnessProps) -> impl IntoElement {
     let directory = PathBuf::from(props.directory.get_untracked().as_ref());
     let with_dune = props.with_dune.get_untracked();
-    let galgame = props.galgame.get_untracked();
     let root = directory.clone();
     view().flex_1().child(with_library(
         directory.join("profile"),
@@ -145,16 +94,14 @@ fn Harness(props: HarnessProps) -> impl IntoElement {
             let app = AppState::new();
             provide_context(app);
             app.load_categories();
-            app.load_schemas();
             provide_file_store();
             let seeded = signal(None::<Seeded>);
             let root = root.clone();
             backend().run(
-                move |lib| seed(lib, root, with_dune, galgame),
+                move |lib| seed(lib, root, with_dune),
                 move |s| {
                     // The seed may have changed categories and schemas.
                     app.load_categories();
-                    app.load_schemas();
                     seeded.set(Some(s));
                 },
                 |e| panic!("seeding failed: {e}"),
@@ -176,7 +123,6 @@ fn page(seeded: Seeded) -> View {
     let actions = provide_file_actions();
     let backend = backend();
     let novel = seeded.novel;
-    let target = seeded.target;
     let completions = signal(0_u32);
     let catalog = signal(String::from("loading"));
     let refresh = move || {
@@ -209,7 +155,7 @@ fn page(seeded: Seeded) -> View {
     };
     refresh();
     let import = ImportController::new(ImportProps {
-        category_id: Rc::new(move || Some(target)),
+        category_id: Rc::new(move || Some(novel)),
         storage_ready: Rc::new(|| true),
         actions,
         on_import_complete: Rc::new(move || {
@@ -231,17 +177,12 @@ fn page(seeded: Seeded) -> View {
 }
 
 fn start(with_dune: bool) -> (Headless, tempfile::TempDir) {
-    start_with(with_dune, false)
-}
-
-fn start_with(with_dune: bool, galgame: bool) -> (Headless, tempfile::TempDir) {
     let dir = tempfile::tempdir().unwrap();
     let directory: SharedString = dir.path().to_str().unwrap().to_owned().into();
     // A macOS window, as drops need a desktop.
     let root = windowed_root_with::<Harness>(move || HarnessProps {
         directory: directory.clone().into(),
         with_dune: with_dune.into(),
-        galgame: galgame.into(),
     })
     .tokens(nsh_base::tokens_of(Some(include_str!("../resources/theme.json"))).unwrap());
     let environment = Environment {
@@ -528,26 +469,5 @@ fn picked_folders_are_scanned_and_empty_ones_alert() -> Result<(), String> {
     wait_shows(&mut app, "Import 2")?;
     app.press("text:Import 2")?;
     wait_shows(&mut app, "completed: 1")?;
-    Ok(())
-}
-
-#[test]
-fn the_vndb_panel_follows_the_galgame_schemas_vndb_step() -> Result<(), String> {
-    // The galgame schema's vndb step is off, so its review shows no VNDB
-    // panel (with the step on it would search VNDB over the network).
-    let (mut app, dir) = start_with(false, true);
-    app.wait_for_within("text:catalog: []", Duration::from_secs(30))?;
-    pick_files(
-        &mut app,
-        vec![source(&dir.path().join("s"), "Sakura Days.7z")],
-    )?;
-    app.wait_for("text:- 1 file")?;
-    wait_shows(&mut app, "Import 1")?;
-    app.press("text:Sakura Days.7z")?;
-    // Expanded: the metadata form of the galgame schema, without the panel.
-    app.wait_for("label:Display Name")?;
-    wait_shows(&mut app, "Visual Novels")?;
-    assert!(!app.shows("VNDB match"));
-    assert!(!app.screen().matches("label:Search VNDB by title…")?);
     Ok(())
 }

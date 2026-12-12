@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::RwLock;
 
-use crate::pipeline::{self, FileContext, NodeError, Phase2Node, PipelineEnv, PipelineSettings};
+use crate::pipeline::{FileContext, NodeError, Phase2Node, PipelineEnv, PipelineSettings};
 use crate::services::import_worker::ImportJob;
 
 // Re-export the pipeline types that appear in FilePreparedImport's serde
@@ -205,8 +205,6 @@ pub(crate) async fn process_import_path(
     category_id: Option<i64>,
     generation: u64,
 ) -> Result<(), String> {
-    use crate::pipeline::nodes::{FileKind, kind_for_path};
-
     let emit_error = |reason: &str| {
         eprintln!("import: {} for {}", reason, path.to_string_lossy());
         let _ = app.emit(
@@ -227,76 +225,52 @@ pub(crate) async fn process_import_path(
         );
     };
 
-    // Category-first routing: when the import UI passed a target category, the
-    // category's schema picks the pipeline and `kind_for_path` is demoted to a
-    // validator (so "Novel category + dropped .zip" surfaces as an error
-    // instead of silently running the comic pipeline). When no category was
-    // supplied (legacy callers), fall back to extension-based routing.
-    //
-    // The schema context (slug / template / enabled steps) is resolved
-    // BEFORE the env is built — LLM nodes read it for prompt routing
-    // (custom slug with template fallback) and step gating.
+    // Category-first routing: when the import UI passed a target category,
+    // the category picks the pipeline and only validates that the input fits
+    // it (so "Novel category + dropped .zip" surfaces as an error instead of
+    // silently running the comic pipeline). Without one, the path's own
+    // category is the target.
     let pool = app.pool.clone();
-
-    let (kind, schema_slug, schema_template) = if let Some(cat_id) = category_id {
-        let row: Option<(String,)> =
-            sqlx::query_as("SELECT schema_slug FROM categories WHERE id = ?")
-                .bind(cat_id)
-                .fetch_optional(&pool)
-                .await
-                .map_err(|e| format!("Failed to load category schema: {e}"))?;
-        let Some((slug,)) = row else {
-            emit_error("target category not found");
-            return Ok(());
-        };
-        let template = crate::commands::schemas::pipeline_template_for(&pool, &slug).await?;
-        let want = FileKind::for_template(&template);
-        // Validate the input *fits* the chosen category's schema. A mismatch
-        // (e.g. a .txt dropped into a comic category) is a user error, not a
-        // silent reroute. `accepts_path` (not `kind_for_path` equality)
-        // resolves the comic/galgame `.zip`+folder overlap — the category
-        // already fixed the kind.
-        if !want.accepts_path(&path) {
-            emit_error("input does not match the selected category's schema");
-            return Ok(());
+    let (category_id, category) = match category_id {
+        Some(cat_id) => {
+            let row: Option<(String,)> =
+                sqlx::query_as("SELECT schema_slug FROM categories WHERE id = ?")
+                    .bind(cat_id)
+                    .fetch_optional(&pool)
+                    .await
+                    .map_err(|e| format!("Failed to load category: {e}"))?;
+            let Some((slug,)) = row else {
+                emit_error("target category not found");
+                return Ok(());
+            };
+            let category = crate::category::for_slug(&slug);
+            if !category.accepts(&path) {
+                emit_error("input does not match the selected category's schema");
+                return Ok(());
+            }
+            (cat_id, category)
         }
-        (want, slug, template)
-    } else {
-        // Legacy path: route purely by extension.
-        let Some(detected) = kind_for_path(&path) else {
-            emit_error("unsupported file type");
-            return Ok(());
-        };
-        let slug = match detected {
-            FileKind::Novel => crate::schema::NOVEL,
-            FileKind::Comic => crate::schema::COMIC,
-            FileKind::Galgame => crate::schema::GALGAME,
-        };
-        (detected, slug.to_string(), slug.to_string())
+        None => {
+            let Some(category) = crate::category::for_path(&path) else {
+                emit_error("unsupported file type");
+                return Ok(());
+            };
+            let row: Option<(i64,)> =
+                sqlx::query_as("SELECT id FROM categories WHERE schema_slug = ?")
+                    .bind(category.slug)
+                    .fetch_optional(&pool)
+                    .await
+                    .map_err(|e| format!("Failed to load category: {e}"))?;
+            let Some((cat_id,)) = row else {
+                emit_error("target category not found");
+                return Ok(());
+            };
+            (cat_id, category)
+        }
     };
 
-    let enabled_steps = crate::commands::schemas::enabled_steps_for(&pool, &schema_slug).await?;
-    let env = build_pipeline_env(
-        app,
-        generation,
-        category_id,
-        schema_slug,
-        schema_template,
-        enabled_steps,
-    )
-    .await?;
-
-    let pipeline = match kind {
-        FileKind::Novel => pipeline::nodes::novel_pipeline()
-            .add_phase2(EmitPreparedNode)
-            .build(),
-        FileKind::Comic => pipeline::nodes::comic_pipeline()
-            .add_phase2(EmitPreparedNode)
-            .build(),
-        FileKind::Galgame => pipeline::nodes::galgame_pipeline()
-            .add_phase2(EmitPreparedNode)
-            .build(),
-    };
+    let env = build_pipeline_env(app, generation, Some(category_id), category).await?;
+    let pipeline = category.pipeline().add_phase2(EmitPreparedNode).build();
 
     let mut candidates_map: HashMap<PathBuf, Vec<String>> = HashMap::new();
     candidates_map.insert(path.clone(), parent_authors);
@@ -312,22 +286,13 @@ pub(crate) async fn build_pipeline_env(
     app: &crate::Services,
     generation: u64,
     requested_category_id: Option<i64>,
-    schema_slug: String,
-    schema_template: String,
-    enabled_steps: std::collections::HashSet<String>,
+    category: &'static crate::category::Spec,
 ) -> Result<Arc<PipelineEnv>, String> {
-    use super::{Author, Category, FileEntry, Tag};
+    use super::{Author, FileEntry, Tag};
 
     let cancel = Arc::clone(&app.cancel);
 
     let pool = app.pool.clone();
-
-    let categories: Vec<Category> = sqlx::query_as(
-        "SELECT id, name, description, icon, is_default, folder_name, schema_slug, view_config, created_at FROM categories",
-    )
-    .fetch_all(&pool)
-    .await
-    .map_err(|e| format!("Failed to load categories: {e}"))?;
 
     let authors: Vec<Author> = sqlx::query_as("SELECT id, name, created_at FROM authors")
         .fetch_all(&pool)
@@ -344,10 +309,6 @@ pub(crate) async fn build_pipeline_env(
         .await
         .map_err(|e| format!("Failed to load existing files: {e}"))?;
 
-    let category_map: HashMap<String, i64> = categories
-        .iter()
-        .map(|c| (c.name.to_lowercase(), c.id))
-        .collect();
     // Author lookup keys are NFC-normalized + lowercased so suggestions
     // sourced from APFS file paths (often NFD) collide with the same name
     // sourced from the LLM (typically NFC). Without this, NFD/NFC variants
@@ -359,13 +320,6 @@ pub(crate) async fn build_pipeline_env(
     let tag_map: HashMap<String, i64> =
         tags.iter().map(|t| (t.name.to_lowercase(), t.id)).collect();
 
-    let category_names: Vec<String> = categories
-        .iter()
-        .map(|c| match &c.description {
-            Some(desc) if !desc.is_empty() => format!("{} ({})", c.name, desc),
-            _ => c.name.clone(),
-        })
-        .collect();
     let tag_names: Vec<String> = tags.iter().map(|t| t.name.clone()).collect();
 
     let llm_config = super::llm::load_config(&pool).await?;
@@ -381,16 +335,12 @@ pub(crate) async fn build_pipeline_env(
         app: app.clone(),
         cancel,
         cancel_generation: generation,
-        category_map,
         author_map,
         tag_map,
-        category_names,
         tag_names,
         existing_files,
         requested_category_id,
-        schema_slug,
-        schema_template,
-        enabled_steps,
+        category,
         storage_path: roots.storage_path,
         app_root: roots.app_root,
         settings: PipelineSettings { analyze_content },
@@ -406,14 +356,12 @@ fn derive_parent_authors(
     paths: &[String],
     path_folder_roots: &HashMap<String, String>,
 ) -> HashMap<PathBuf, Vec<String>> {
-    use crate::pipeline::nodes::{FileKind, kind_for_path};
-
     // Group only comics by their picked root. Novels never get parent-dir
     // author hints (they have their own metadata pipeline).
     let mut comics_per_root: HashMap<String, Vec<PathBuf>> = HashMap::new();
     for raw in paths {
         let path = PathBuf::from(raw);
-        if !matches!(kind_for_path(&path), Some(FileKind::Comic)) {
+        if crate::category::for_path(&path) != Some(&crate::category::COMIC) {
             continue;
         }
         if let Some(root) = path_folder_roots.get(raw) {
@@ -460,7 +408,11 @@ fn derive_parent_authors(
 /// Build the event payload from the per-file context. The cover bytes are
 /// removed from `ctx` and stashed in `PreparedCoverCache`; the event itself
 /// only carries the mime type as the "has a staged cover" signal.
-fn drain_into_prepared(ctx: &mut FileContext, cache: &PreparedCoverCache) -> FilePreparedImport {
+fn drain_into_prepared(
+    ctx: &mut FileContext,
+    category_id: Option<i64>,
+    cache: &PreparedCoverCache,
+) -> FilePreparedImport {
     let path = ctx.file_path.to_string_lossy().to_string();
     let cover_mime_type = match ctx.cover.take() {
         Some(c) => {
@@ -479,7 +431,7 @@ fn drain_into_prepared(ctx: &mut FileContext, cache: &PreparedCoverCache) -> Fil
         path,
         file_name: ctx.file_name.clone(),
         display_name,
-        category_id: ctx.category_id,
+        category_id,
         tag_ids: ctx.tag_ids.clone(),
         author_ids: ctx.author_ids.clone(),
         metadata: ctx.extracted_metadata.clone(),
@@ -506,7 +458,7 @@ impl Phase2Node for EmitPreparedNode {
 
     async fn run(&self, ctx: &mut FileContext, env: &PipelineEnv) -> Result<(), NodeError> {
         let cache = &env.app.covers;
-        let prepared = drain_into_prepared(ctx, cache);
+        let prepared = drain_into_prepared(ctx, env.requested_category_id, cache);
         let _ = env.app.emit("file-prepared", &prepared);
         Ok(())
     }

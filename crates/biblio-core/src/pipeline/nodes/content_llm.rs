@@ -4,7 +4,7 @@ use super::content_sample::is_novel_file;
 use crate::pipeline::runner::emit_progress;
 use crate::pipeline::{FileContext, NodeError, Phase2Node, PipelineEnv};
 
-/// LLM Call 2: classify the novel via content samples (category / tags).
+/// LLM Call 2: tag the novel from content samples.
 /// Runs only when the filename LLM applies *and* the user has opted in
 /// via `settings.analyze_content` *and* a content sample is available.
 /// The request timeout lives inside `extract_content_metadata`.
@@ -21,11 +21,6 @@ impl Phase2Node for ContentLlmNode {
             return false;
         }
         if !env.llm_config.analyze_content {
-            return false;
-        }
-        // The schema editor's step toggle: a schema without the
-        // `content` step skips content analysis entirely.
-        if !env.enabled_steps.contains("content") {
             return false;
         }
         if ctx.content_sample.is_none() {
@@ -52,10 +47,8 @@ impl Phase2Node for ContentLlmNode {
             &env.pool,
             &sample,
             ctx.display_name.as_deref(),
-            &env.category_names,
             &env.tag_names,
-            &env.schema_slug,
-            &env.schema_template,
+            env.category.slug,
         )
         .await
         .map_err(|e| {
@@ -63,12 +56,6 @@ impl Phase2Node for ContentLlmNode {
             NodeError(e)
         })?;
 
-        if let Some(cat) = meta.category {
-            // LLM output sometimes includes the parenthesized hint we passed
-            // in alongside the category name; strip it before lookup.
-            let cat_clean = cat.split('(').next().unwrap_or(&cat).trim().to_lowercase();
-            ctx.category_id = env.category_map.get(&cat_clean).copied();
-        }
         for tag in meta.tags {
             if let Some(&id) = env.tag_map.get(&tag.to_lowercase()) {
                 if !ctx.tag_ids.contains(&id) {

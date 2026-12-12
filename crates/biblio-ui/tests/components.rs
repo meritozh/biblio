@@ -7,7 +7,7 @@
 use biblio_core::{
     Library,
     commands::{
-        category::{category_create, category_list},
+        category::{category_for_slug, category_list},
         file::create_replace::file_create,
         settings::settings_set,
         tag::tag_create,
@@ -64,11 +64,7 @@ async fn seed(lib: Library, root: PathBuf) -> Result<Seeded, String> {
         .find(|c| c.schema_slug == "novel")
     {
         Some(c) => c.id,
-        None => {
-            category_create(lib.clone(), "Novels".into(), None, "novel".into(), None)
-                .await?
-                .id
-        }
+        None => category_for_slug(lib.clone(), "novel".into()).await?.id,
     };
     let created = file_create(
         lib,
@@ -111,7 +107,6 @@ fn Harness(props: HarnessProps) -> impl IntoElement {
             let app = AppState::new();
             provide_context(app);
             app.load_categories();
-            app.load_schemas();
             provide_file_store();
             let seeded = signal(None::<Seeded>);
             let root = root.clone();

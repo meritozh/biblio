@@ -27,12 +27,8 @@ impl Phase2Node for DbDuplicateDetectNode {
             return Ok(());
         }
 
-        let existing_match = find_best_duplicate(
-            &title_key,
-            env.requested_category_id,
-            ctx.category_id,
-            &env.existing_files,
-        );
+        let existing_match =
+            find_best_duplicate(&title_key, env.requested_category_id, &env.existing_files);
 
         let Some(existing) = existing_match else {
             return Ok(());
@@ -126,13 +122,9 @@ fn canonical_title(name: &str) -> String {
 /// best representation of the current serialized copy.
 fn find_best_duplicate<'a>(
     title_key: &str,
-    requested_category_id: Option<i64>,
-    extracted_category_id: Option<i64>,
+    category_id: Option<i64>,
     existing_files: &'a [FileEntry],
 ) -> Option<&'a FileEntry> {
-    // The category the user selected to start the import is authoritative.
-    // Content analysis supplies a fallback only for legacy/no-target callers.
-    let category_id = requested_category_id.or(extracted_category_id);
     existing_files
         .iter()
         .filter(|file| {
@@ -229,7 +221,7 @@ mod tests {
         let key = canonical_title("错位愈合");
         let forward_candidates = [prefix, exact];
 
-        let forward = find_best_duplicate(&key, Some(1), None, &forward_candidates)
+        let forward = find_best_duplicate(&key, Some(1), &forward_candidates)
             .expect("exact title should match");
         assert_eq!(forward.id, 2);
 
@@ -237,7 +229,7 @@ mod tests {
             file(2, "错位愈合", Some(1), "2026-01-02 00:00:00"),
             file(1, "错位", Some(1), "2026-01-01 00:00:00"),
         ];
-        let reverse = find_best_duplicate(&key, Some(1), None, &reverse_candidates)
+        let reverse = find_best_duplicate(&key, Some(1), &reverse_candidates)
             .expect("candidate order must not change the match");
         assert_eq!(reverse.id, 2);
     }
@@ -246,26 +238,14 @@ mod tests {
     fn distinct_full_prefix_titles_are_not_duplicates() {
         let files = [file(1, "三体 完结", Some(1), "2026-01-01 00:00:00")];
 
-        assert!(find_best_duplicate(&canonical_title("三体"), Some(1), None, &files).is_none());
+        assert!(find_best_duplicate(&canonical_title("三体"), Some(1), &files).is_none());
     }
 
     #[test]
     fn exact_title_in_another_known_category_is_not_a_duplicate() {
         let files = [file(1, "三体", Some(2), "2026-01-01 00:00:00")];
 
-        assert!(find_best_duplicate(&canonical_title("三体"), Some(1), None, &files).is_none());
-    }
-
-    #[test]
-    fn requested_category_overrides_an_extracted_category() {
-        let files = [
-            file(1, "三体", Some(1), "2026-01-01 00:00:00"),
-            file(2, "三体", Some(2), "2026-02-01 00:00:00"),
-        ];
-
-        let matched = find_best_duplicate(&canonical_title("三体"), Some(1), Some(2), &files)
-            .expect("the user-selected category should remain authoritative");
-        assert_eq!(matched.id, 1);
+        assert!(find_best_duplicate(&canonical_title("三体"), Some(1), &files).is_none());
     }
 
     #[test]
@@ -275,7 +255,7 @@ mod tests {
             file(2, "三体", None, "2026-02-01 00:00:00"),
         ];
 
-        let matched = find_best_duplicate(&canonical_title("三体"), Some(1), None, &files)
+        let matched = find_best_duplicate(&canonical_title("三体"), Some(1), &files)
             .expect("an exact-category title should match before a legacy fallback");
         assert_eq!(matched.id, 1);
     }
@@ -286,7 +266,7 @@ mod tests {
         existing.progress = Some("1-80章".to_string());
         let files = [existing];
 
-        let matched = find_best_duplicate(&canonical_title("三体"), Some(1), None, &files)
+        let matched = find_best_duplicate(&canonical_title("三体"), Some(1), &files)
             .expect("a newer serialization with the same title should match");
         assert_eq!(matched.progress.as_deref(), Some("1-80章"));
     }
@@ -299,7 +279,7 @@ mod tests {
             file(9, "三体", Some(1), "2026-02-01 00:00:00"),
         ];
 
-        let matched = find_best_duplicate(&canonical_title("三体"), Some(1), None, &files)
+        let matched = find_best_duplicate(&canonical_title("三体"), Some(1), &files)
             .expect("an exact title should match");
         assert_eq!(matched.id, 9);
     }

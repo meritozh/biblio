@@ -8,9 +8,6 @@ pub mod metadata;
 pub mod processing;
 pub mod prompts;
 pub mod remote;
-pub mod schema_admin;
-pub mod schema_transfer;
-pub mod schemas;
 pub mod settings;
 pub mod tag;
 pub mod text_open;
@@ -30,16 +27,13 @@ pub struct Category {
     pub icon: Option<String>,
     pub is_default: bool,
     pub folder_name: Option<String>,
-    /// Drives form sections, card layout, and prompt resolution. Values
-    /// are rows in the `schemas` table (see `commands::schemas`); the
-    /// frontend resolves them via the `schema_list` command.
+    /// The slug of the `crate::category::Spec` the row stands for, which
+    /// drives form sections, card layout, and prompt resolution. Unique.
     pub schema_slug: String,
-    /// User-tuned view defaults: which view mode the file list opens in,
-    /// the default sort, the default filter conditions, the default
-    /// storage destination. Opaque JSON so the schema doesn't need a new
-    /// column every time the UI grows a new tunable — the frontend owns
-    /// the shape (`CategoryViewConfig`). `None` means "use the schema
-    /// defaults from the frontend REGISTRY".
+    /// The view the category opens in: view mode, sort and filter
+    /// conditions. Opaque JSON so the column needn't change every time the
+    /// UI grows a new tunable — the frontend owns the shape
+    /// (`CategoryViewConfig`). `None` means the UI's defaults.
     pub view_config: Option<String>,
     pub created_at: String,
 }

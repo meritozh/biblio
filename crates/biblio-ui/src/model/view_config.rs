@@ -1,6 +1,6 @@
 //! `src/lib/categoryViewConfig.ts`: the per-category view defaults stored
 //! as `categories.view_config` JSON, plus the sort and view-mode option
-//! lists the file list header and the categories page show.
+//! lists the file list header shows.
 //!
 //! Every field of the blob is optional. A reader ignores what it does not
 //! understand instead of failing the row.
@@ -27,10 +27,6 @@ pub struct CategoryViewConfig {
     pub sort: Option<ViewSort>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub conditions: Option<Vec<Condition>>,
-    /// The "Open with" override `cache_open` resolves: a macOS app name or
-    /// bundle id, a Windows `.exe` path, or a Linux command.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub open_app: Option<String>,
 }
 
 /// `ResolvedViewConfig`: every field filled in.
@@ -73,10 +69,6 @@ pub fn parse_view_config(raw: Option<&str>) -> CategoryViewConfig {
             .get("conditions")
             .filter(|v| v.is_array())
             .map(parse_conditions),
-        open_app: map
-            .get("open_app")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
     }
 }
 
@@ -90,12 +82,6 @@ pub fn serialize_view_config(config: &CategoryViewConfig) -> Option<String> {
             .clone()
             .filter(|s| s.by != SortKey::Name || s.desc),
         conditions: config.conditions.clone().filter(|c| !c.is_empty()),
-        open_app: config
-            .open_app
-            .as_deref()
-            .map(str::trim)
-            .filter(|a| !a.is_empty())
-            .map(str::to_owned),
     };
     if trimmed == CategoryViewConfig::default() {
         return None;
@@ -147,52 +133,6 @@ pub const VIEW_MODE_OPTIONS: [(ViewMode, &str); 3] = [
     (ViewMode::Author, "By author"),
     (ViewMode::NamePrefix, "By series"),
 ];
-
-/// `SORT_OPTIONS` of `routes/categories.tsx`: `(value, label)`.
-pub const CATEGORY_SORT_OPTIONS: [(SortKey, &str); 3] = [
-    (SortKey::Name, "Name"),
-    (SortKey::Created, "Date added"),
-    (SortKey::Updated, "Date updated"),
-];
-
-/// `VIEW_MODE_OPTIONS` of `routes/categories.tsx`: `(value, label)`.
-pub const CATEGORY_VIEW_MODE_OPTIONS: [(ViewMode, &str); 3] = [
-    (ViewMode::Flat, "All files"),
-    (ViewMode::Author, "By author"),
-    (ViewMode::NamePrefix, "By series"),
-];
-
-/// `summarizeViewConfig` (`routes/categories.tsx`): the View defaults
-/// column, e.g. `By author · Name ↑ · 2 filters`, or `—`.
-pub fn summarize_view_config(category: &Category) -> String {
-    let cfg = parse_view_config(category.view_config.as_deref());
-    let mut parts = Vec::new();
-    if let Some(mode) = cfg.view_mode.filter(|m| *m != ViewMode::Flat) {
-        let label = CATEGORY_VIEW_MODE_OPTIONS
-            .iter()
-            .find(|(v, _)| *v == mode)
-            .map(|(_, l)| (*l).to_owned())
-            .unwrap_or_else(|| mode.as_str().to_owned());
-        parts.push(label);
-    }
-    if let Some(sort) = &cfg.sort {
-        let label = CATEGORY_SORT_OPTIONS
-            .iter()
-            .find(|(v, _)| *v == sort.by)
-            .map(|(_, l)| (*l).to_owned())
-            .unwrap_or_else(|| sort.by.as_string());
-        parts.push(format!("{label}{}", if sort.desc { " ↓" } else { " ↑" }));
-    }
-    if let Some(conditions) = cfg.conditions.as_ref().filter(|c| !c.is_empty()) {
-        let n = conditions.len();
-        parts.push(format!("{n} filter{}", if n == 1 { "" } else { "s" }));
-    }
-    if parts.is_empty() {
-        "—".into()
-    } else {
-        parts.join(" · ")
-    }
-}
 
 #[cfg(test)]
 mod tests {
@@ -260,7 +200,6 @@ mod tests {
                 desc: false,
             }),
             conditions: Some(vec![]),
-            open_app: Some("  ".into()),
         };
         assert_eq!(serialize_view_config(&all_default), None);
 
@@ -271,30 +210,13 @@ mod tests {
                 desc: false,
             }),
             conditions: Some(vec![Condition::bare("c1", Field::LocalCache, Op::Empty)]),
-            open_app: Some(" iA Writer ".into()),
         };
         let json = serialize_view_config(&config).unwrap();
         assert_eq!(
             json,
-            r#"{"view_mode":"name_prefix","sort":{"by":"updated","desc":false},"conditions":[{"id":"c1","field":"local_cache","op":"empty"}],"open_app":"iA Writer"}"#
+            r#"{"view_mode":"name_prefix","sort":{"by":"updated","desc":false},"conditions":[{"id":"c1","field":"local_cache","op":"empty"}]}"#
         );
         let back = parse_view_config(Some(&json));
-        assert_eq!(back.open_app.as_deref(), Some("iA Writer"));
         assert_eq!(back.conditions.unwrap()[0].id, "c1");
-    }
-
-    #[test]
-    fn summarizes_the_view_defaults_column() {
-        assert_eq!(summarize_view_config(&category(None)), "—");
-        let c = category(Some(
-            r#"{"view_mode":"name_prefix","sort":{"by":"created","desc":true},
-               "conditions":[{"id":"a","field":"local_cache","op":"empty"}]}"#,
-        ));
-        assert_eq!(
-            summarize_view_config(&c),
-            "By series · Date added ↓ · 1 filter"
-        );
-        let c = category(Some(r#"{"sort":{"by":"field:mood","desc":false}}"#));
-        assert_eq!(summarize_view_config(&c), "field:mood ↑");
     }
 }

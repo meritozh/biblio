@@ -15,17 +15,13 @@ fn opens_the_library_with_its_sidebar() -> Result<(), String> {
     let dir = tempfile::tempdir().unwrap();
     let mut app = start(dir.path());
     app.wait_for_within("text:Library", Duration::from_secs(20))?;
-    for link in [
-        "Categories",
-        "Schemas",
-        "Tags",
-        "Authors",
-        "Cleanup",
-        "Prompts",
-    ] {
+    for link in ["Novel", "Comic", "Galgame", "Tags", "Authors", "Cleanup", "Prompts"] {
+        app.wait_for(&format!("role:button[{link}]"))?;
+    }
+    for gone in ["Categories", "Schemas"] {
         assert!(
-            app.screen().matches(&format!("role:button[{link}]"))?,
-            "{link}"
+            !app.screen().matches(&format!("role:button[{gone}]"))?,
+            "{gone}"
         );
     }
     Ok(())

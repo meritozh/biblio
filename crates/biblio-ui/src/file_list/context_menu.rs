@@ -73,9 +73,8 @@ pub(crate) fn file_context_menu_with_style(
     let can_open = computed(move || {
         has_local_copy.get()
             || file.with(|f| {
-                f.as_ref().is_some_and(|f| {
-                    named_txt(f) || named_manga(f, app_state)
-                })
+                f.as_ref()
+                    .is_some_and(|f| named_txt(f) || named_manga(f, app_state))
             })
     });
     let is_favorite = computed(flag(|f| f.is_favorite));
@@ -314,10 +313,7 @@ fn named_manga(f: &FileEntry, app_state: Option<crate::store::AppState>) -> bool
         let Some(cat) = cats.iter().find(|c| c.id == cat_id) else {
             return false;
         };
-        state.schemas.with(|schemas| {
-            crate::model::category_schema::schema_def_by_slug(schemas, Some(&cat.schema_slug))
-                .map(|def| def.schema.pipeline_template.eq_ignore_ascii_case("comic"))
-                .unwrap_or_else(|| cat.schema_slug.eq_ignore_ascii_case("comic"))
-        })
+        biblio_core::category::for_slug(&cat.schema_slug).reader
+            == biblio_core::category::Reader::Manga
     })
 }

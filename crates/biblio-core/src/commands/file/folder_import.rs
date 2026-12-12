@@ -64,13 +64,17 @@ fn folder_walk(dir: &std::path::Path, out: &mut Vec<String>) -> std::io::Result<
 /// sorted so repeated scans produce stable ordering. If the root itself
 /// is an image leaf, the root path is the only entry returned.
 ///
-/// `schema` decides folder semantics. Galgame treats the picked folder as
-/// ONE unit (a game is an opaque tree of executables/scripts/assets, not a
-/// collapsible set of leaves) — it returns `[root]` and never walks or
-/// image-leaf-tests, so `file_create` zips the whole directory on commit.
-/// Comic/novel keep the image-leaf collapse + recursive walk.
-fn scan_folder_root(root: &std::path::Path, schema: &str) -> std::io::Result<Vec<String>> {
-    if schema == crate::schema::GALGAME {
+/// The category decides folder semantics. `Folders::Whole` (galgame)
+/// treats the picked folder as ONE unit (a game is an opaque tree of
+/// executables/scripts/assets, not a collapsible set of leaves) — it
+/// returns `[root]` and never walks or image-leaf-tests, so `file_create`
+/// zips the whole directory on commit. The others keep the image-leaf
+/// collapse + recursive walk.
+fn scan_folder_root(
+    root: &std::path::Path,
+    category: &crate::category::Spec,
+) -> std::io::Result<Vec<String>> {
+    if category.folders == crate::category::Folders::Whole {
         // The picked folder is the game. Don't descend — there's no
         // filesystem signal that would make walking it correct, and the
         // commit step archives the whole tree.
@@ -114,11 +118,8 @@ pub async fn list_files_in_folder(
     if !root.is_dir() {
         return Err("NOT_A_DIRECTORY".to_string());
     }
-    let schema = schema_slug
-        .as_deref()
-        .unwrap_or(crate::schema::NOVEL)
-        .to_ascii_lowercase();
-    scan_folder_root(root, &schema).map_err(|e| format!("Failed to scan folder: {e}"))
+    let category = crate::category::for_slug(schema_slug.as_deref().unwrap_or_default());
+    scan_folder_root(root, category).map_err(|e| format!("Failed to scan folder: {e}"))
 }
 
 #[derive(Clone, PartialEq, Serialize)]
@@ -149,10 +150,7 @@ pub async fn expand_drop_paths(
     let mut files = Vec::new();
     let mut path_folder_roots = std::collections::HashMap::new();
     let mut empty_folders = Vec::new();
-    let schema = schema_slug
-        .as_deref()
-        .unwrap_or(crate::schema::NOVEL)
-        .to_ascii_lowercase();
+    let category = crate::category::for_slug(schema_slug.as_deref().unwrap_or_default());
 
     for raw in paths {
         let p = std::path::Path::new(&raw);
@@ -162,7 +160,7 @@ pub async fn expand_drop_paths(
         if p.is_file() {
             files.push(raw);
         } else if p.is_dir() {
-            let scanned = scan_folder_root(p, &schema)
+            let scanned = scan_folder_root(p, category)
                 .map_err(|e| format!("Failed to scan folder {raw}: {e}"))?;
             if scanned.is_empty() {
                 empty_folders.push(raw);

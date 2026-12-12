@@ -16,11 +16,7 @@ impl Phase2Node for LlmCoverCandidatesNode {
     }
 
     fn applies(&self, ctx: &FileContext, env: &PipelineEnv) -> bool {
-        // `cover_pick` is the schema-editor toggle for the whole LLM
-        // cover chain (this node + the vision check downstream).
-        env.llm_config.enabled
-            && env.enabled_steps.contains("cover_pick")
-            && !ctx.archive_entries.is_empty()
+        env.llm_config.enabled && !ctx.archive_entries.is_empty()
     }
 
     async fn run(&self, ctx: &mut FileContext, env: &PipelineEnv) -> Result<(), NodeError> {
@@ -42,8 +38,7 @@ impl Phase2Node for LlmCoverCandidatesNode {
             &env.llm_config,
             &env.pool,
             &names,
-            &env.schema_slug,
-            &env.schema_template,
+            env.category.slug,
         )
         .await
         {

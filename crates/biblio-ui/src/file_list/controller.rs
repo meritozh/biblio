@@ -13,7 +13,6 @@ use crate::{
     store::{AppState, app},
     transfers::{Transfers, transfers},
 };
-use biblio_core::commands::schemas::SchemaDefinition;
 use nsh_core::prelude::*;
 use std::{cmp::Ordering, collections::HashMap};
 
@@ -55,14 +54,11 @@ pub fn visible_entries_from_inputs(
     sort_by: &SortKey,
     sort_desc: bool,
     by_id: &HashMap<i64, FileEntry>,
-    schemas: &[SchemaDefinition],
 ) -> Visible {
     let importable: Vec<&FileEntry> = ids
         .iter()
         .filter_map(|id| by_id.get(id))
-        .filter(|f| {
-            f.storage_kind.as_deref() == Some("remote") || is_importable(schemas, Some(&f.path))
-        })
+        .filter(|f| f.storage_kind.as_deref() == Some("remote") || is_importable(Some(&f.path)))
         .collect();
     let mut shown: Vec<&FileEntry> = if apply_conditions_client_side {
         importable
@@ -140,19 +136,16 @@ impl Controller {
             let apply_sort = c.read(|p| &p.apply_sort);
             let sort_by = c.sort_by();
             let sort_desc = c.sort_desc();
-            app.schemas.with(|schemas| {
-                files.with_by_id(|by_id| {
-                    visible_entries_from_inputs(
-                        &ids,
-                        apply_conditions,
-                        &conditions,
-                        apply_sort,
-                        &sort_by,
-                        sort_desc,
-                        by_id,
-                        schemas,
-                    )
-                })
+            files.with_by_id(|by_id| {
+                visible_entries_from_inputs(
+                    &ids,
+                    apply_conditions,
+                    &conditions,
+                    apply_sort,
+                    &sort_by,
+                    sort_desc,
+                    by_id,
+                )
             })
         });
         let visible = this.visible;
@@ -424,10 +417,7 @@ impl Controller {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{
-        category_schema::builtin_fallback,
-        filters::{ConditionValue, Field, Op},
-    };
+    use crate::model::filters::{ConditionValue, Field, Op};
 
     fn row(id: i64, name: &str, path: &str, created: &str) -> FileEntry {
         FileEntry {
@@ -457,7 +447,6 @@ mod tests {
             row(3, "charlie", "/l/c.unknown", "2026-01-01"),
             remote,
         ]);
-        let schemas = builtin_fallback();
         let v = visible_entries_from_inputs(
             &[3, 2, 1, 4, 9],
             true,
@@ -466,7 +455,6 @@ mod tests {
             &SortKey::Name,
             false,
             &rows,
-            schemas,
         );
         assert_eq!(
             v,
@@ -483,7 +471,6 @@ mod tests {
             &SortKey::Created,
             true,
             &rows,
-            schemas,
         );
         assert_eq!(v.ids, vec![4, 1, 2]);
         let favorites = Condition {
@@ -498,7 +485,6 @@ mod tests {
             &SortKey::Name,
             false,
             &rows,
-            schemas,
         );
         assert_eq!(
             v,
@@ -516,7 +502,6 @@ mod tests {
             &SortKey::Name,
             false,
             &rows,
-            schemas,
         );
         assert_eq!(v.ids, vec![4, 2, 1]);
     }

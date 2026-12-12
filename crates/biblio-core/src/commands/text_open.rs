@@ -25,7 +25,7 @@ struct CatalogFile {
     original_path: Option<String>,
     remote_container: Option<String>,
     local_cache_path: Option<String>,
-    pipeline_template: Option<String>,
+    schema_slug: Option<String>,
 }
 
 impl CatalogFile {
@@ -49,15 +49,13 @@ impl CatalogFile {
     }
 }
 
-/// Classify by the recorded filename and category schema even when the file is missing or uncached.
+/// Classify by the recorded filename and the category's reader even when the file is missing or uncached.
 pub async fn target(db: &Library, id: i64, entry: Entry) -> Result<OpenTarget, String> {
     let file: CatalogFile = sqlx::query_as(
         "SELECT f.path, COALESCE(f.storage_kind, 'local') AS storage_kind, f.original_path,
-                f.remote_container, f.local_cache_path,
-                COALESCE(s.pipeline_template, c.schema_slug) AS pipeline_template
+                f.remote_container, f.local_cache_path, c.schema_slug
          FROM files f
          LEFT JOIN categories c ON c.id = f.category_id
-         LEFT JOIN schemas s ON s.id = lower(c.schema_slug)
          WHERE f.id = ?",
     )
     .bind(id)
@@ -76,17 +74,13 @@ pub async fn target(db: &Library, id: i64, entry: Entry) -> Result<OpenTarget, S
         return Ok(OpenTarget::Reader(id));
     }
 
-    let is_dedicated_comic = matches!(
-        extension.as_deref(),
-        Some("cbz" | "cbr" | "cb7" | "cbt")
-    );
-    let is_comic_archive = matches!(
-        extension.as_deref(),
-        Some("zip" | "rar" | "7z" | "tar")
-    ) && file
-        .pipeline_template
-        .as_deref()
-        .is_some_and(|t| t.eq_ignore_ascii_case("comic"));
+    let is_dedicated_comic = matches!(extension.as_deref(), Some("cbz" | "cbr" | "cb7" | "cbt"));
+    let is_comic_archive = matches!(extension.as_deref(), Some("zip" | "rar" | "7z" | "tar"))
+        && file
+            .schema_slug
+            .as_deref()
+            .and_then(crate::category::by_slug)
+            .is_some_and(|c| c.reader == crate::category::Reader::Manga);
 
     if is_dedicated_comic || is_comic_archive {
         return Ok(OpenTarget::MangaReader(id));

@@ -1,22 +1,16 @@
-//! The Tags, Authors and Categories pages against a temp profile seeded
-//! through `biblio_core`: create, rename and delete with their dialogs, the
-//! drill-down into a tag's or an author's files, and a category's create
-//! and view defaults.
+//! The Tags and Authors pages against a temp profile seeded through
+//! `biblio_core`: create, rename and delete with their dialogs, and the
+//! drill-down into a tag's or an author's files.
 
 use biblio_core::{
     Library,
     commands::{
         author::{author_assign, author_create, author_list},
-        category::{category_create, category_get},
+        category::category_for_slug,
         file::create_replace::file_create,
         settings::settings_set,
         tag::{tag_assign, tag_create, tag_list},
     },
-};
-use biblio_ui::model::{
-    SortKey, ViewMode,
-    filters::{Field, Op},
-    view_config::parse_view_config,
 };
 use nsh_engine::{EngineConfig, Points, Size};
 use nsh_testing::Headless;
@@ -26,13 +20,12 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// A seeded profile: a storage folder, a comic category "Comics" with the
+/// A seeded profile: a storage folder, the comic category with the
 /// files Alpha and Bravo, tags `sci-fi` (Alpha), `space` (Bravo) and
 /// `unused`, and authors "Jane Doe" (Alpha) and "Nobody".
 struct Seeded {
     profile: tempfile::TempDir,
     _storage: tempfile::TempDir,
-    comics_id: i64,
 }
 
 fn seed() -> Seeded {
@@ -43,7 +36,7 @@ fn seed() -> Seeded {
         .enable_all()
         .build()
         .unwrap();
-    let comics_id = runtime.block_on(async {
+    runtime.block_on(async {
         let lib = Library::open(profile.path().to_owned(), |_, _| {})
             .await
             .unwrap();
@@ -54,7 +47,7 @@ fn seed() -> Seeded {
         )
         .await
         .unwrap();
-        let category = category_create(lib.clone(), "Comics".into(), None, "comic".into(), None)
+        let category = category_for_slug(lib.clone(), "comic".into())
             .await
             .unwrap();
         let mut ids = Vec::new();
@@ -93,14 +86,12 @@ fn seed() -> Seeded {
         author_assign(lib.clone(), ids[0], vec![jane])
             .await
             .unwrap();
-        category.id
     });
     // Dropping the runtime stops the workers and frees the profile lock.
     drop(runtime);
     Seeded {
         profile,
         _storage: storage,
-        comics_id,
     }
 }
 
@@ -289,61 +280,6 @@ fn authors_create_rename_delete_and_drill_down() -> Result<(), String> {
         .map(|a| a.name)
         .collect();
     assert_eq!(names, ["Jane Doe", "Nobody"]);
-    Ok(())
-}
-
-#[test]
-fn categories_create_and_edit_view_defaults() -> Result<(), String> {
-    let seeded = seed();
-    let dir = seeded.profile.path();
-    let mut app = open_page(dir, "Categories")?;
-    app.wait_for_within("label:Edit Comics", Duration::from_secs(10))?;
-    wait_shows(&mut app, "— 1 category")?;
-
-    // Create: the sidebar lists the new category.
-    app.press("role:button[New Category]")?;
-    app.wait_for("role:button[Create]")?;
-    assert!(!app.screen().enabled("role:button[Create]")?);
-    app.type_text("label:Name", "Manga")?;
-    app.type_text("label:Description", "Japanese comics")?;
-    app.press("role:button[Create]")?;
-    app.wait_for_gone("role:button[Create]", Duration::from_secs(5))?;
-    app.wait_for("label:Edit Manga")?;
-    app.wait_for("role:button[Manga]")?;
-    wait_shows(&mut app, "— 2 categories")?;
-    wait_shows(&mut app, "Japanese comics")?;
-
-    // Edit the comic category's view defaults.
-    app.press("label:Edit Comics")?;
-    app.wait_for("text:Edit Category")?;
-    assert_eq!(app.screen().input_text("label:Name")?, Some("Comics"));
-    app.press("label:Default view mode")?;
-    app.press("text:By author")?;
-    app.press("label:Default sort")?;
-    app.press("text:Date added")?;
-    app.press("label:Ascending")?;
-    app.wait_for("label:Descending")?;
-    app.press("role:button[Add condition]")?;
-    app.wait_for("label:Remove condition")?;
-    app.type_text("label:Open with", "Preview")?;
-    app.press("role:button[Save]")?;
-    app.wait_for_gone("text:Edit Category", Duration::from_secs(5))?;
-    wait_shows(&mut app, "By author · Date added ↓ · 1 filter")?;
-    drop(app);
-
-    let comics = with_library(dir, |lib| category_get(lib, seeded.comics_id));
-    let config = parse_view_config(comics.view_config.as_deref());
-    assert_eq!(config.view_mode, Some(ViewMode::Author));
-    let sort = config.sort.expect("a sort override");
-    assert_eq!(sort.by, SortKey::Created);
-    assert!(sort.desc);
-    let conditions = config.conditions.expect("a default filter");
-    assert_eq!(conditions.len(), 1);
-    assert_eq!(
-        (conditions[0].field, conditions[0].op),
-        (Field::Tags, Op::NotEmpty)
-    );
-    assert_eq!(config.open_app.as_deref(), Some("Preview"));
     Ok(())
 }
 

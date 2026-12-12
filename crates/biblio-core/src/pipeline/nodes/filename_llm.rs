@@ -31,9 +31,7 @@ enum FilenameSource {
 /// LLM Call 1: extract display_name / authors / progress from the filename.
 /// The pipeline step is fixed at construction time so the dispatcher
 /// decides which prompt step to use, not the runtime MIME check. The
-/// prompt slug comes from `env.schema_slug` (the category's actual
-/// schema) with `env.schema_template` as fallback, so a custom schema
-/// inherits its template's prompts until the user writes their own.
+/// prompt resolves under the import's category (`env.category`).
 ///
 /// The actual network call is gated by `LLM_REQUEST_TIMEOUT` inside
 /// `extract_filename_metadata`.
@@ -79,11 +77,6 @@ impl Phase2Node for FilenameLlmNode {
         if !env.llm_config.enabled {
             return false;
         }
-        // The schema editor's step toggle: a schema without this
-        // filename step skips LLM name extraction entirely.
-        if !env.enabled_steps.contains(self.step) {
-            return false;
-        }
         let is_dir = ctx.file_path.is_dir();
         match self.source {
             FilenameSource::Text => {
@@ -118,8 +111,7 @@ impl Phase2Node for FilenameLlmNode {
             &env.llm_config,
             &env.pool,
             &ctx.file_name,
-            &env.schema_slug,
-            &env.schema_template,
+            env.category.slug,
             self.step,
         )
         .await

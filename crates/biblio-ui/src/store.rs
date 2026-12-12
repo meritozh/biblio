@@ -1,6 +1,6 @@
 //! App-wide state: v0.10.0's `appStore` (categories, the selected
-//! category, whether Settings is open), `schemaStore`, and the route the
-//! TanStack router held. One store per window, made by the root.
+//! category, whether Settings is open) and the route the TanStack router
+//! held. One store per window, made by the root.
 
 use crate::runtime::{Backend, backend, run_service};
 use biblio_core::{
@@ -8,7 +8,6 @@ use biblio_core::{
     commands::{
         Category,
         category::category_list,
-        schemas::{SchemaDefinition, schema_list},
         settings::{settings_get, settings_set},
     },
 };
@@ -96,8 +95,6 @@ impl<T: Send + 'static> Drop for CoalescingWriter<T> {
 pub enum Route {
     /// `/`: the library of the selected category.
     Library,
-    Categories,
-    Schemas,
     Tags,
     Authors,
     Cleanup,
@@ -114,7 +111,6 @@ pub struct AppState {
     /// Bumped by every sidebar navigation, so following a link to the
     /// current page opens it afresh, as a router link did.
     pub visit: Signal<u64>,
-    pub schemas: Signal<Vec<SchemaDefinition>>,
     /// Whether `categories` has loaded once (the Library's "No categories
     /// yet" waits for it).
     pub categories_loaded: Signal<bool>,
@@ -138,7 +134,6 @@ impl AppState {
             settings_open: signal(false),
             route: signal(Route::Library),
             visit: signal(0),
-            schemas: signal_with(Vec::new(), SignalEquals::Never),
             categories_loaded: signal(false),
             privacy_mode: signal(false),
             privacy_mode_loaded: signal(false),
@@ -213,15 +208,6 @@ impl AppState {
                 });
             },
             |error| log::error!("category_list failed: {error}"),
-        );
-    }
-
-    /// `loadSchemas`.
-    pub fn load_schemas(self) {
-        self.backend.run(
-            schema_list,
-            move |schemas: Vec<SchemaDefinition>| self.schemas.set(schemas),
-            |error| log::error!("schema_list failed: {error}"),
         );
     }
 

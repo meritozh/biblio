@@ -1,8 +1,6 @@
 use serde::{Deserialize, Serialize};
 use sqlx::FromRow;
 
-use crate::commands::schemas::schema_step_exists;
-
 #[derive(PartialEq, Debug, Serialize, Deserialize, FromRow, Clone)]
 pub struct Prompt {
     pub id: i64,
@@ -37,21 +35,11 @@ pub struct PromptCreate {
 
 const PROMPT_SELECT_BY_ID: &str = "SELECT id, name, content, category, mime_group, schema_slug, step, is_default, created_at, updated_at FROM prompts WHERE id = ?";
 
-/// Steps that consume an LLM prompt. Non-LLM steps (e.g. `vndb`, a
-/// deterministic API lookup toggleable in the schema editor) must not
-/// accept prompts — a stored one would silently never run.
-const PROMPTABLE_STEPS: &[&str] = &["filename", "content", "cover_pick", "filename_folder"];
-
-/// Validate that a (schema_slug, step) pair exists as an enabled
-/// pipeline step in the DB (seeded pairs: `(novel, filename)`,
-/// `(novel, content)`, `(comic, filename)`, `(comic, cover_pick)`,
-/// `(comic, filename_folder)`, `(galgame, filename)`).
-/// `filename_folder` exists because the comic pipeline picks between
-/// archive and image-folder ingestion at runtime, and the two need
-/// different filename-extraction rules (folder names already encode the
-/// author, archive names don't).
-async fn validate_slug_step(pool: &sqlx::SqlitePool, slug: &str, step: &str) -> Result<(), String> {
-    if PROMPTABLE_STEPS.contains(&step) && schema_step_exists(pool, slug, step).await? {
+/// Validate that `step` is a prompt step of the category `slug`
+/// (`crate::category`). Non-LLM steps (e.g. `vndb`, a deterministic API
+/// lookup) take no prompt — a stored one would silently never run.
+fn validate_slug_step(slug: &str, step: &str) -> Result<(), String> {
+    if crate::category::by_slug(slug).is_some_and(|c| c.prompt_steps().any(|s| s.key == step)) {
         Ok(())
     } else {
         Err("INVALID_PROMPT_SCHEMA_STEP".to_string())
@@ -140,7 +128,7 @@ pub async fn prompt_list(
 pub async fn prompt_create(app: crate::Library, payload: PromptCreate) -> Result<Prompt, String> {
     let pool = app.pool.clone();
 
-    validate_slug_step(&pool, &payload.schema_slug, &payload.step).await?;
+    validate_slug_step(&payload.schema_slug, &payload.step)?;
     let slug = payload.schema_slug.trim().to_ascii_lowercase();
     let legacy_group = legacy_mime_group(&slug, &payload.step);
     let legacy_category = legacy_category_label(&slug, &payload.step);
@@ -175,7 +163,7 @@ pub async fn prompt_update(
 ) -> Result<Prompt, String> {
     let pool = app.pool.clone();
 
-    validate_slug_step(&pool, &payload.schema_slug, &payload.step).await?;
+    validate_slug_step(&payload.schema_slug, &payload.step)?;
     let slug = payload.schema_slug.trim().to_ascii_lowercase();
     let legacy_group = legacy_mime_group(&slug, &payload.step);
     let legacy_category = legacy_category_label(&slug, &payload.step);
@@ -240,7 +228,7 @@ pub async fn set_default_impl(pool: &sqlx::SqlitePool, id: i64) -> Result<Prompt
     // to flip the active prompt for those — they need to be edited (the
     // update path will populate the column) before they can be activated.
     let slug = slug_opt.ok_or_else(|| "PROMPT_MISSING_SCHEMA_SLUG".to_string())?;
-    validate_slug_step(pool, &slug, &step).await?;
+    validate_slug_step(&slug, &step)?;
 
     sqlx::query(
         "UPDATE prompts SET is_default = 0 WHERE schema_slug = ? AND step = ? AND is_default = 1",
@@ -273,72 +261,35 @@ pub async fn prompt_set_default(app: crate::Library, id: i64) -> Result<Prompt, 
 mod tests {
     use super::*;
 
-    /// In-memory DB with the v6 schema tables + built-in step seeds.
-    async fn seeded_pool() -> sqlx::SqlitePool {
-        let pool = sqlx::SqlitePool::connect(":memory:").await.unwrap();
-        sqlx::query(
-            "CREATE TABLE schema_pipeline_steps (\
-                id INTEGER PRIMARY KEY AUTOINCREMENT,\
-                schema_id TEXT NOT NULL,\
-                step_key TEXT NOT NULL,\
-                label TEXT NOT NULL,\
-                enabled BOOLEAN NOT NULL DEFAULT 1,\
-                order_index INTEGER NOT NULL DEFAULT 0\
-            );\
-            INSERT INTO schema_pipeline_steps (schema_id, step_key, label, enabled, order_index) VALUES \
-                ('novel', 'filename', 'Filename extraction', 1, 0),\
-                ('novel', 'content', 'Content analysis', 1, 1),\
-                ('comic', 'filename', 'Filename extraction', 1, 0),\
-                ('comic', 'cover_pick', 'Cover detection', 1, 1),\
-                ('comic', 'filename_folder', 'Folder filename extraction', 1, 2),\
-                ('galgame', 'filename', 'Filename extraction', 1, 0);",
-        )
-        .execute(&pool)
-        .await
-        .unwrap();
-        pool
+    #[test]
+    fn validate_slug_step_accepts_known_pairs() {
+        for (slug, step) in [
+            ("novel", "filename"),
+            ("novel", "content"),
+            ("comic", "filename"),
+            ("comic", "cover_pick"),
+            ("comic", "filename_folder"),
+            ("galgame", "filename"),
+        ] {
+            assert!(validate_slug_step(slug, step).is_ok(), "{slug}/{step}");
+        }
     }
 
-    #[tokio::test]
-    async fn validate_slug_step_accepts_known_pairs() {
-        let pool = seeded_pool().await;
-        assert!(validate_slug_step(&pool, "novel", "filename").await.is_ok());
-        assert!(validate_slug_step(&pool, "novel", "content").await.is_ok());
-        assert!(validate_slug_step(&pool, "comic", "filename").await.is_ok());
-        assert!(
-            validate_slug_step(&pool, "comic", "cover_pick")
-                .await
-                .is_ok()
-        );
-        assert!(
-            validate_slug_step(&pool, "comic", "filename_folder")
-                .await
-                .is_ok()
-        );
-    }
-
-    #[tokio::test]
-    async fn validate_slug_step_rejects_unknown() {
-        let pool = seeded_pool().await;
-        assert_eq!(
-            validate_slug_step(&pool, "novel", "cover_pick")
-                .await
-                .unwrap_err(),
-            "INVALID_PROMPT_SCHEMA_STEP"
-        );
-        assert_eq!(
-            validate_slug_step(&pool, "manga", "filename")
-                .await
-                .unwrap_err(),
-            "INVALID_PROMPT_SCHEMA_STEP"
-        );
-        // Retired with the category reclassify feature.
-        assert_eq!(
-            validate_slug_step(&pool, "novel", "category_reanalyze")
-                .await
-                .unwrap_err(),
-            "INVALID_PROMPT_SCHEMA_STEP"
-        );
+    #[test]
+    fn validate_slug_step_rejects_unknown() {
+        // Retired with the category reclassify feature; vndb takes no prompt.
+        for (slug, step) in [
+            ("novel", "cover_pick"),
+            ("manga", "filename"),
+            ("novel", "category_reanalyze"),
+            ("galgame", "vndb"),
+        ] {
+            assert_eq!(
+                validate_slug_step(slug, step).unwrap_err(),
+                "INVALID_PROMPT_SCHEMA_STEP",
+                "{slug}/{step}"
+            );
+        }
     }
 
     #[test]

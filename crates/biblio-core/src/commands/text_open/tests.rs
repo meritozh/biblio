@@ -9,14 +9,10 @@ async fn library(profile: &Path) -> Library {
         .execute(&db.pool)
         .await
         .unwrap();
-    sqlx::raw_sql(
-        r#"INSERT INTO schemas (id, name) VALUES ('field-notes', 'Field notes');
-           INSERT INTO categories (id, name, schema_slug, view_config)
-           VALUES (100, 'Expeditions', 'field-notes', '{"open_app":"Field Viewer"}')"#,
-    )
-    .execute(&db.pool)
-    .await
-    .unwrap();
+    sqlx::raw_sql(r#"UPDATE categories SET id = 100 WHERE schema_slug = 'novel'"#)
+        .execute(&db.pool)
+        .await
+        .unwrap();
     db
 }
 
@@ -123,7 +119,7 @@ async fn txt_always_uses_builtin_reader_and_other_formats_keep_category_opener()
     assert_eq!(
         *opener.calls.borrow(),
         [
-            (profile.path().join("map.pdf"), Some("Field Viewer".into())),
+            (profile.path().join("map.pdf"), None),
             (profile.path().join(".cache/3_map.pdf"), None),
         ]
     );
@@ -151,29 +147,25 @@ async fn category_launch_reports_the_opener_error_once() {
     );
     assert_eq!(
         *opener.calls.borrow(),
-        [(profile.path().join("map.pdf"), Some("Field Viewer".into()))]
+        [(profile.path().join("map.pdf"), None)]
     );
 }
 
 #[tokio::test]
-async fn routes_comic_archives_by_extension_and_schema_while_isolating_galgame() {
+async fn routes_comic_archives_by_extension_and_category_while_isolating_galgame() {
     let profile = tempfile::tempdir().unwrap();
     let db = library(profile.path()).await;
     sqlx::raw_sql(
         r#"
-        INSERT INTO schemas (id, name, pipeline_template)
-        VALUES ('doujin', 'Doujinshi', 'comic');
-        INSERT INTO categories (id, name, schema_slug) VALUES
-            (201, 'Comics', 'comic'),
-            (202, 'Doujin', 'doujin'),
-            (203, 'Games', 'galgame');
+        UPDATE categories SET id = 201 WHERE schema_slug = 'comic';
+        UPDATE categories SET id = 203 WHERE schema_slug = 'galgame';
         INSERT INTO files (id, category_id, display_name, path, storage_kind,
                            remote_container, original_path, local_cache_path) VALUES
             (10, 100, 'Book CBZ', 'field/book.CBZ', 'local', NULL, NULL, NULL),
             (11, 203, 'Book CBR', 'games/book.cbr', 'local', NULL, NULL, NULL),
             (12, 201, 'Vol 1', 'comics/vol1.zip', 'local', NULL, NULL, NULL),
             (13, 201, 'Vol 2', 'opaque_rar', 'remote', 'bbx1', 'orig/vol2.RAR', NULL),
-            (14, 202, 'Custom Comic', 'doujin/c.7z', 'local', NULL, NULL, NULL),
+            (14, 201, 'Comic 7z', 'comics/c.7z', 'local', NULL, NULL, NULL),
             (15, 203, 'Galgame Zip', 'games/game.zip', 'local', NULL, NULL, NULL),
             (16, 203, 'Galgame Rar', 'games/game.rar', 'local', NULL, NULL, NULL),
             (17, 100, 'Other Zip', 'field/archive.zip', 'local', NULL, NULL, NULL);

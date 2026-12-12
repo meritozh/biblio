@@ -19,10 +19,9 @@ impl ImportController {
     /// The selected category's schema slug (`selectedCategorySchema.slug`).
     fn schema_slug(self) -> String {
         let id = self.category_id.get_untracked();
-        let schemas = self.app.schemas.get_untracked();
         self.app
             .categories
-            .with_untracked(|c| schema_for_category_id(&schemas, id, c).slug)
+            .with_untracked(|c| schema_for_category_id(id, c).slug)
     }
 
     /// `handlePickFiles`.

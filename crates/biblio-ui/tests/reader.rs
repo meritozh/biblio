@@ -6,7 +6,7 @@ use biblio_core::{
     Library,
     commands::{
         cache::CopyState,
-        category::category_create,
+        category::category_for_slug,
         file::create_replace::{file_create, file_get},
         settings::settings_set,
     },
@@ -61,7 +61,7 @@ impl Books {
             )
             .await
             .unwrap();
-            let category = category_create(db.clone(), "Novels".into(), None, "novel".into(), None)
+            let category = category_for_slug(db.clone(), "novel".into())
                 .await
                 .unwrap()
                 .id;

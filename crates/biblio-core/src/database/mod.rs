@@ -222,10 +222,25 @@ fn get_migrations() -> Vec<Migration> {
                       CHECK (rule_id != 'auto')\
                   );",
         },
+        Migration {
+            version: 13,
+            description: "one category per built-in kind",
+            sql: include_str!("fixed_categories.sql"),
+        },
     ]
 }
 
 pub(crate) async fn open(directory: &std::path::Path) -> Result<sqlx::SqlitePool, String> {
+    let pool = open_through(directory, i64::MAX).await?;
+    crate::category::ensure_rows(&pool).await?;
+    Ok(pool)
+}
+
+/// Opens the library database with the migrations up to `version` applied.
+async fn open_through(
+    directory: &std::path::Path,
+    version: i64,
+) -> Result<sqlx::SqlitePool, String> {
     use sqlx::SqlSafeStr;
     use sqlx::migrate::{Migration as SqlMigration, MigrationType, Migrator};
     use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
@@ -240,6 +255,7 @@ pub(crate) async fn open(directory: &std::path::Path) -> Result<sqlx::SqlitePool
         .map_err(|e| e.to_string())?;
     let migrations = get_migrations()
         .into_iter()
+        .filter(|m| m.version <= version)
         .map(|m| {
             SqlMigration::new(
                 m.version,
@@ -262,7 +278,7 @@ pub(crate) async fn open(directory: &std::path::Path) -> Result<sqlx::SqlitePool
 
 #[cfg(test)]
 mod tests {
-    use super::{get_migrations, open};
+    use super::{get_migrations, open, open_through};
     use sqlx::SqlitePool;
     use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
     use std::path::Path;
@@ -328,7 +344,7 @@ mod tests {
 
     async fn assert_legacy_data(pool: &SqlitePool) {
         let row: (String, String, String, String, bool, String) = sqlx::query_as(
-            "SELECT f.path, f.display_name, f.progress, t.name, f.is_favorite, c.view_config
+            "SELECT f.path, f.display_name, f.progress, t.name, f.is_favorite, c.name
              FROM files f JOIN categories c ON f.category_id=c.id
              JOIN file_tags ft ON f.id=ft.file_id JOIN tags t ON t.id=ft.tag_id WHERE f.id=91",
         )
@@ -343,7 +359,7 @@ mod tests {
                 "完结".into(),
                 "经典".into(),
                 false,
-                r#"{"open_app":"TextEdit"}"#.into()
+                "Old library".into()
             )
         );
         let storage: String =
@@ -376,8 +392,21 @@ mod tests {
         populate_legacy_database(dir.path(), 1).await.close().await;
         for _ in 0..2 {
             let pool = open(dir.path()).await.unwrap();
-            assert_ledger(&pool, 12).await;
+            assert_ledger(&pool, 13).await;
             assert_legacy_data(&pool).await;
+            let categories: Vec<(String, String, Option<String>)> =
+                sqlx::query_as("SELECT schema_slug, name, view_config FROM categories ORDER BY id")
+                    .fetch_all(&pool)
+                    .await
+                    .unwrap();
+            assert_eq!(
+                categories,
+                [
+                    ("novel".into(), "Old library".into(), None),
+                    ("comic".into(), "Comic".into(), None),
+                    ("galgame".into(), "Galgame".into(), None),
+                ]
+            );
             let comic_exts: String =
                 sqlx::query_scalar("SELECT accepted_extensions FROM schemas WHERE id='comic'")
                     .fetch_one(&pool)
@@ -471,7 +500,7 @@ mod tests {
             .unwrap();
         old.close().await;
         let upgraded = open(dir.path()).await.unwrap();
-        assert_ledger(&upgraded, 12).await;
+        assert_ledger(&upgraded, 13).await;
         assert_legacy_data(&upgraded).await;
         upgraded.close().await;
     }
@@ -489,7 +518,7 @@ mod tests {
         db.close().await;
 
         let upgraded = open(dir.path()).await.unwrap();
-        assert_ledger(&upgraded, 12).await;
+        assert_ledger(&upgraded, 13).await;
         let comic_exts: String =
             sqlx::query_scalar("SELECT accepted_extensions FROM schemas WHERE id='comic'")
                 .fetch_one(&upgraded)
@@ -649,8 +678,106 @@ mod tests {
                     .collect()
             })
             .collect();
-        assert_eq!(ours.len(), 12);
+        assert_eq!(ours.len(), 13);
         assert_eq!(&ours[..MAIN.len()], &MAIN[..]);
+    }
+
+    #[tokio::test]
+    async fn migration_v13_folds_categories_into_one_per_kind() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = open_through(dir.path(), 12).await.unwrap();
+        sqlx::raw_sql(
+            r#"
+            INSERT INTO schemas (id, name, accepted_extensions, pipeline_template)
+                VALUES ('manga', 'Manga', '["cbz"]', 'comic');
+            INSERT INTO categories (id, name, schema_slug, folder_name, view_config) VALUES
+                (1, 'Galgame', 'novel', 'books', '{"sort":{"by":"created","desc":true},"open_app":"Reeden"}'),
+                (2, 'Comic', 'Novel', 'more', '{"open_app":"TextEdit"}'),
+                (3, 'Manga', 'manga', 'manga', NULL);
+            INSERT INTO files (id, path, display_name, category_id) VALUES
+                (10, 'books/a.txt', 'A', 1),
+                (11, 'more/b.txt', 'B', 2),
+                (12, 'manga/c.cbz', 'C', 3),
+                (13, 'd.txt', 'D', NULL);
+            INSERT INTO metadata (file_id, key, value, data_type) VALUES (12, 'rating', '5', 'number');
+            INSERT INTO prompts (name, content, is_default, step, schema_slug)
+                VALUES ('Manga names', 'rules', 1, 'filename', 'manga');
+            "#,
+        )
+        .execute(&db)
+        .await
+        .unwrap();
+        db.close().await;
+
+        let db = open(dir.path()).await.unwrap();
+        assert_ledger(&db, 13).await;
+        let categories: Vec<(i64, String, String, Option<String>)> = sqlx::query_as(
+            "SELECT id, name, schema_slug, view_config FROM categories ORDER BY schema_slug",
+        )
+        .fetch_all(&db)
+        .await
+        .unwrap();
+        assert_eq!(categories.len(), 3, "{categories:?}");
+        assert_eq!(
+            categories[0],
+            (3, "Manga".into(), "comic".into(), None),
+            "a custom schema's category folds into its template's kind"
+        );
+        // The seeded galgame category steps around the name a surviving
+        // category holds; a merged category's name is free again.
+        assert_eq!(
+            (categories[1].1.as_str(), categories[1].2.as_str()),
+            ("Galgame (galgame)", "galgame")
+        );
+        assert_eq!(
+            categories[2],
+            (
+                1,
+                "Galgame".into(),
+                "novel".into(),
+                Some(r#"{"sort":{"by":"created","desc":true}}"#.into())
+            )
+        );
+        let files: Vec<(i64, String, Option<i64>)> =
+            sqlx::query_as("SELECT id, path, category_id FROM files ORDER BY id")
+                .fetch_all(&db)
+                .await
+                .unwrap();
+        assert_eq!(
+            files,
+            [
+                (10, "books/a.txt".into(), Some(1)),
+                (11, "more/b.txt".into(), Some(1)),
+                (12, "manga/c.cbz".into(), Some(3)),
+                (13, "d.txt".into(), None),
+            ]
+        );
+        let rating: String =
+            sqlx::query_scalar("SELECT value FROM metadata WHERE file_id = 12 AND key = 'rating'")
+                .fetch_one(&db)
+                .await
+                .unwrap();
+        assert_eq!(rating, "5");
+        let moved: (String, bool) = sqlx::query_as(
+            "SELECT schema_slug, is_default FROM prompts WHERE name = 'Manga names'",
+        )
+        .fetch_one(&db)
+        .await
+        .unwrap();
+        assert_eq!(moved, ("comic".into(), false));
+        let active: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM prompts WHERE schema_slug = 'comic' AND step = 'filename' AND is_default = 1",
+        )
+        .fetch_one(&db)
+        .await
+        .unwrap();
+        assert_eq!(active, 1);
+        let duplicate =
+            sqlx::query("INSERT INTO categories (name, schema_slug) VALUES ('X', 'novel')")
+                .execute(&db)
+                .await;
+        assert!(duplicate.is_err(), "one category per kind");
+        db.close().await;
     }
 
     #[tokio::test]

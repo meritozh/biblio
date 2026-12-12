@@ -32,7 +32,7 @@ use crate::{
         view_config::resolve_view_config,
     },
     runtime::{Backend, backend},
-    store::{AppState, Route, app},
+    store::{AppState, app},
     transfers::{TransferQueue, transfer_panels, transfers},
     ui::{self, BtnSize, Icon, Variant, icon},
 };
@@ -312,10 +312,8 @@ pub fn page() -> AnyElement {
 
     let schema_slug = computed(move || {
         let id = app.selected_category_id.get();
-        app.schemas.with(|schemas| {
-            app.categories
-                .with(|categories| schema_for_category_id(schemas, id, categories).slug)
-        })
+        app.categories
+            .with(|categories| schema_for_category_id(id, categories).slug)
     });
 
     follow_view_config(home);
@@ -325,8 +323,6 @@ pub fn page() -> AnyElement {
     let body = computed(move || {
         if !app.categories_loaded.get() || !app.privacy_mode_loaded.get() {
             Body::Loading
-        } else if app.categories.with(Vec::is_empty) {
-            Body::NoCategories
         } else if handle.loading() {
             Body::Loading
         } else {
@@ -456,9 +452,6 @@ pub fn page() -> AnyElement {
                         .child(dynamic(move || {
                             let shown = body.get();
                             untracked(move || match shown {
-                                Body::NoCategories => {
-                                    view().flex_1().px_8().child(no_categories(app)).into_element()
-                                }
                                 Body::Loading => {
                                     view().px_8().child(ui::loading_state()).into_element()
                                 }
@@ -475,7 +468,6 @@ pub fn page() -> AnyElement {
 /// What the page body shows.
 #[derive(Clone, Copy, PartialEq)]
 enum Body {
-    NoCategories,
     Loading,
     List,
 }
@@ -542,34 +534,6 @@ fn settings_button(app: AppState, label: &'static str) -> impl IntoElement {
     ui::btn(Variant::Secondary, BtnSize::Sm)
         .on_press(move || app.set_settings_open(true))
         .child(ui::btn_label(label, BtnSize::Sm))
-}
-
-/// "No categories yet" with a way to the Categories page.
-fn no_categories(app: AppState) -> View {
-    view().flex_1().items_center().justify_center().child(
-        view()
-            .max_w(px(384.0))
-            .items_center()
-            .gap_3()
-            .child(
-                text("No categories yet")
-                    .text_sm()
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(move || theme().foreground),
-            )
-            .child(
-                ui::muted(
-                    "Create a category to start organizing your library — comics, novels, or anything else.",
-                )
-                .text_xs()
-                .text_center(),
-            )
-            .child(
-                ui::btn(Variant::Secondary, BtnSize::Sm)
-                    .on_press(move || app.navigate(Route::Categories))
-                    .child(ui::btn_label("Manage Categories", BtnSize::Sm)),
-            ),
-    )
 }
 
 /// The `<FileList>` props of the page.
