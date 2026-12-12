@@ -221,7 +221,6 @@ fn conditions_block(
         .child(
             view().pt_1().flex_row().child(
                 ui::btn(Variant::Ghost, BtnSize::Sm)
-                    .h_7()
                     .on_press(add)
                     .child(ui::icon_sized(Icon::Plus, 14.0))
                     .child(ui::btn_label("Add condition", BtnSize::Sm)),
@@ -239,7 +238,7 @@ fn small_select(
     width: Option<f32>,
     on_pick: impl Fn(SharedString) + 'static,
 ) -> AnyElement {
-    let select = ui::select_field(choices, value, placeholder)
+    let select = ui::select_field_sm(choices, value, placeholder)
         .accessibility_label(label)
         .flex_shrink_0()
         .on_change(move |next: &Option<SharedString>| {

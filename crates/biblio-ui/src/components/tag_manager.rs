@@ -82,14 +82,18 @@ pub fn tag_manager(props: TagManagerProps) -> AnyElement {
         ))
         .child(
             ui::popover_panel(
-                ui::button_with(Variant::Outline, BtnSize::Sm, Some(Icon::Plus), move || {
-                    if selected_tags.with(|t| t.is_empty()) {
-                        "Add tags"
-                    } else {
-                        "Edit tags"
-                    }
-                })
-                .h_9()
+                ui::button_with(
+                    Variant::Outline,
+                    BtnSize::Default,
+                    Some(Icon::Plus),
+                    move || {
+                        if selected_tags.with(|t| t.is_empty()) {
+                            "Add tags"
+                        } else {
+                            "Edit tags"
+                        }
+                    },
+                )
                 .self_start()
                 .text_color(move || theme().muted_foreground),
             )

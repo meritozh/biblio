@@ -410,10 +410,6 @@ fn cover_field(form: Form, file_id: Option<i64>) -> View {
                     .gap_2()
                     .child(
                         ui::btn(Variant::Secondary, BtnSize::Sm)
-                            .h(px(28.0))
-                            .px_3()
-                            .py(px(6.0))
-                            .rounded_lg()
                             .self_start()
                             .on_press(pick)
                             .child(ui::btn_label(
@@ -423,8 +419,6 @@ fn cover_field(form: Form, file_id: Option<i64>) -> View {
                     )
                     .child(when(has_preview, move || {
                         ui::btn(Variant::Ghost, BtnSize::Sm)
-                            .h(px(24.0))
-                            .py_1()
                             .self_start()
                             .on_press(clear)
                             .child(ui::btn_label("Remove", BtnSize::Sm))

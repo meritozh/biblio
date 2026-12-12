@@ -305,7 +305,7 @@ pub fn page() -> AnyElement {
                                 ui::empty_state(Icon::MessageSquare, "No prompts yet.").child(
                                     ui::button_with(
                                         Variant::Outline,
-                                        BtnSize::Default,
+                                        BtnSize::Sm,
                                         None,
                                         "Add Prompt",
                                     )

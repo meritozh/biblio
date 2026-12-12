@@ -426,6 +426,7 @@ pub fn paginated_picker(props: PaginatedPickerProps) -> AnyElement {
                 .border_color(move || theme().border)
                 .child(
                     ui::field_style(input())
+                        .h_8()
                         .value(move || raw_query.get())
                         .on_change(move |next: &str| raw_query.set(next.to_owned()))
                         .placeholder(props.search_placeholder.to_string())

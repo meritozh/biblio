@@ -625,13 +625,11 @@ fn sensitivity_control(page: Page) -> impl IntoElement {
                     .pt_1()
                     .child(
                         ui::btn(Variant::Ghost, BtnSize::Sm)
-                            .h_7()
                             .on_press(move || open.set(false))
                             .child(ui::btn_label("Cancel", BtnSize::Sm)),
                     )
                     .child(
                         ui::btn(Variant::Default, BtnSize::Sm)
-                            .h_7()
                             .on_press(apply)
                             .child(ui::btn_label("Apply", BtnSize::Sm)),
                     ),

@@ -6,13 +6,31 @@ use crate::{
     store::app,
     ui::{self, BtnSize, Icon, Variant},
 };
-use nsh_base::{button, theme};
 use nsh_core::prelude::*;
 
-const CHOICES: [(ThemeChoice, &str, Icon); 3] = [
-    (ThemeChoice::Light, "Light", Icon::Sun),
-    (ThemeChoice::Dark, "Dark", Icon::Moon),
-    (ThemeChoice::System, "System", Icon::Monitor),
+/// The theme choices: value, segment key, label, icon and accessible name.
+const CHOICES: [(ThemeChoice, &str, &str, Icon, &str); 3] = [
+    (
+        ThemeChoice::Light,
+        "light",
+        "Light",
+        Icon::Sun,
+        "Set theme to Light",
+    ),
+    (
+        ThemeChoice::Dark,
+        "dark",
+        "Dark",
+        Icon::Moon,
+        "Set theme to Dark",
+    ),
+    (
+        ThemeChoice::System,
+        "system",
+        "System",
+        Icon::Monitor,
+        "Set theme to System",
+    ),
 ];
 
 /// General settings: Appearance, Privacy Mode, and Software Updates.
@@ -33,53 +51,27 @@ fn appearance_block() -> View {
     view()
         .gap_3()
         .child(heading("Appearance", "Choose your preferred theme"))
-        .child(
-            view()
-                .flex_row()
-                .self_start()
-                .p_1()
-                .gap_1()
-                .rounded_lg()
-                .border_1()
-                .border_color(move || theme().border)
-                .bg(move || theme().secondary)
-                .children(CHOICES.into_iter().map(move |(choice, label, glyph)| {
-                    let active = move || current.get() == choice;
-                    button()
-                        .flex_row()
-                        .items_center()
-                        .gap_1p5()
-                        .px_3()
-                        .py_1p5()
-                        .rounded_md()
-                        .transition_colors()
-                        .duration(120.0)
-                        .ease_out()
-                        .accessibility_label(format!("Set theme to {label}"))
-                        .selected(active)
-                        .text_color(move || ui::token("on-surface-variant"))
-                        .hover(move |s| {
-                            s.text_color(move || {
-                                if active() {
-                                    theme().primary_foreground
-                                } else {
-                                    theme().foreground
-                                }
-                            })
-                        })
-                        .style_when(active, |s| {
-                            s.bg(move || theme().primary)
-                                .text_color(move || theme().primary_foreground)
-                        })
-                        .on_press(move || set_theme_choice(choice))
-                        .child(ui::icon_sized(glyph, 15.0))
-                        .child(
-                            text(label)
-                                .text_size(px(13.0))
-                                .font_weight(FontWeight::SEMIBOLD),
-                        )
-                })),
-        )
+        .child(ui::segmented(
+            "Theme",
+            CHOICES
+                .iter()
+                .map(|&(_, key, label, glyph, name)| {
+                    ui::Segment::new(key, label).icon(glyph).named(name)
+                })
+                .collect(),
+            move || {
+                let chosen = current.get();
+                CHOICES
+                    .iter()
+                    .find(|c| c.0 == chosen)
+                    .map_or("system", |c| c.1)
+            },
+            |key| {
+                if let Some(&(choice, ..)) = CHOICES.iter().find(|c| c.1 == key) {
+                    set_theme_choice(choice);
+                }
+            },
+        ))
 }
 
 /// Privacy Mode: replace grid items with placeholder views.

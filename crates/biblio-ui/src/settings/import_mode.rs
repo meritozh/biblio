@@ -5,7 +5,7 @@
 use super::{heading, loading};
 use crate::runtime::backend;
 use biblio_core::commands::settings::{settings_get, settings_set};
-use nsh_base::{button, theme};
+use nsh_base::theme;
 use nsh_core::prelude::*;
 
 /// `import_mode`'s values.
@@ -64,19 +64,21 @@ pub fn block() -> AnyElement {
                     "Import Behavior",
                     "Choose whether to move or copy files into the storage folder",
                 ))
-                .child(
-                    view()
-                        .flex_row()
-                        .self_start()
-                        .p_1()
-                        .gap_1()
-                        .rounded_lg()
-                        .border_1()
-                        .border_color(move || theme().border)
-                        .bg(move || theme().secondary)
-                        .child(choice(mode, Mode::Move, "Move", choose))
-                        .child(choice(mode, Mode::Copy, "Copy", choose)),
-                )
+                .child(crate::ui::segmented(
+                    "Import behavior",
+                    vec![
+                        crate::ui::Segment::new(Mode::Move.key(), "Move"),
+                        crate::ui::Segment::new(Mode::Copy.key(), "Copy"),
+                    ],
+                    move || mode.get().key(),
+                    move |key| {
+                        choose(if key == Mode::Copy.key() {
+                            Mode::Copy
+                        } else {
+                            Mode::Move
+                        })
+                    },
+                ))
                 .child(
                     text(move || match mode.get() {
                         Mode::Move => "Files are moved into storage. The original is removed.",
@@ -87,39 +89,4 @@ pub fn block() -> AnyElement {
                 )
         })
         .into_element()
-}
-
-fn choice(
-    mode: Signal<Mode>,
-    value: Mode,
-    label: &'static str,
-    choose: impl Fn(Mode) + 'static,
-) -> impl IntoElement {
-    let active = move || mode.get() == value;
-    button()
-        .items_center()
-        .px_4()
-        .py_1p5()
-        .rounded_md()
-        .transition_colors()
-        .duration(120.0)
-        .ease_out()
-        .accessibility_label(label)
-        .selected(active)
-        .text_color(move || crate::ui::token("on-surface-variant"))
-        .hover(move |s| {
-            s.text_color(move || {
-                if active() {
-                    theme().primary_foreground
-                } else {
-                    theme().foreground
-                }
-            })
-        })
-        .style_when(active, |s| {
-            s.bg(move || theme().primary)
-                .text_color(move || theme().primary_foreground)
-        })
-        .on_press(move || choose(value))
-        .child(text(label).text_xs().font_weight(FontWeight::SEMIBOLD))
 }

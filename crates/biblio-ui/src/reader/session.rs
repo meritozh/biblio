@@ -401,6 +401,7 @@ impl ReaderSession {
             .border_color(move || theme().border)
             .child(
                 ui::field_style(nsh_base::input())
+                    .h_8()
                     .label("Find text")
                     .placeholder("Find in book")
                     .element_ref(&input)

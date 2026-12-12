@@ -325,6 +325,25 @@ pub fn select_field(
     value: impl IntoReactive<Option<SharedString>> + Copy + 'static,
     placeholder: &'static str,
 ) -> SelectElement {
+    sized_select(choices, value, placeholder, false)
+}
+
+/// A [`select_field`] at `h-8 text-xs`, for rows of `BtnSize::Sm`
+/// buttons and `h-8` inputs.
+pub fn select_field_sm(
+    choices: impl IntoReactive<Vec<Choice>>,
+    value: impl IntoReactive<Option<SharedString>> + Copy + 'static,
+    placeholder: &'static str,
+) -> SelectElement {
+    sized_select(choices, value, placeholder, true)
+}
+
+fn sized_select(
+    choices: impl IntoReactive<Vec<Choice>>,
+    value: impl IntoReactive<Option<SharedString>> + Copy + 'static,
+    placeholder: &'static str,
+    small: bool,
+) -> SelectElement {
     let choices = choices.into_reactive();
     let items = {
         let choices = choices.clone();
@@ -350,6 +369,8 @@ pub fn select_field(
         let shown = shown.clone();
         move || shown().is_none()
     };
+    let label = text(move || shown().unwrap_or_else(|| placeholder.into()));
+    let label = if small { label.text_xs() } else { label.text_sm() };
     select()
         .items(items)
         .value(move || value.get())
@@ -372,7 +393,7 @@ pub fn select_field(
         })
         .trigger(
             view()
-                .h_9()
+                .h(px(if small { 32.0 } else { 36.0 }))
                 .w_full()
                 .px_3()
                 .flex_row()
@@ -387,8 +408,7 @@ pub fn select_field(
                 .duration(120.0)
                 .ease_out()
                 .child(
-                    text(move || shown().unwrap_or_else(|| placeholder.into()))
-                        .text_sm()
+                    label
                         .number_of_lines(1)
                         .flex_1()
                         .text_color(move || {

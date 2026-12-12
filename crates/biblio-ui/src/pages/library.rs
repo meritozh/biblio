@@ -514,8 +514,7 @@ fn header_actions(home: Home, import: ImportController) -> View {
         .flex_shrink_0()
         .window_drag(false)
         .child(
-            ui::btn(Variant::Outline, BtnSize::Sm)
-                .h_9()
+            ui::btn(Variant::Outline, BtnSize::Default)
                 .gap_1p5()
                 .accessibility_label("Toggle privacy mode")
                 .selected(privacy_on)
@@ -543,12 +542,11 @@ fn header_actions(home: Home, import: ImportController) -> View {
                             "Privacy: Off"
                         }
                     },
-                    BtnSize::Sm,
+                    BtnSize::Default,
                 )),
         )
         .child(
-            ui::btn(Variant::Outline, BtnSize::Sm)
-                .h_9()
+            ui::btn(Variant::Outline, BtnSize::Default)
                 .gap_1p5()
                 .disabled(move || {
                     home.app.selected_category_id.get().is_none()
@@ -557,7 +555,7 @@ fn header_actions(home: Home, import: ImportController) -> View {
                 })
                 .on_press(move || home.lucky())
                 .child(icon(Icon::Dices).text_color(move || theme().primary))
-                .child(ui::btn_label("Lucky", BtnSize::Sm)),
+                .child(ui::btn_label("Lucky", BtnSize::Default)),
         )
         .child(import.file_picker_button(move || home.storage_configured.get() == Some(false)))
 }

@@ -216,7 +216,6 @@ pub(super) fn duplicate_group_card(page: Page, group: Memo<Option<Group>>) -> im
                         .bg(move || theme().muted.opacity(0.2))
                         .child(
                             ui::btn(Variant::Ghost, BtnSize::Sm)
-                                .h_7()
                                 .text_color(move || theme().muted_foreground)
                                 .on_press(move || page.dismiss(prefix()))
                                 .child(ui::btn_label("Keep all", BtnSize::Sm)),
@@ -279,7 +278,7 @@ fn file_row(page: Page, file: FileEntry) -> impl IntoElement {
                 }))
                 .child(
                     ui::btn(Variant::Ghost, BtnSize::Icon)
-                        .size_7()
+                        .size_8()
                         .text_color(move || theme().muted_foreground)
                         .hover(|s| s.text_color(move || theme().foreground))
                         .disabled(!has_local_copy)
@@ -296,7 +295,7 @@ fn file_row(page: Page, file: FileEntry) -> impl IntoElement {
         )
         .child(
             ui::btn(Variant::Ghost, BtnSize::Icon)
-                .size_7()
+                .size_8()
                 .text_color(move || theme().muted_foreground)
                 .hover(|s| s.text_color(move || theme().destructive))
                 .accessibility_label(format!("Delete {name}"))

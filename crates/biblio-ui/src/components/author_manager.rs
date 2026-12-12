@@ -84,14 +84,18 @@ pub fn author_manager(props: AuthorManagerProps) -> AnyElement {
         ))
         .child(
             ui::popover_panel(
-                ui::button_with(Variant::Outline, BtnSize::Sm, Some(Icon::Plus), move || {
-                    if selected_authors.with(|t| t.is_empty()) {
-                        "Add authors"
-                    } else {
-                        "Edit authors"
-                    }
-                })
-                .h_9()
+                ui::button_with(
+                    Variant::Outline,
+                    BtnSize::Default,
+                    Some(Icon::Plus),
+                    move || {
+                        if selected_authors.with(|t| t.is_empty()) {
+                            "Add authors"
+                        } else {
+                            "Edit authors"
+                        }
+                    },
+                )
                 .self_start()
                 .text_color(move || theme().muted_foreground),
             )
