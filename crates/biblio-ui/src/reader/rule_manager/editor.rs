@@ -206,7 +206,7 @@ pub(super) fn form(m: Manager, id: Option<String>, draft: RuleDraft) -> AnyEleme
                         .child(
                             action_labelled(
                                 Variant::Ghost,
-                                BtnSize::Sm,
+                                BtnSize::Default,
                                 "Cancel",
                                 "Cancel edit",
                                 None,
@@ -214,8 +214,28 @@ pub(super) fn form(m: Manager, id: Option<String>, draft: RuleDraft) -> AnyEleme
                             )
                             .disabled(saving),
                         )
-                        .child(outline("Save and set default", move || save(true)).disabled(saving))
-                        .child(primary("Save rule", move || save(false)).disabled(saving)),
+                        .child(
+                            action_labelled(
+                                Variant::Outline,
+                                BtnSize::Default,
+                                "Save and set default",
+                                "Save and set default",
+                                None,
+                                move || save(true),
+                            )
+                            .disabled(saving),
+                        )
+                        .child(
+                            action_labelled(
+                                Variant::Default,
+                                BtnSize::Default,
+                                "Save rule",
+                                "Save rule",
+                                None,
+                                move || save(false),
+                            )
+                            .disabled(saving),
+                        ),
                 ),
         )
         .child(error_banner(move || m.controls.error.get()))

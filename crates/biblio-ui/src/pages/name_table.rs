@@ -480,7 +480,7 @@ pub(super) fn management(kind: Kind, open: Signal<Option<Open>>) -> AnyElement {
                             .child(
                                 ui::button_with(
                                     Variant::Outline,
-                                    BtnSize::Default,
+                                    BtnSize::Sm,
                                     None,
                                     kind.add_label,
                                 )

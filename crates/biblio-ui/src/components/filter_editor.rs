@@ -221,7 +221,6 @@ fn conditions_block(
         .child(
             view().pt_1().flex_row().child(
                 ui::btn(Variant::Ghost, BtnSize::Sm)
-                    .h_7()
                     .on_press(add)
                     .child(ui::icon_sized(Icon::Plus, 14.0))
                     .child(ui::btn_label("Add condition", BtnSize::Sm)),

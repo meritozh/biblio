@@ -169,7 +169,19 @@ Every top-level surface shares a unified **`52px`** (`ui::TITLE_BAR_HEIGHT`) top
 ## 6. Anti-Drift Guardrails & PR Checklist
 
 1. **Compose `crates/biblio-ui/src/ui/*`**: Reuse `btn`, `field_style`, `segmented`, `select_field` / `select_field_sm`, `select_chip`, `badge`, `card`, `modal`, `page_header`, `mono_label`, and `serif_text` instead of building one-off button or card styles inside feature modules.
-2. **One Height per Row**: Controls that share a row (or a stacked card of rows) share a height. `36px` rows use `BtnSize::Default`, `field_style` and `select_field`; `32px` rows use `BtnSize::Sm`, `field_style(...).h_8()`, `select_field_sm`, `select_chip` and `size_8` icon buttons. Dialog footers (`modal_footer`) use `BtnSize::Default`; popover footers use `BtnSize::Sm`. Draw an absolutely positioned icon over an input *after* the input, with `PointerEvents::None`: earlier children paint beneath the input's card background.
+2. **Size Controls by Role**: A control's height comes from its role, never from its neighbours or taste. Controls that share a row share a role. Larger controls mark the page's focus, so keep `36px` for the header and forms and let in-content actions stay at `32px`.
+
+   | Role | Height | Use |
+   | --- | --- | --- |
+   | Page header actions | `36px` | `BtnSize::Default` and `field_style` beside the `page_header` title and in the Library top command bar (Library: search, Privacy, Lucky, Add; Tags / Authors / Prompts: search, Select, Add) |
+   | Form controls | `36px` | `field_style`, `select_field`, picker triggers (Add tags / Add authors) and a button sharing a row with a form field |
+   | Dialog footers | `36px` | `BtnSize::Default` in `modal_footer` and in editor panels that end a form (rule editor) |
+   | Segmented controls | `36px` | Always `ui::segmented` (`28px` segments in a `3px` padded track); add icons with `Segment::icon`, never a hand-built track |
+   | Toolbars | `32px` | `BtnSize::Sm`, `select_chip`, `select_field_sm`, `field_style(...).h_8()` and `size_8` icon buttons: the Library View/Sort/Filter row, Cleanup section controls, the reader toolbar and find bar, popovers (Filter, Sensitivity, pickers) |
+   | Standalone actions | `32px` | `BtnSize::Sm` beside a description or in a card (Check for Updates, Select Folder, Manage, Run, Merge, Configure, Sign in with Baidu), empty-state buttons, card footers |
+   | List-row actions | `32px` | `size_8` icon buttons and `BtnSize::Sm` inline Save/Cancel in table rows, prompt cards and duplicate rows |
+
+   Smaller sizes are for parts inside a control (stepper buttons, an input's clear button, `22px` card corner controls), not for actions of their own. Draw an absolutely positioned icon over an input *after* the input, with `PointerEvents::None`: earlier children paint beneath the input's card background.
 3. **Preserve Window Drag Safety**: `nsh_base::ButtonElement` does not expose `.window_drag(...)`. When placing interactive buttons inside `.window_drag(true)` bars (such as the Reader toolbar or Library command bar), wrap them in `view().window_drag(false)`.
 4. **Respect Protected Test & Accessibility Selectors**: Keep these exact accessible labels/test IDs intact unless updating [crates/biblio-ui/tests/](crates/biblio-ui/tests/) together:
    - Library command bar: `accessibility_label("Toggle privacy mode")`, button text `"Privacy: On"` / `"Privacy: Off"` (never `"Privacy Mode"`, which collides with Settings modal waits), literal `"Library"` heading, `"— {N} volume"` / `"— {N} volumes"`, `role:button[Select]`, `role:button[Lucky]`, `label:Add to library`.
