@@ -8,7 +8,7 @@ use super::state::FileItem;
 use crate::components::MetadataFormValues;
 use crate::runtime::backend;
 use crate::ui::{self, BtnSize, Variant};
-use biblio_core::commands::vndb::{vndb_fetch_cover, vndb_search};
+use biblio_core::commands::vndb::{VNDB_ID_METADATA_KEY, vndb_fetch_cover, vndb_search};
 use nsh_base::{button, theme};
 use nsh_core::{element::ImageSrc, prelude::*};
 
@@ -31,6 +31,17 @@ impl Candidate {
             Some(alt) if !alt.is_empty() => alt.to_owned(),
             _ => self.title.clone(),
         }
+    }
+}
+
+fn apply_candidate_fields(next: &mut MetadataFormValues, c: &Candidate) {
+    let title = c.shown_title().trim().to_owned();
+    if !title.is_empty() {
+        next.display_name = title;
+    }
+    let vndb_id = c.id.trim();
+    if !vndb_id.is_empty() {
+        next.set_metadata(VNDB_ID_METADATA_KEY, vndb_id.to_owned(), "text");
     }
 }
 
@@ -131,11 +142,8 @@ pub(super) fn vndb_panel(ctrl: ImportController, path: String, item: ReadSignal<
 
     let apply = move |c: Candidate| {
         applying.set(Some(c.id.clone()));
-        let title = c.shown_title().trim().to_owned();
         let mut next: MetadataFormValues = item.with_untracked(|i| i.form_values.clone());
-        if !title.is_empty() {
-            next.display_name = title;
-        }
+        apply_candidate_fields(&mut next, &c);
         let cover = c
             .image_url
             .clone()
@@ -277,4 +285,48 @@ pub(super) fn vndb_panel(ctrl: ImportController, path: String, item: ReadSignal<
                 },
             )),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn apply_candidate_fields_sets_title_and_persists_vndb_id() {
+        let mut values = MetadataFormValues::default();
+        let c1 = Candidate {
+            id: " v17 ".into(),
+            title: "Ever17".into(),
+            alttitle: Some("Ever17 -the out of infinity-".into()),
+            image_url: None,
+            thumbnail: None,
+            released: None,
+            developers: vec![],
+        };
+        apply_candidate_fields(&mut values, &c1);
+        assert_eq!(values.display_name, "Ever17 -the out of infinity-");
+        assert_eq!(values.metadata_value(VNDB_ID_METADATA_KEY), "v17");
+
+        // Switching to another candidate replaces display_name and updates vndb_id cleanly.
+        let c2 = Candidate {
+            id: "v3144".into(),
+            title: "素晴らしき日々".into(),
+            alttitle: None,
+            image_url: None,
+            thumbnail: None,
+            released: None,
+            developers: vec![],
+        };
+        apply_candidate_fields(&mut values, &c2);
+        assert_eq!(values.display_name, "素晴らしき日々");
+        assert_eq!(values.metadata_value(VNDB_ID_METADATA_KEY), "v3144");
+        assert_eq!(
+            values
+                .metadata
+                .iter()
+                .filter(|m| m.key == VNDB_ID_METADATA_KEY)
+                .count(),
+            1
+        );
+    }
 }

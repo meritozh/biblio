@@ -171,6 +171,8 @@ pub struct Condition {
     pub tag_ids: Vec<i64>,
     /// `authors includes` (TS `authorId`).
     pub author_id: Option<i64>,
+    /// `authors includes_any` (`authorIds`); empty is a no-op.
+    pub author_ids: Vec<i64>,
     /// `progress contains`, and `custom` `is` / `contains`.
     pub text: Option<String>,
     /// `file_status is`, `storage_kind is`, `favorite is`.
@@ -190,6 +192,7 @@ impl Condition {
             tag_id: None,
             tag_ids: Vec::new(),
             author_id: None,
+            author_ids: Vec::new(),
             text: None,
             value: None,
             key: None,
@@ -198,6 +201,10 @@ impl Condition {
 
     fn carries_tag_ids(&self) -> bool {
         self.field == Field::Tags && matches!(self.op, Op::IncludesAny | Op::ExcludesAny)
+    }
+
+    fn carries_author_ids(&self) -> bool {
+        self.field == Field::Authors && self.op == Op::IncludesAny
     }
 }
 
@@ -231,6 +238,13 @@ struct ConditionJson {
         skip_serializing_if = "Option::is_none"
     )]
     author_id: Option<i64>,
+    #[serde(
+        rename = "authorIds",
+        alias = "author_ids",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    author_ids: Option<Vec<i64>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     text: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -249,6 +263,7 @@ impl Serialize for Condition {
             tag_id: self.tag_id,
             tag_ids: self.carries_tag_ids().then(|| self.tag_ids.clone()),
             author_id: self.author_id,
+            author_ids: self.carries_author_ids().then(|| self.author_ids.clone()),
             text: self.text.clone(),
             value: self.value.clone(),
             key: self.key.clone(),
@@ -277,6 +292,7 @@ impl<'de> Deserialize<'de> for Condition {
             tag_id: j.tag_id,
             tag_ids: j.tag_ids.unwrap_or_default(),
             author_id: j.author_id,
+            author_ids: j.author_ids.unwrap_or_default(),
             text: j.text,
             value: j.value,
             key: j.key,
@@ -342,6 +358,7 @@ pub fn ops_by_field(field: Field) -> &'static [Op] {
             Op::CountGte,
             Op::CountLt,
             Op::Includes,
+            Op::IncludesAny,
         ],
         Field::Tags => &[
             Op::Empty,
@@ -443,10 +460,22 @@ pub fn with_op(c: &Condition, op: Op) -> Condition {
     match c.field {
         Field::Authors => match op {
             Op::CountGte | Op::CountLt => Condition { n: c.n, ..bare },
-            Op::Includes => Condition {
-                author_id: c.author_id,
-                ..bare
-            },
+            Op::Includes => {
+                let author_id = if c.carries_author_ids() {
+                    c.author_ids.first().copied()
+                } else {
+                    c.author_id
+                };
+                Condition { author_id, ..bare }
+            }
+            Op::IncludesAny => {
+                let author_ids = if c.carries_author_ids() {
+                    c.author_ids.clone()
+                } else {
+                    c.author_id.into_iter().collect()
+                };
+                Condition { author_ids, ..bare }
+            }
             _ => bare,
         },
         Field::Tags => match op {
@@ -504,6 +533,9 @@ fn match_authors(c: &Condition, file: &FileEntry) -> bool {
         Op::Includes => c
             .author_id
             .is_none_or(|id| file.authors.iter().any(|a| a.id == id)),
+        Op::IncludesAny => {
+            c.author_ids.is_empty() || file.authors.iter().any(|a| c.author_ids.contains(&a.id))
+        }
         _ => false,
     }
 }
@@ -627,15 +659,15 @@ fn n_or_ellipsis(n: Option<i64>) -> String {
     n.map(|n| n.to_string()).unwrap_or_else(|| "…".into())
 }
 
-/// `formatTagSet`: up to two names, then `+N more`; empty is `…`.
-fn format_tag_set<T: HasName>(tag_ids: &[i64], tags_by_id: &HashMap<i64, T>) -> String {
-    if tag_ids.is_empty() {
+/// `formatTagSet` / `formatAuthorSet`: up to two names, then `+N more`; empty is `…`.
+fn format_id_set<T: HasName>(ids: &[i64], by_id: &HashMap<i64, T>) -> String {
+    if ids.is_empty() {
         return "…".into();
     }
-    let names: Vec<String> = tag_ids
+    let names: Vec<String> = ids
         .iter()
         .map(|id| {
-            tags_by_id
+            by_id
                 .get(id)
                 .map(|t| t.name().to_owned())
                 .unwrap_or_else(|| format!("#{id}"))
@@ -662,6 +694,7 @@ pub fn describe_condition<T: HasName, A: HasName>(
             Op::NotEmpty => format!("{f} not empty"),
             Op::CountGte => format!("{f} ≥ {}", n_or_ellipsis(c.n)),
             Op::CountLt => format!("{f} < {}", n_or_ellipsis(c.n)),
+            Op::IncludesAny => format!("{f} any of {}", format_id_set(&c.author_ids, authors_by_id)),
             _ => {
                 let name = c
                     .author_id
@@ -684,8 +717,8 @@ pub fn describe_condition<T: HasName, A: HasName>(
                 Op::CountLt => format!("{f} < {}", n_or_ellipsis(c.n)),
                 Op::Includes => format!("{f} includes {}", tag_name()),
                 Op::Excludes => format!("{f} excludes {}", tag_name()),
-                Op::IncludesAny => format!("{f} any of {}", format_tag_set(&c.tag_ids, tags_by_id)),
-                _ => format!("{f} none of {}", format_tag_set(&c.tag_ids, tags_by_id)),
+                Op::IncludesAny => format!("{f} any of {}", format_id_set(&c.tag_ids, tags_by_id)),
+                _ => format!("{f} none of {}", format_id_set(&c.tag_ids, tags_by_id)),
             }
         }
         Field::Progress => match c.op {
@@ -757,6 +790,10 @@ pub fn to_filter_condition(c: &Condition) -> FilterCondition {
         },
         (Field::Authors, Op::Includes) => FilterCondition {
             author_id: c.author_id,
+            ..base
+        },
+        (Field::Authors, Op::IncludesAny) => FilterCondition {
+            author_ids: Some(c.author_ids.clone()),
             ..base
         },
         (Field::Progress, Op::Contains) => FilterCondition {
@@ -875,7 +912,7 @@ mod tests {
             serde_json::to_value(&wire).unwrap(),
             json!([{
                 "field": "favorite", "op": "is", "n": null, "tag_id": null,
-                "tag_ids": null, "author_id": null, "text": null,
+                "tag_ids": null, "author_id": null, "author_ids": null, "text": null,
                 "value": true, "key": null
             }])
         );
@@ -930,6 +967,14 @@ mod tests {
         assert_eq!(
             serde_json::to_value(&c).unwrap(),
             json!({"id": "c2", "field": "tags", "op": "includes_any", "tagIds": []})
+        );
+        let a_any = Condition {
+            author_ids: vec![1, 2],
+            ..Condition::bare("ca", Field::Authors, Op::IncludesAny)
+        };
+        assert_eq!(
+            serde_json::to_value(&a_any).unwrap(),
+            json!({"id": "ca", "field": "authors", "op": "includes_any", "authorIds": [1, 2]})
         );
         let back: Condition = serde_json::from_value(
             json!({"id": "c3", "field": "authors", "op": "includes", "authorId": 7}),
@@ -1039,6 +1084,15 @@ mod tests {
             ..Condition::bare("", Field::Authors, Op::Includes)
         }));
         assert!(pass(Condition::bare("", Field::Authors, Op::Includes)));
+        assert!(pass(Condition {
+            author_ids: vec![3, 9],
+            ..Condition::bare("", Field::Authors, Op::IncludesAny)
+        }));
+        assert!(!pass(Condition {
+            author_ids: vec![8, 9],
+            ..Condition::bare("", Field::Authors, Op::IncludesAny)
+        }));
+        assert!(pass(Condition::bare("", Field::Authors, Op::IncludesAny)));
         assert!(pass(Condition {
             n: Some(2),
             ..Condition::bare("", Field::Tags, Op::CountGte)

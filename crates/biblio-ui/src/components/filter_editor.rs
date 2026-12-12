@@ -439,6 +439,7 @@ fn value_editor(
             },
             lists.backend,
         ),
+        (Field::Authors, Op::IncludesAny) => multi_picker(PickerKind::Author, c, lists, update),
         (Field::Tags, Op::Includes | Op::Excludes) => single_picker(
             PickerKind::Tag,
             move || c.with(|c| c.tag_id).map(|id| tag_name(lists, id)),
@@ -451,7 +452,9 @@ fn value_editor(
             },
             lists.backend,
         ),
-        (Field::Tags, Op::IncludesAny | Op::ExcludesAny) => multi_tag_picker(c, lists, update),
+        (Field::Tags, Op::IncludesAny | Op::ExcludesAny) => {
+            multi_picker(PickerKind::Tag, c, lists, update)
+        }
         (Field::Progress, Op::Contains) => text_input(c, "text…", update),
         (Field::Custom, Op::Is | Op::Contains) => text_input(c, "value…", update),
         (Field::FileStatus, _) => small_select(
@@ -536,6 +539,15 @@ fn tag_name(lists: Lists, id: i64) -> String {
         all.iter()
             .find(|t| t.id == id)
             .map(|t| t.name.clone())
+            .unwrap_or_else(|| format!("#{id}"))
+    })
+}
+
+fn author_name(lists: Lists, id: i64) -> String {
+    lists.authors.with(|all| {
+        all.iter()
+            .find(|a| a.id == id)
+            .map(|a| a.name.clone())
             .unwrap_or_else(|| format!("#{id}"))
     })
 }
@@ -631,23 +643,50 @@ fn single_picker(
         .into_element()
 }
 
-/// `MultiTagPicker`: the tags of `includes_any` / `excludes_any`; the
-/// trigger names the first and counts the rest.
-fn multi_tag_picker(
+/// `MultiPicker`: the tags of `includes_any` / `excludes_any` or authors of
+/// `includes_any`; the trigger names the first and counts the rest.
+fn multi_picker(
+    kind: PickerKind,
     c: ReadSignal<Condition>,
     lists: Lists,
     update: impl Fn(Condition) + Copy + 'static,
 ) -> AnyElement {
-    let ids = computed(move || c.with(|c| c.tag_ids.clone()));
+    let ids = computed(move || {
+        c.with(|c| match kind {
+            PickerKind::Tag => c.tag_ids.clone(),
+            PickerKind::Author => c.author_ids.clone(),
+        })
+    });
     let label = move || {
         let ids = ids.get();
+        let lookup = |id| match kind {
+            PickerKind::Tag => tag_name(lists, id),
+            PickerKind::Author => author_name(lists, id),
+        };
+        let placeholder = match kind {
+            PickerKind::Tag => "pick tags…",
+            PickerKind::Author => "pick authors…",
+        };
         match ids.as_slice() {
-            [] => "pick tags…".to_owned(),
-            [only] => tag_name(lists, *only),
-            [first, rest @ ..] => format!("{} +{}", tag_name(lists, *first), rest.len()),
+            [] => placeholder.to_owned(),
+            [only] => lookup(*only),
+            [first, rest @ ..] => format!("{} +{}", lookup(*first), rest.len()),
         }
     };
-    let fetcher = tag_page_fetcher(lists.backend);
+    let (fetcher, search, empty, no_match) = match kind {
+        PickerKind::Tag => (
+            tag_page_fetcher(lists.backend),
+            "Search tags…",
+            "No tags defined",
+            "No matching tags",
+        ),
+        PickerKind::Author => (
+            author_page_fetcher(lists.backend),
+            "Search authors…",
+            "No authors defined",
+            "No matching authors",
+        ),
+    };
     view()
         .flex_1()
         .min_w(px(0.0))
@@ -660,15 +699,19 @@ fn multi_tag_picker(
                         fetcher.clone(),
                         Rc::new(move || ids.get()),
                     );
-                    picker.on_toggle = Some(Rc::new(move |next| {
-                        update(Condition {
+                    picker.on_toggle = Some(Rc::new(move |next| match kind {
+                        PickerKind::Tag => update(Condition {
                             tag_ids: next,
                             ..c.get_untracked()
-                        })
+                        }),
+                        PickerKind::Author => update(Condition {
+                            author_ids: next,
+                            ..c.get_untracked()
+                        }),
                     }));
-                    picker.search_placeholder = "Search tags…".into();
-                    picker.empty_label = "No tags defined".into();
-                    picker.no_match_label = "No matching tags".into();
+                    picker.search_placeholder = search.into();
+                    picker.empty_label = empty.into();
+                    picker.no_match_label = no_match.into();
                     paginated_picker(picker)
                 })),
         )

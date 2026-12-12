@@ -6,7 +6,10 @@
 
 use crate::components::{MetadataFormValues, MetadataValue};
 use crate::model::category_schema::is_importable;
-use biblio_core::commands::processing::{DuplicateInfo, FilePreparedImport};
+use biblio_core::commands::{
+    author::FALLBACK_AUTHOR_NAME,
+    processing::{DuplicateInfo, FilePreparedImport},
+};
 use std::collections::HashMap;
 use unicode_normalization::UnicodeNormalization;
 
@@ -159,6 +162,19 @@ impl FileItem {
         matches!(self.status.as_str(), status::READY | status::PARTIAL)
     }
 
+    /// Whether this analyzed item has no author yet and won't inherit one
+    /// by replacing an existing file that already has authors. Deleted
+    /// duplicates are never imported, so they don't need an author.
+    pub fn needs_author(&self) -> bool {
+        self.analyzed()
+            && self.form_values.author_ids.is_empty()
+            && self.duplicate_action != Some(DuplicateAction::Delete)
+            && !(self.duplicate_action == Some(DuplicateAction::Replace)
+                && self
+                    .duplicate_of()
+                    .is_some_and(|d| !d.existing_author_names.is_empty()))
+    }
+
     /// `bucketOf`.
     pub fn bucket(&self) -> Bucket {
         if self.status == status::ERROR {
@@ -167,7 +183,7 @@ impl FileItem {
         if self.in_flight() {
             return Bucket::Processing;
         }
-        if self.status == status::PARTIAL || self.duplicate_of().is_some() {
+        if self.status == status::PARTIAL || self.duplicate_of().is_some() || self.needs_author() {
             return Bucket::Review;
         }
         Bucket::Ready
@@ -266,6 +282,7 @@ pub struct Counts {
     pub selected_to_import: usize,
     pub selected_to_delete: usize,
     pub selected_needing_decision: usize,
+    pub selected_missing_author: usize,
 }
 
 impl Counts {
@@ -288,6 +305,9 @@ impl Counts {
                     c.selected_to_delete += 1;
                 } else {
                     c.selected_to_import += 1;
+                    if item.needs_author() {
+                        c.selected_missing_author += 1;
+                    }
                 }
             }
         }
@@ -341,13 +361,24 @@ impl Counts {
                 plural(self.selected_needing_decision)
             )
         } else if self.selected_to_import > 0 {
+            let fallback_note = if self.selected_missing_author > 0 {
+                format!(
+                    " · {} will use {}",
+                    self.selected_missing_author, FALLBACK_AUTHOR_NAME
+                )
+            } else {
+                String::new()
+            };
             if self.selected_to_delete > 0 {
                 format!(
-                    "{} selected to import · {} to delete",
+                    "{} selected to import · {} to delete{fallback_note}",
                     self.selected_to_import, self.selected_to_delete
                 )
             } else {
-                format!("{} selected to import", self.selected_to_import)
+                format!(
+                    "{} selected to import{fallback_note}",
+                    self.selected_to_import
+                )
             }
         } else if self.selected_to_delete > 0 {
             format!("{} to delete", self.selected_to_delete)
@@ -544,10 +575,12 @@ mod tests {
     }
 
     #[test]
-    fn a_prepared_result_fills_the_form_and_readies_the_item() {
+    fn a_prepared_result_with_an_author_readies_the_item_and_missing_author_goes_to_review() {
         let mut item = FileItem::pending("/s/Dune.txt".into());
         assert_eq!(item.bucket(), Bucket::Processing);
-        item.apply_prepared(prepared("/s/Dune.txt", false), Some(3));
+        let mut with_author = prepared("/s/Dune.txt", false);
+        with_author.author_ids = vec![10];
+        item.apply_prepared(with_author, Some(3));
         assert_eq!(item.status, status::READY);
         assert_eq!(item.form_values.display_name, "Dune.txt");
         assert_eq!(item.form_values.category_id, Some(3));
@@ -558,7 +591,32 @@ mod tests {
         );
         assert_eq!(item.suggested_tags, ["Sci-Fi"]);
         assert_eq!(item.suggested_authors, ["Frank Herbert"]);
+        assert!(!item.needs_author());
         assert_eq!(item.bucket(), Bucket::Ready);
+
+        let mut authorless = FileItem::pending("/s/Anon.txt".into());
+        authorless.apply_prepared(prepared("/s/Anon.txt", false), Some(3));
+        assert!(authorless.needs_author());
+        assert_eq!(authorless.bucket(), Bucket::Review);
+        let counts = Counts::of(&[authorless]);
+        assert_eq!(counts.selected_missing_author, 1);
+        assert!(!counts.import_disabled(false));
+        assert_eq!(counts.summary(), "1 selected to import · 1 will use 佚名");
+    }
+
+    #[test]
+    fn replacing_an_existing_authored_file_satisfies_needs_author() {
+        let mut item = FileItem::pending("/s/Dune.txt".into());
+        let mut prep = prepared("/s/Dune.txt", true);
+        prep.duplicate_of
+            .as_mut()
+            .unwrap()
+            .existing_author_names
+            .push("Frank Herbert".into());
+        item.apply_prepared(prep, None);
+        assert!(item.needs_author());
+        item.duplicate_action = Some(DuplicateAction::Replace);
+        assert!(!item.needs_author());
     }
 
     #[test]
@@ -598,8 +656,8 @@ mod tests {
     fn labels_count_imports_and_deletes() {
         let mut a = FileItem::pending("/a.txt".into());
         a.status = status::READY.into();
-        let mut b = a.clone();
-        b.path = "/b.txt".into();
+        a.form_values.author_ids = vec![1];
+        let mut b = FileItem::pending("/b.txt".into());
         b.apply_prepared(prepared("/b.txt", true), None);
         b.duplicate_action = Some(DuplicateAction::Delete);
         let counts = Counts::of(&[a.clone(), b]);

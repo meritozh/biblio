@@ -57,6 +57,12 @@ pub fn derive_title(
             .map(|t| t.name.clone())
             .unwrap_or_else(|| format!("#{id}"))
     };
+    let author_name = |id: i64| {
+        authors_by_id
+            .get(&id)
+            .map(|a| a.name.clone())
+            .unwrap_or_else(|| format!("#{id}"))
+    };
     match (c.field, c.op) {
         (Field::Tags, Op::Includes) => c.tag_id.map(|id| format!("Tag: {}", tag_name(id))),
         (Field::Tags, Op::IncludesAny) if !c.tag_ids.is_empty() => {
@@ -67,13 +73,17 @@ pub fn derive_title(
                 n => format!("Tags: {} +{} more", names[..2].join(", "), n - 2),
             })
         }
-        (Field::Authors, Op::Includes) => c.author_id.map(|id| {
-            let name = authors_by_id
-                .get(&id)
-                .map(|a| a.name.clone())
-                .unwrap_or_else(|| format!("#{id}"));
-            format!("Author: {name}")
-        }),
+        (Field::Authors, Op::Includes) => {
+            c.author_id.map(|id| format!("Author: {}", author_name(id)))
+        }
+        (Field::Authors, Op::IncludesAny) if !c.author_ids.is_empty() => {
+            let names: Vec<String> = c.author_ids.iter().map(|id| author_name(*id)).collect();
+            Some(match names.len() {
+                1 => format!("Author: {}", names[0]),
+                2 | 3 => format!("Authors: {}", names.join(", ")),
+                n => format!("Authors: {} +{} more", names[..2].join(", "), n - 2),
+            })
+        }
         _ => None,
     }
 }
@@ -362,6 +372,22 @@ mod tests {
         assert_eq!(
             derive_title(&[author], &tags, &authors).as_deref(),
             Some("Author: #5")
+        );
+        let authors_any = |ids: Vec<i64>| Condition {
+            author_ids: ids,
+            ..Condition::bare("d", Field::Authors, Op::IncludesAny)
+        };
+        assert_eq!(
+            derive_title(&[authors_any(vec![5])], &tags, &authors).as_deref(),
+            Some("Author: #5")
+        );
+        assert_eq!(
+            derive_title(&[authors_any(vec![5, 6])], &tags, &authors).as_deref(),
+            Some("Authors: #5, #6")
+        );
+        assert_eq!(
+            derive_title(&[authors_any(vec![1, 2, 3, 4])], &tags, &authors).as_deref(),
+            Some("Authors: #1, #2 +2 more")
         );
         assert!(derive_title(&[includes.clone(), includes], &tags, &authors).is_none());
     }

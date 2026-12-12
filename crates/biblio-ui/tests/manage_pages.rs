@@ -7,7 +7,7 @@ use biblio_core::{
     commands::{
         author::{author_assign, author_create, author_list},
         category::category_for_slug,
-        file::create_replace::file_create,
+        file::{create_replace::file_create, listing::file_list},
         settings::settings_set,
         tag::{tag_assign, tag_create, tag_list},
     },
@@ -220,7 +220,7 @@ fn authors_create_rename_delete_and_drill_down() -> Result<(), String> {
     let mut app = open_page(dir, "Authors")?;
     app.wait_for_within("label:Filter Library by Jane Doe", Duration::from_secs(10))?;
     wait_shows(&mut app, "— 2 authors")?;
-    assert!(!app.screen().matches("role:button[Select]")?);
+    assert!(app.screen().matches("role:button[Select]")?);
 
     app.press("role:button[Add Author]")?;
     app.wait_for("text:Create Author")?;
@@ -375,5 +375,265 @@ fn authors_search_narrows_the_table() -> Result<(), String> {
     app.press("label:Clear search")?;
     app.wait_for("label:Filter Library by Jane Doe")?;
     wait_shows(&mut app, "— 2 authors")?;
+    Ok(())
+}
+
+#[test]
+fn tags_merge_batch_delete_and_clean_unused() -> Result<(), String> {
+    let seeded = seed();
+    let dir = seeded.profile.path();
+    with_library(dir, |lib| async move {
+        let files = file_list(
+            lib.clone(),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await?;
+        let bravo_id = files
+            .files
+            .iter()
+            .find(|f| f.display_name == "Bravo")
+            .unwrap()
+            .id;
+        let typo = tag_create(lib.clone(), "scifi-typo".into(), None).await?.id;
+        tag_assign(lib.clone(), bravo_id, vec![typo]).await?;
+        tag_create(lib.clone(), "drop-a".into(), None).await?;
+        tag_create(lib.clone(), "drop-b".into(), None).await?;
+        Ok(())
+    });
+
+    let mut app = open_page(dir, "Tags")?;
+    app.wait_for_within("label:Filter Library by scifi-typo", Duration::from_secs(10))?;
+    app.wait_for("role:button[Clean unused (3)]")?;
+
+    // Single-row merge: scifi-typo -> sci-fi (refuses merging into itself first).
+    app.press("label:Merge scifi-typo")?;
+    app.wait_for("text:Merge tag")?;
+    app.press("label:Target tag")?;
+    app.wait_for("id:picker-list")?;
+    app.press("id:picker-list >> role:button >> text:scifi-typo")?;
+    app.wait_for_gone("id:picker-list", Duration::from_secs(5))?;
+    app.wait_for("text:Source and target are the same.")?;
+    assert!(!app.screen().enabled("role:button[Merge]")?);
+    app.press("label:Target tag")?;
+    app.wait_for("id:picker-list")?;
+    app.press("id:picker-list >> role:button >> text:sci-fi")?;
+    app.wait_for_gone("id:picker-list", Duration::from_secs(5))?;
+    app.press("role:button[Merge]")?;
+    app.wait_for_gone("text:Merge tag", Duration::from_secs(5))?;
+    app.wait_for_gone("label:Filter Library by scifi-typo", Duration::from_secs(5))?;
+
+    // Multi-select merge: select space (1) and drop-a (0) -> keep space, delete drop-a.
+    app.press("role:button[Select]")?;
+    app.wait_for("role:button[Done]")?;
+    assert!(!app.screen().enabled("role:button[Merge (0)]")?);
+    app.press("label:Select space")?;
+    app.press("label:Select drop-a")?;
+    app.press("role:button[Merge (2)]")?;
+    app.wait_for("text:Merge 2 tags")?;
+    app.press("role:button[Merge]")?;
+    app.wait_for_gone("text:Merge 2 tags", Duration::from_secs(5))?;
+    app.wait_for_gone("label:Filter Library by drop-a", Duration::from_secs(5))?;
+
+    // Multi-select delete: drop-b and unused.
+    app.press("role:button[Select]")?;
+    app.press("label:Select drop-b")?;
+    app.press("label:Select unused")?;
+    app.press("role:button[Delete (2)]")?;
+    app.wait_for("text:Delete 2 tags?")?;
+    app.press("role:alertdialog >> role:button[Delete]")?;
+    app.wait_for_gone("text:Delete 2 tags?", Duration::from_secs(5))?;
+    app.wait_for_gone("label:Filter Library by drop-b", Duration::from_secs(5))?;
+    app.wait_for_gone("label:Filter Library by unused", Duration::from_secs(5))?;
+
+    // Add a fresh unused tag and clear it with Clean unused (1).
+    app.press("role:button[Add Tag]")?;
+    app.wait_for("text:Create Tag")?;
+    app.type_text("label:Name", "temp-unused")?;
+    app.press("role:button[Create]")?;
+    app.wait_for("role:button[Clean unused (1)]")?;
+    app.press("role:button[Clean unused (1)]")?;
+    app.wait_for("text:Delete 1 unused tags?")?;
+    app.press("role:alertdialog >> role:button[Delete all]")?;
+    app.wait_for_gone("text:Delete 1 unused tags?", Duration::from_secs(5))?;
+    app.wait_for_gone("label:Filter Library by temp-unused", Duration::from_secs(5))?;
+    drop(app);
+
+    let tags = with_library(dir, |lib| tag_list(lib, Some(true), None, None, None));
+    let summary: Vec<(&str, i64)> = tags
+        .tags
+        .iter()
+        .map(|t| (t.name.as_str(), t.usage_count))
+        .collect();
+    assert_eq!(summary, [("sci-fi", 2), ("space", 1)]);
+    Ok(())
+}
+
+#[test]
+fn authors_merge_multi_filter_and_clean_unused() -> Result<(), String> {
+    let seeded = seed();
+    let dir = seeded.profile.path();
+    with_library(dir, |lib| async move {
+        let files = file_list(
+            lib.clone(),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await?;
+        let bravo_id = files
+            .files
+            .iter()
+            .find(|f| f.display_name == "Bravo")
+            .unwrap()
+            .id;
+        let typo = author_create(lib.clone(), "J. Doe".into()).await?.id;
+        let coauthor = author_create(lib.clone(), "CoAuthor".into()).await?.id;
+        author_assign(lib.clone(), bravo_id, vec![typo, coauthor]).await?;
+        author_create(lib.clone(), "Spare".into()).await?;
+        Ok(())
+    });
+
+    let mut app = open_page(dir, "Authors")?;
+    app.wait_for_within("label:Filter Library by J. Doe", Duration::from_secs(10))?;
+    app.wait_for("role:button[Clean unused (2)]")?;
+
+    // Single-row merge: J. Doe -> Jane Doe.
+    app.press("label:Merge J. Doe")?;
+    app.wait_for("text:Merge author")?;
+    app.press("label:Target author")?;
+    app.wait_for("id:picker-list")?;
+    app.press("id:picker-list >> role:button >> text:Jane Doe")?;
+    app.wait_for_gone("id:picker-list", Duration::from_secs(5))?;
+    app.press("role:button[Merge]")?;
+    app.wait_for_gone("text:Merge author", Duration::from_secs(5))?;
+    app.wait_for_gone("label:Filter Library by J. Doe", Duration::from_secs(5))?;
+
+    // Multi-select Filter Library (2) across Jane Doe and CoAuthor shows both files.
+    app.press("role:button[Select]")?;
+    app.wait_for("role:button[Done]")?;
+    app.press("label:Select Jane Doe")?;
+    app.press("label:Select CoAuthor")?;
+    app.press("role:button[Filter Library (2)]")?;
+    app.wait_for("text:Authors: Jane Doe, CoAuthor")?;
+    app.wait_for_within("text:Alpha", Duration::from_secs(10))?;
+    app.wait_for("text:Bravo")?;
+    app.press("label:Back to Authors")?;
+    app.wait_for_within("label:Filter Library by CoAuthor", Duration::from_secs(10))?;
+
+    // Multi-select merge: CoAuthor (1) + Spare (0) -> keep CoAuthor.
+    app.press("role:button[Select]")?;
+    app.press("label:Select CoAuthor")?;
+    app.press("label:Select Spare")?;
+    app.press("role:button[Merge (2)]")?;
+    app.wait_for("text:Merge 2 authors")?;
+    app.press("role:button[Merge]")?;
+    app.wait_for_gone("text:Merge 2 authors", Duration::from_secs(5))?;
+    app.wait_for_gone("label:Filter Library by Spare", Duration::from_secs(5))?;
+
+    // Clean unused clears Nobody.
+    app.wait_for("role:button[Clean unused (1)]")?;
+    app.press("role:button[Clean unused (1)]")?;
+    app.wait_for("text:Delete 1 unused authors?")?;
+    app.press("role:alertdialog >> role:button[Delete all]")?;
+    app.wait_for_gone("text:Delete 1 unused authors?", Duration::from_secs(5))?;
+    app.wait_for_gone("label:Filter Library by Nobody", Duration::from_secs(5))?;
+    drop(app);
+
+    let authors = with_library(dir, |lib| author_list(lib, Some(true), None, None, None));
+    let summary: Vec<(&str, i64)> = authors
+        .authors
+        .iter()
+        .map(|a| (a.name.as_str(), a.usage_count))
+        .collect();
+    assert_eq!(summary, [("CoAuthor", 1), ("Jane Doe", 2)]);
+    Ok(())
+}
+
+#[test]
+fn deleting_used_author_can_merge_to_fallback_or_delete_with_files() -> Result<(), String> {
+    let seeded = seed();
+    let dir = seeded.profile.path();
+    with_library(dir, |lib| async move {
+        let files = file_list(
+            lib.clone(),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await?;
+        let bravo_id = files
+            .files
+            .iter()
+            .find(|f| f.display_name == "Bravo")
+            .unwrap()
+            .id;
+        let john = author_create(lib.clone(), "John Smith".into()).await?.id;
+        author_assign(lib.clone(), bravo_id, vec![john]).await?;
+        Ok(())
+    });
+
+    let mut app = open_page(dir, "Authors")?;
+    app.wait_for_within("label:Filter Library by Jane Doe", Duration::from_secs(10))?;
+
+    // 1. Delete Jane Doe with default Merge into 佚名: Alpha is preserved under 佚名.
+    app.press("label:Delete Jane Doe")?;
+    app.wait_for("text:Delete “Jane Doe”?")?;
+    app.wait_for("text:1 file currently credits “Jane Doe”. Choose what to do with them:")?;
+    app.wait_for("text:佚名 (Default)")?;
+    app.press("role:button[Merge & Delete]")?;
+    app.wait_for_gone("text:Delete “Jane Doe”?", Duration::from_secs(5))?;
+    app.wait_for_gone("label:Filter Library by Jane Doe", Duration::from_secs(5))?;
+    app.wait_for("label:Filter Library by 佚名")?;
+
+    // 2. Delete John Smith choosing "Delete author and its files": removes John Smith and Bravo.
+    app.press("label:Delete John Smith")?;
+    app.wait_for("text:Delete “John Smith”?")?;
+    app.press("label:Delete author and its files")?;
+    app.press("role:button[Delete with files]")?;
+    app.wait_for_gone("text:Delete “John Smith”?", Duration::from_secs(5))?;
+    app.wait_for_gone("label:Filter Library by John Smith", Duration::from_secs(5))?;
+    drop(app);
+
+    let (authors, files) = with_library(dir, |lib| async move {
+        let authors = author_list(lib.clone(), Some(true), None, None, None).await?;
+        let files = file_list(lib, None, None, None, None, None, None, None, None, None).await?;
+        Ok((authors, files))
+    });
+    let author_summary: Vec<(&str, i64)> = authors
+        .authors
+        .iter()
+        .map(|a| (a.name.as_str(), a.usage_count))
+        .collect();
+    assert_eq!(author_summary, [("Nobody", 0), ("佚名", 1)]);
+    assert_eq!(files.files.len(), 1);
+    assert_eq!(files.files[0].display_name, "Alpha");
+    assert_eq!(
+        files.files[0]
+            .authors
+            .iter()
+            .map(|a| a.name.as_str())
+            .collect::<Vec<_>>(),
+        ["佚名"]
+    );
     Ok(())
 }

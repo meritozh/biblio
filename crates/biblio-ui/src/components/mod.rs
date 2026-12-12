@@ -41,6 +41,7 @@ pub use paginated_picker::{
 };
 pub use suggested_tag_chip::suggested_tag_chip;
 pub use tag_badge::tag_badge;
+pub(crate) use tag_manager::picker_panel;
 pub use tag_manager::{TagManagerProps, tag_manager};
 
 use nsh_core::prelude::*;
