@@ -3,11 +3,11 @@
 
 use super::{
     controls::{Change, Controls},
-    kit::{error_line, note, outline, primary, wrap_row},
+    kit::{action_labelled, error_banner, error_line, note, wrap_row},
     lane::Lane,
     session::ReaderSession,
 };
-use crate::ui::{self, Segment};
+use crate::ui::{self, BtnSize, Segment, Variant};
 use biblio_core::text_reader::book::Encoding;
 use nsh_base::theme;
 use nsh_core::prelude::*;
@@ -21,6 +21,13 @@ const CHOICES: [(&str, &str, Option<Encoding>); 7] = [
     ("gb18030", "GB18030", Some(Encoding::Gb18030)),
     ("big5", "Big5", Some(Encoding::Big5)),
 ];
+
+pub(super) fn label(codec: Encoding) -> &'static str {
+    CHOICES
+        .iter()
+        .find(|(_, _, c)| *c == Some(codec))
+        .map_or("", |&(_, label, _)| label)
+}
 
 fn key_of(codec: Option<Encoding>) -> &'static str {
     CHOICES
@@ -58,10 +65,7 @@ pub(super) fn panel(controls: Controls, session: ReaderSession, open: Signal<boo
         );
     });
     let actual = session.book.with(|b| b.encoding());
-    let name = CHOICES
-        .iter()
-        .find(|(_, _, c)| *c == Some(actual))
-        .map_or("", |&(_, label, _)| label);
+    let name = label(actual);
     view()
         .gap_4()
         .child(note(format!("Current encoding · {name}")))
@@ -103,24 +107,38 @@ pub(super) fn panel(controls: Controls, session: ReaderSession, open: Signal<boo
         .child(
             wrap_row()
                 .justify_end()
-                .child(outline("Cancel encoding", move || open.set(false)))
+                .child(action_labelled(
+                    Variant::Outline,
+                    BtnSize::Default,
+                    "Cancel",
+                    "Cancel encoding",
+                    None,
+                    move || open.set(false),
+                ))
                 .child(when(
                     move || matches!(sample.get(), Some(Ok(_))),
                     move || {
-                        primary("Confirm encoding", move || {
-                            controls.commit(
-                                Change::Encoding(
-                                    session.id,
-                                    selected.get_untracked(),
-                                    session.book.get(),
-                                ),
-                                None,
-                                move |_| open.set(false),
-                            )
-                        })
+                        action_labelled(
+                            Variant::Default,
+                            BtnSize::Default,
+                            "Confirm",
+                            "Confirm encoding",
+                            None,
+                            move || {
+                                controls.commit(
+                                    Change::Encoding(
+                                        session.id,
+                                        selected.get_untracked(),
+                                        session.book.get(),
+                                    ),
+                                    None,
+                                    move |_| open.set(false),
+                                )
+                            },
+                        )
                     },
                 )),
         )
-        .child(error_line(move || controls.error.get()))
+        .child(error_banner(move || controls.error.get()))
         .into_element()
 }

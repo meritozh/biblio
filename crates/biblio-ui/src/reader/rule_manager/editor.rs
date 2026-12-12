@@ -173,25 +173,51 @@ pub(super) fn form(m: Manager, id: Option<String>, draft: RuleDraft) -> AnyEleme
                     "Example heading",
                     ui::text_field(sample).label("Example heading"),
                 )))
-                .child(outline("Test example", move || {
-                    let answer = ChapterRule::compile(&draft())
-                        .and_then(|r| r.probe(&sample.get_untracked()));
-                    result.set(match answer {
-                        Ok(Some(Heading::Volume)) => "Example · Volume".into(),
-                        Ok(Some(Heading::Chapter)) => "Example · Chapter".into(),
-                        Ok(None) => "Example · No match".into(),
-                        Err(e) => e.to_string(),
-                    })
-                })),
+                .child(action_labelled(
+                    Variant::Outline,
+                    BtnSize::Default,
+                    "Test example",
+                    "Test example",
+                    None,
+                    move || {
+                        let answer = ChapterRule::compile(&draft())
+                            .and_then(|r| r.probe(&sample.get_untracked()));
+                        result.set(match answer {
+                            Ok(Some(Heading::Volume)) => "Example · Volume".into(),
+                            Ok(Some(Heading::Chapter)) => "Example · Chapter".into(),
+                            Ok(None) => "Example · No match".into(),
+                            Err(e) => e.to_string(),
+                        })
+                    },
+                )),
         )
-        .child(note(move || SharedString::from(result.get())))
+        .child(when(
+            move || !result.get().is_empty(),
+            move || note(move || SharedString::from(result.get())),
+        ))
         .child(
-            wrap_row()
-                .justify_end()
-                .child(ghost("Cancel edit", move || m.editing.set(None)).disabled(saving))
-                .child(outline("Save and set default", move || save(true)).disabled(saving))
-                .child(primary("Save rule", move || save(false)).disabled(saving)),
+            view()
+                .pt_3()
+                .border_t_1()
+                .border_color(move || theme().border)
+                .child(
+                    wrap_row()
+                        .justify_end()
+                        .child(
+                            action_labelled(
+                                Variant::Ghost,
+                                BtnSize::Sm,
+                                "Cancel",
+                                "Cancel edit",
+                                None,
+                                move || m.editing.set(None),
+                            )
+                            .disabled(saving),
+                        )
+                        .child(outline("Save and set default", move || save(true)).disabled(saving))
+                        .child(primary("Save rule", move || save(false)).disabled(saving)),
+                ),
         )
-        .child(error_line(move || m.controls.error.get()))
+        .child(error_banner(move || m.controls.error.get()))
         .into_element()
 }

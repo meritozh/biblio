@@ -12,6 +12,18 @@ pub enum ScanError {
     Rule(#[from] RuleError),
 }
 
+fn is_heading_padding(c: char) -> bool {
+    c.is_whitespace()
+        || matches!(
+            c,
+            '\u{feff}' | '\u{200b}' | '\u{200c}' | '\u{200d}' | '\u{2060}' | '\u{2800}' | '\u{3164}'
+        )
+}
+
+fn trim_heading(text: &str) -> &str {
+    text.trim_matches(is_heading_padding)
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Title {
     Text(String),
@@ -27,8 +39,8 @@ impl Title {
     ) -> Result<Cow<'_, str>, ReadError> {
         check_stop(stop)?;
         match self {
-            Self::Text(text) => Ok(Cow::Borrowed(text.trim())),
-            Self::Source(range) => Ok(Cow::Owned(range.text(book, stop)?.trim().to_owned())),
+            Self::Text(text) => Ok(Cow::Borrowed(trim_heading(text))),
+            Self::Source(range) => Ok(Cow::Owned(trim_heading(&range.text(book, stop)?).to_owned())),
         }
     }
 }
@@ -86,7 +98,7 @@ struct Line<'a> {
 
 impl Line<'_> {
     fn title(&self, book: &TextBook) -> Title {
-        let trimmed = self.text.trim();
+        let trimmed = trim_heading(self.text);
         if trimmed.len() > 512 {
             Title::Source(LineRange::new(book, self.start, self.end))
         } else {

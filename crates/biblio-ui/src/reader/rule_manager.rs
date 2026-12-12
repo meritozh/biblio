@@ -7,11 +7,11 @@ mod editor;
 use super::{
     contents,
     controls::{Change, Controls},
-    kit::{caption, counted, error_line, ghost, note, outline, primary, wrap_row},
+    kit::{action_labelled, caption, counted, error_banner, error_line, note, outline, primary, wrap_row},
     lane::Lane,
     session::ReaderSession,
 };
-use crate::ui::{self, BadgeVariant};
+use crate::ui::{self, BadgeVariant, BtnSize, Icon, Variant};
 use biblio_core::text_reader::{
     rules::{AUTO_ID, Contents, PatternMode, RuleDraft, SavedRule, builtin_rule, preset_example},
     store::{BookRule, DefaultRule, Preference, RuleEdit},
@@ -82,6 +82,18 @@ impl Manager {
             }
         });
         let rules = computed(move || state.get().rules.clone());
+        let active_id = computed(move || {
+            let s = state.get();
+            let rule = if self.controls.session.is_some() {
+                s.effective_rule()
+            } else {
+                s.default_rule.clone()
+            };
+            match rule {
+                DefaultRule::Auto => AUTO_ID.to_owned(),
+                DefaultRule::Fixed(id) => id,
+            }
+        });
         view()
             .gap_4()
             .child(
@@ -91,61 +103,99 @@ impl Manager {
                     .justify_between()
                     .gap_3()
                     .child(
-                        text(move || {
-                            let s = state.get();
-                            let name = |r: &DefaultRule| match r {
-                                DefaultRule::Auto => AUTO_NAME.into(),
-                                DefaultRule::Fixed(id) => s
-                                    .rules
-                                    .iter()
-                                    .find(|r| &r.id == id)
-                                    .map(|r| r.draft.name.clone())
-                                    .unwrap_or_default(),
-                            };
-                            SharedString::from(if self.controls.session.is_some() {
-                                format!(
-                                    "Default · {}   This book · {}",
-                                    name(&s.default_rule),
-                                    name(&s.effective_rule())
-                                )
-                            } else {
-                                format!("Default · {}", name(&s.default_rule))
-                            })
-                        })
-                        .text_sm()
-                        .text_color(move || theme().muted_foreground),
+                        view()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .px_3()
+                            .py_1p5()
+                            .rounded_lg()
+                            .border_1()
+                            .border_color(move || theme().border)
+                            .bg(move || theme().card)
+                            .child(
+                                text(move || {
+                                    let s = state.get();
+                                    let name = |r: &DefaultRule| match r {
+                                        DefaultRule::Auto => AUTO_NAME.into(),
+                                        DefaultRule::Fixed(id) => s
+                                            .rules
+                                            .iter()
+                                            .find(|r| &r.id == id)
+                                            .map(|r| r.draft.name.clone())
+                                            .unwrap_or_default(),
+                                    };
+                                    SharedString::from(if self.controls.session.is_some() {
+                                        format!(
+                                            "Default · {}   This book · {}",
+                                            name(&s.default_rule),
+                                            name(&s.effective_rule())
+                                        )
+                                    } else {
+                                        format!("Default · {}", name(&s.default_rule))
+                                    })
+                                })
+                                .text_xs()
+                                .text_color(move || ui::token("on-surface-variant"))
+                                .number_of_lines(1),
+                            ),
                     )
-                    .child(outline("New rule", move || {
-                        self.editing.set(Some((None, editor::blank())))
-                    })),
+                    .child(action_labelled(
+                        Variant::Default,
+                        BtnSize::Sm,
+                        "New rule",
+                        "New rule",
+                        Some(Icon::Plus),
+                        move || self.editing.set(Some((None, editor::blank()))),
+                    )),
             )
-            .child(dynamic(move || {
-                selected_rule.get().map_or_else(
-                    || view().into_element(),
-                    |(id, rule)| untracked(|| self.inspector(id, rule)),
-                )
-            }))
-            .child(error_line(move || self.controls.error.get()))
+            .child(when(
+                move || selected_rule.with(|r| r.is_some()),
+                move || {
+                    dynamic(move || {
+                        selected_rule.get().map_or_else(
+                            || view().into_element(),
+                            |(id, rule)| untracked(|| self.inspector(id, rule)),
+                        )
+                    })
+                },
+            ))
+            .child(error_banner(move || self.controls.error.get()))
             .child(dynamic(move || {
                 let rules = rules.get();
                 untracked(|| {
-                    view()
-                        .flex_row()
-                        .flex_wrap()
-                        .gap_2()
-                        .child(self.card(AUTO_ID, AUTO_NAME, None))
-                        .children(
-                            rules
-                                .iter()
-                                .map(|rule| self.card(&rule.id, &rule.draft.name, Some(rule)))
-                                .collect::<Vec<_>>(),
-                        )
+                    let mut items: Vec<(String, String, Option<SavedRule>)> =
+                        vec![(AUTO_ID.into(), AUTO_NAME.into(), None)];
+                    items.extend(
+                        rules
+                            .into_iter()
+                            .map(|r| (r.id.clone(), r.draft.name.clone(), Some(r))),
+                    );
+                    let rows = items
+                        .chunks(3)
+                        .map(|chunk| {
+                            let mut row = view().flex_row().gap_3().w_full();
+                            for (id, name, rule) in chunk {
+                                row = row.child(self.card(id, name, rule.as_ref(), active_id));
+                            }
+                            for _ in chunk.len()..3 {
+                                row = row.child(view().flex_1().min_w(px(0.0)));
+                            }
+                            row
+                        })
+                        .collect::<Vec<_>>();
+                    view().gap_3().children(rows)
                 })
             }))
             .into_element()
     }
 
-    fn card(self, id: &str, name: &str, rule: Option<&SavedRule>) -> AnyElement {
+    fn card(
+        self,
+        id: &str,
+        name: &str,
+        rule: Option<&SavedRule>,
+        active_id: Memo<String>,
+    ) -> AnyElement {
         let is_modified = rule
             .is_some_and(|r| builtin_rule(&r.id).is_some_and(|base| base.draft != r.draft));
         let show_preset_example = rule.is_some_and(|r| {
@@ -155,13 +205,48 @@ impl Manager {
         });
         let id = stored(id.to_owned());
         let on = move || self.selected.get().as_ref() == Some(&id.get());
+        let is_active = move || active_id.get() == id.get();
+        let header = view()
+            .w_full()
+            .min_w(px(0.0))
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap_1p5()
+            .child(
+                ui::field_label(name.to_owned())
+                    .text_left()
+                    .number_of_lines(1)
+                    .flex_1()
+                    .min_w(px(0.0)),
+            )
+            .child(is_modified.then(|| {
+                ui::mono("Modified")
+                    .text_size(px(10.0))
+                    .text_color(move || theme().muted_foreground)
+            }))
+            .child(when(is_active, move || {
+                view()
+                    .size(px(6.0))
+                    .rounded_full()
+                    .bg(move || theme().primary)
+                    .flex_shrink_0()
+            }));
         let mut card = button()
-            .w(px(196.0))
+            .flex_1()
+            .min_w(px(0.0))
+            .min_h(px(if self.controls.session.is_some() {
+                96.0
+            } else {
+                72.0
+            }))
             .items_start()
-            .gap_1()
-            .p_3()
+            .justify_between()
+            .gap_2()
+            .p(px(14.0))
             .rounded_xl()
             .border_1()
+            .overflow_hidden()
             .accessibility_label(name.to_owned())
             .selected(on)
             .border_color(move || theme().border)
@@ -172,42 +257,54 @@ impl Manager {
                 s.border_color(move || theme().primary)
                     .bg(move || theme().primary.opacity(0.08))
             })
-            .on_press(move || self.selected.set(Some(id.get())))
-            .child(
-                view()
-                    .w_full()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .gap_1p5()
-                    .child(
-                        ui::field_label(name.to_owned())
-                            .number_of_lines(1)
-                            .flex_1()
-                            .min_w(px(0.0)),
-                    )
-                    .child(is_modified.then(|| {
-                        ui::mono("Modified")
-                            .text_size(px(10.0))
-                            .text_color(move || theme().muted_foreground)
-                    })),
-            );
+            .on_press(move || self.selected.set(Some(id.get())));
         if let Some(s) = self.controls.session {
             card = card.child(dynamic(move || {
                 let Some(survey) = s.survey.get() else {
-                    return caption(move || SharedString::from(s.scan_status.get())).into_element();
+                    return view()
+                        .w_full()
+                        .min_w(px(0.0))
+                        .gap_1p5()
+                        .child(header.clone())
+                        .child(
+                            caption(move || SharedString::from(s.scan_status.get()))
+                                .text_left()
+                                .w_full()
+                                .min_w(px(0.0)),
+                        )
+                        .into_element();
                 };
                 let Some(card) = survey.cards.iter().find(|c| c.id == id.get()) else {
-                    return caption("Scanning chapters…").into_element();
+                    return view()
+                        .w_full()
+                        .min_w(px(0.0))
+                        .gap_1p5()
+                        .child(header.clone())
+                        .child(caption("Scanning chapters…").text_left().w_full().min_w(px(0.0)))
+                        .into_element();
                 };
                 let stats = match &card.stats {
                     Ok(stats) => stats,
                     Err(e) => {
                         let e = e.to_string();
-                        return error_line(move || e.clone()).text_xs().into_element();
+                        return view()
+                            .w_full()
+                            .min_w(px(0.0))
+                            .gap_1p5()
+                            .child(header.clone())
+                            .child(
+                                error_line(move || e.clone())
+                                    .text_xs()
+                                    .text_left()
+                                    .w_full()
+                                    .min_w(px(0.0)),
+                            )
+                            .into_element();
                     }
                 };
                 let counts = view()
+                    .w_full()
+                    .min_w(px(0.0))
                     .flex_row()
                     .items_center()
                     .gap_1p5()
@@ -215,27 +312,80 @@ impl Manager {
                     .child((stats.volumes > 0).then(|| {
                         caption(format!("· {}", counted(stats.volumes, "volume", "volumes")))
                     }));
-                let mut details = view().gap_0p5().child(counts);
+                let mut top = view()
+                    .w_full()
+                    .min_w(px(0.0))
+                    .items_start()
+                    .gap_1()
+                    .child(header.clone())
+                    .child(counts);
                 if card.id == AUTO_ID {
                     let detected = survey
                         .cards
                         .iter()
                         .find(|r| Some(&r.id) == survey.detected.as_ref())
                         .map_or("No matching preset", |r| r.name.as_str());
-                    details = details.child(caption(format!("Detected · {detected}")));
+                    top = top.child(
+                        caption(format!("Detected · {detected}"))
+                            .text_left()
+                            .w_full()
+                            .min_w(px(0.0))
+                            .number_of_lines(1),
+                    );
                 }
-                details = match stats.example.clone() {
-                    Some(example) => details.child(untracked(|| {
+                let example = match stats.example.clone() {
+                    Some(example) => untracked(|| {
                         contents::title_text(s, example, |s| {
-                            caption(s).italic().number_of_lines(1).into_element()
+                            caption(s)
+                                .italic()
+                                .text_left()
+                                .w_full()
+                                .min_w(px(0.0))
+                                .number_of_lines(1)
+                                .into_element()
                         })
-                    })),
-                    None => details.child(caption("No matching example")),
+                    }),
+                    None => caption("No matching example")
+                        .text_left()
+                        .w_full()
+                        .min_w(px(0.0))
+                        .number_of_lines(1)
+                        .into_element(),
                 };
-                details.into_element()
+                view()
+                    .w_full()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .justify_between()
+                    .gap_2()
+                    .child(top)
+                    .child(
+                        view()
+                            .w_full()
+                            .min_w(px(0.0))
+                            .overflow_hidden()
+                            .child(example),
+                    )
+                    .into_element()
             }));
-        } else if show_preset_example && let Some(example) = preset_example(&id.get()) {
-            card = card.child(caption(example).italic().number_of_lines(1));
+        } else {
+            card = card.child(header);
+            if show_preset_example && let Some(example) = preset_example(&id.get()) {
+                card = card.child(
+                    view()
+                        .w_full()
+                        .min_w(px(0.0))
+                        .overflow_hidden()
+                        .child(
+                            caption(example)
+                                .italic()
+                                .text_left()
+                                .w_full()
+                                .min_w(px(0.0))
+                                .number_of_lines(1),
+                        ),
+                );
+            }
         }
         card.into_element()
     }
@@ -276,7 +426,7 @@ impl Manager {
                 .rounded_lg()
                 .border_1()
                 .border_color(move || theme().border)
-                .bg(move || theme().card)
+                .bg(move || theme().background)
                 .child(
                     view()
                         .flex_row()
@@ -329,7 +479,7 @@ impl Manager {
             .rounded_xl()
             .border_1()
             .border_color(move || theme().border)
-            .bg(move || theme().muted.opacity(0.4))
+            .bg(move || theme().card)
             .child(
                 view()
                     .flex_row()
@@ -346,7 +496,14 @@ impl Manager {
                             .child(ui::serif_text(name).text_xl().number_of_lines(1))
                             .child(header_badge),
                     )
-                    .child(ghost("Cancel selection", move || self.selected.set(None))),
+                    .child(action_labelled(
+                        Variant::Ghost,
+                        BtnSize::Sm,
+                        "Close",
+                        "Cancel selection",
+                        None,
+                        move || self.selected.set(None),
+                    )),
             )
             .child(summary)
             .child(actions);
@@ -446,6 +603,7 @@ impl Manager {
                             contents::list(session, result, None)
                                 .h(px(168.0))
                                 .px_3()
+                                .py_1()
                                 .rounded_lg()
                                 .border_1()
                                 .border_color(move || theme().border)

@@ -475,17 +475,53 @@ impl ReaderSession {
                 focus();
             }
         });
+        let encoding_summary = move || {
+            let auto = self
+                .state
+                .get()
+                .book
+                .as_ref()
+                .is_none_or(|b| b.encoding.is_none());
+            let name = encoding::label(self.book.with(|b| b.encoding()));
+            if auto {
+                SharedString::from(format!("Auto · {name}"))
+            } else {
+                SharedString::from(name)
+            }
+        };
         let settings = move || {
             view()
-                .gap_4()
+                .gap_5()
                 .child(controls.panel())
                 .child(ui::separator())
-                .child(outline("Book encoding", move || {
-                    if compact() {
-                        open_settings.set(false);
-                    }
-                    open_encoding.set(true);
-                }))
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap_4()
+                        .child(
+                            view().flex_1().min_w(px(0.0)).child(
+                                super::kit::section_heading("Text encoding", encoding_summary),
+                            ),
+                        )
+                        .child(
+                            super::kit::action_labelled(
+                                ui::Variant::Outline,
+                                ui::BtnSize::Sm,
+                                "Change",
+                                "Book encoding",
+                                None,
+                                move || {
+                                    if compact() {
+                                        open_settings.set(false);
+                                    }
+                                    open_encoding.set(true);
+                                },
+                            )
+                            .flex_shrink_0(),
+                        ),
+                )
         };
         let contents = move || super::contents::list(self, self.contents, Some(open_contents));
         view()
@@ -573,7 +609,7 @@ impl ReaderSession {
                                 scroll()
                                     .flex_1()
                                     .min_h(px(0.0))
-                                    .child(view().px_4().pb_6().child(settings())),
+                                    .child(view().px_4().pt_5().pb_6().child(settings())),
                             )
                             .border_l_1()
                             .border_color(move || theme().border)

@@ -1457,3 +1457,107 @@ fn trims_toc_titles_and_edits_and_resets_builtin_volume_rules() -> Result<(), St
     w.wait_for(&toc_item("第二章\u{3000}风云再起"))?;
     Ok(())
 }
+
+#[test]
+fn reading_settings_and_chapter_rules_layout_alignment() -> Result<(), String> {
+    let source = "\u{0020} 第一章 告别与重逢的漫长旅途标题超长截断左对齐检查\n正文一\n\
+                    \u{3000}\u{3000}第一回 风起云涌山河万里长标题同样需要严格左对齐\n正文二\n";
+    let books = Books::new(&[("LayoutBook", source.as_bytes())]);
+    let mut w = books.window();
+    open(&mut w, "LayoutBook")?;
+    w.wait_for("text:1 chapter")?;
+
+    click(&mut w, "Reading settings")?;
+    w.wait_for("text:READING SETTINGS")?;
+    w.wait_for("text:Typography")?;
+    w.wait_for("label:Book encoding")?;
+    let screen = w.screen();
+    let rs_header = screen
+        .layout("text:READING SETTINGS")?
+        .ok_or("missing READING SETTINGS header")?;
+    let typography = screen
+        .layout("text:Typography")?
+        .ok_or("missing Typography title")?;
+    assert!(
+        typography.bounds.origin.y.0 - (rs_header.bounds.origin.y.0 + rs_header.bounds.size.height.0)
+            >= 20.0,
+        "expected top breathing room below READING SETTINGS header"
+    );
+    let change_encoding = screen
+        .layout("label:Book encoding")?
+        .ok_or("missing Book encoding button")?;
+    assert!(
+        change_encoding.bounds.size.width.0 < 120.0,
+        "expected compact Book encoding action button, got width {}",
+        change_encoding.bounds.size.width.0
+    );
+
+    w.wait_for("role:button[Chapter rules]")?;
+    w.press("role:button[Chapter rules]")?;
+    w.wait_for("label:New rule")?;
+    w.wait_for("label:Auto-detect")?;
+    w.wait_for("label:Chinese chapters")?;
+    w.wait_for("label:Classic chapters")?;
+
+    let screen = w.screen();
+    let new_rule = screen
+        .layout("label:New rule")?
+        .ok_or("missing New rule button")?;
+    let auto_card = screen
+        .layout("label:Auto-detect")?
+        .ok_or("missing Auto-detect card")?;
+    let chinese_card = screen
+        .layout("label:Chinese chapters")?
+        .ok_or("missing Chinese chapters card")?;
+    let classic_card = screen
+        .layout("label:Classic chapters")?
+        .ok_or("missing Classic chapters card")?;
+
+    // No dead vertical gaps above the card grid.
+    let top_gap = auto_card.bounds.origin.y.0 - (new_rule.bounds.origin.y.0 + new_rule.bounds.size.height.0);
+    assert!(
+        (8.0..32.0).contains(&top_gap),
+        "expected tight vertical gap above grid, got {top_gap}"
+    );
+
+    // 3 equal-width cards spanning flush to the New rule right edge.
+    let new_rule_right = new_rule.bounds.origin.x.0 + new_rule.bounds.size.width.0;
+    let classic_right = classic_card.bounds.origin.x.0 + classic_card.bounds.size.width.0;
+    assert!(
+        (new_rule_right - classic_right).abs() < 2.0,
+        "expected right edge alignment: new_rule={new_rule_right}, classic={classic_right}"
+    );
+    assert!(
+        (auto_card.bounds.size.width.0 - chinese_card.bounds.size.width.0).abs() < 2.0
+            && (chinese_card.bounds.size.width.0 - classic_card.bounds.size.width.0).abs() < 2.0,
+        "expected equal card widths"
+    );
+
+    // Truncated example lines remain flush-left with card titles.
+    let ch_title = screen
+        .layout("label:Chinese chapters >> text:Chinese chapters")?
+        .ok_or("missing Chinese card title")?;
+    let ch_example = screen
+        .layout("label:Chinese chapters >> text:/第一章/")?
+        .ok_or("missing Chinese card example")?;
+    assert!(
+        (ch_title.bounds.origin.x.0 - ch_example.bounds.origin.x.0).abs() < 1.0,
+        "expected flush-left truncated Chinese example: title_x={}, ex_x={}",
+        ch_title.bounds.origin.x.0,
+        ch_example.bounds.origin.x.0
+    );
+
+    let cl_title = screen
+        .layout("label:Classic chapters >> text:Classic chapters")?
+        .ok_or("missing Classic card title")?;
+    let cl_example = screen
+        .layout("label:Classic chapters >> text:/第一回/")?
+        .ok_or("missing Classic card example")?;
+    assert!(
+        (cl_title.bounds.origin.x.0 - cl_example.bounds.origin.x.0).abs() < 1.0,
+        "expected flush-left truncated Classic example: title_x={}, ex_x={}",
+        cl_title.bounds.origin.x.0,
+        cl_example.bounds.origin.x.0
+    );
+    Ok(())
+}

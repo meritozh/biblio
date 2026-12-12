@@ -914,7 +914,13 @@ impl MangaSession {
                                 scroll()
                                     .flex_1()
                                     .min_h(px(0.0))
-                                    .child(view().px_4().pb_6().child(controls::session_panel(self))),
+                                    .child(
+                                        view()
+                                            .px_4()
+                                            .pt_5()
+                                            .pb_6()
+                                            .child(controls::session_panel(self)),
+                                    ),
                             )
                             .border_l_1()
                             .border_color(move || theme().border)

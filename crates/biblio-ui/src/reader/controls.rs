@@ -4,12 +4,15 @@
 
 use super::{
     fonts,
-    kit::{counted, dialog_frame, error_line, note, outline, primary, setting, tool},
+    kit::{
+        action_labelled, counted, dialog_frame, error_banner, error_line, note, section_heading,
+        stepper,
+    },
     navigation::ReaderNav,
     rule_manager,
     session::ReaderSession,
 };
-use crate::ui::{self, Choice, Icon, Segment};
+use crate::ui::{self, BtnSize, Choice, Icon, Segment, Variant};
 use biblio_core::text_reader::{
     book::{Encoding, TextBook},
     rules::{Contents, SavedRule},
@@ -266,7 +269,7 @@ impl Controls {
         self.commit(Change::Preference(p), None, |_| {});
     }
 
-    fn metric(self, metric: Metric) -> View {
+    fn metric_row(self, metric: Metric, card_surface: bool) -> View {
         let adjust = move |dir| {
             let value = self.desired.with(|ty| {
                 let v = metric.value(ty);
@@ -276,51 +279,49 @@ impl Controls {
             self.commit(Change::Metric(metric, value), None, |_| {});
         };
         let name = metric.name();
+        let lower = name.to_lowercase();
         view()
             .flex_row()
             .items_center()
             .justify_between()
-            .child(ui::field_label(name))
+            .gap_3()
+            .px(px(14.0))
+            .py(px(10.0))
             .child(
-                view()
-                    .flex_row()
-                    .items_center()
-                    .gap_1()
-                    .child(tool(
-                        format!("Decrease {}", name.to_lowercase()),
-                        Icon::Minus,
-                        move || adjust(-1.),
-                    ))
-                    .child(
-                        text(move || {
-                            SharedString::from(
-                                metric
-                                    .shown(*metric.value(&mut self.state.get().typography.clone())),
-                            )
-                        })
-                        .text_sm()
-                        .min_w(px(52.0))
-                        .text_center(),
-                    )
-                    .child(tool(
-                        format!("Increase {}", name.to_lowercase()),
-                        Icon::Plus,
-                        move || adjust(1.),
-                    )),
+                text(name)
+                    .text_size(px(13.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(move || theme().foreground),
             )
+            .child(stepper(
+                move || {
+                    metric.shown(*metric.value(&mut self.state.get().typography.clone()))
+                },
+                format!("Decrease {lower}"),
+                move || adjust(-1.),
+                format!("Increase {lower}"),
+                move || adjust(1.),
+                card_surface,
+            ))
     }
 
     /// The typography, Refine paragraphs and the chapter rules; Settings
     /// also shows how TXT files open.
     pub(super) fn panel(self) -> AnyElement {
+        let in_panel = self.session.is_some();
         let fonts = fonts::installed();
         let mut choices = vec![Choice::new("", "System font")];
         if let Ok(families) = &fonts {
             choices.extend(families.iter().map(|f| Choice::new(f.clone(), f.clone())));
         }
+        let fonts_err = fonts.err();
         let manager = signal(false);
-        let mut panel = view().gap_4();
-        if self.session.is_none() {
+        let mut panel = if in_panel {
+            view().gap_5()
+        } else {
+            view().gap_6()
+        };
+        if !in_panel {
             panel = panel.child(self.opening()).child(ui::separator());
         }
         let family = ui::select_field(
@@ -346,44 +347,92 @@ impl Controls {
                 |_| {},
             )
         });
-        panel = panel.child(
-            view()
-                .gap_3()
-                .child(section_title("Typography"))
-                .child(setting("Font family", family))
-                .child(fonts.err().map(note))
-                .child(self.metric(Metric::Size))
-                .child(self.metric(Metric::Leading))
-                .child(self.metric(Metric::Spacing))
-                .child(
-                    view()
-                        .flex_row()
-                        .child(outline("Reset typography", move || {
-                            self.desired.replace(Typography::default());
-                            self.prefer(Preference::ResetType);
-                        })),
-                ),
-        );
+        let typo_header = view()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .child(if in_panel {
+                section_title("Typography").into_element()
+            } else {
+                section_heading(
+                    "Typography",
+                    "Font family, size, line height, and letter spacing.",
+                )
+                .flex_1()
+                .min_w(px(0.0))
+                .into_element()
+            })
+            .child(action_labelled(
+                Variant::Ghost,
+                BtnSize::Sm,
+                "Reset",
+                "Reset typography",
+                Some(Icon::RefreshCw),
+                move || {
+                    self.desired.replace(Typography::default());
+                    self.prefer(Preference::ResetType);
+                },
+            ));
+        let typo_card = view()
+            .rounded_xl()
+            .border_1()
+            .border_color(move || theme().border)
+            .bg(move || {
+                if in_panel {
+                    theme().background
+                } else {
+                    theme().card
+                }
+            })
+            .overflow_hidden()
+            .child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .px(px(14.0))
+                    .py(px(10.0))
+                    .child(
+                        text("Font family")
+                            .text_size(px(13.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(move || theme().foreground),
+                    )
+                    .child(
+                        view()
+                            .w(px(if in_panel { 154.0 } else { 220.0 }))
+                            .flex_shrink_0()
+                            .child(family),
+                    ),
+            )
+            .child(fonts_err.map(|e| view().px(px(14.0)).pb_2().child(note(e))))
+            .child(ui::separator())
+            .child(self.metric_row(Metric::Size, in_panel))
+            .child(ui::separator())
+            .child(self.metric_row(Metric::Leading, in_panel))
+            .child(ui::separator())
+            .child(self.metric_row(Metric::Spacing, in_panel));
+        panel = panel.child(view().gap_3().child(typo_header).child(typo_card));
         panel
             .child(ui::separator())
             .child(
                 view()
                     .flex_row()
-                    .items_start()
+                    .items_center()
                     .justify_between()
                     .gap_4()
                     .child(
-                        view()
-                            .flex_1()
-                            .min_w(px(0.0))
-                            .child(ui::field_label("Refine paragraphs"))
-                            .child(ui::muted(
-                                "Merge blank lines and indent each paragraph by two characters.",
-                            ).text_xs()),
+                        view().flex_1().min_w(px(0.0)).child(section_heading(
+                            "Refine paragraphs",
+                            "Merge blank lines and indent each paragraph by two characters.",
+                        )),
                     )
                     .child(
                         ui::toggle_switch(move || self.collapse.get())
                             .accessibility_label("Refine paragraphs")
+                            .flex_shrink_0()
                             .on_change(move |on: &bool| {
                                 let next = *on;
                                 self.collapse.set(next);
@@ -394,14 +443,31 @@ impl Controls {
             .child(ui::separator())
             .child(
                 view()
-                    .gap_2()
-                    .child(section_title("Chapter rules"))
-                    .child(ui::muted(move || SharedString::from(self.rule_summary())).text_xs())
-                    .child(view().flex_row().child(outline("Chapter rules", move || {
-                        manager.set(true)
-                    }))),
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap_4()
+                    .child(
+                        view()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .child(section_heading("Chapter rules", move || {
+                                SharedString::from(self.rule_summary())
+                            })),
+                    )
+                    .child(
+                        action_labelled(
+                            Variant::Outline,
+                            BtnSize::Sm,
+                            "Manage",
+                            "Chapter rules",
+                            None,
+                            move || manager.set(true),
+                        )
+                        .flex_shrink_0(),
+                    ),
             )
-            .child(error_line(move || self.error.get()))
+            .child(error_banner(move || self.error.get()))
             .child(ui::modal(
                 move || manager.get(),
                 680.0,
@@ -453,11 +519,10 @@ impl Controls {
         let external = signal(saved.is_some());
         view()
             .gap_3()
-            .child(
-                view().child(section_title("Open TXT files")).child(
-                    ui::muted("Clicking a TXT file in the library opens it here.").text_xs(),
-                ),
-            )
+            .child(section_heading(
+                "Open TXT files",
+                "Clicking a TXT file in the library opens it here.",
+            ))
             .child(ui::segmented(
                 "TXT opening preference",
                 vec![
@@ -485,11 +550,18 @@ impl Controls {
                                 .placeholder("Application name or path")
                                 .flex_1(),
                         )
-                        .child(primary("Save external application", move || {
-                            self.prefer(Preference::Opener(TxtOpener::External(
-                                program.get_untracked(),
-                            )))
-                        }))
+                        .child(action_labelled(
+                            Variant::Default,
+                            BtnSize::Default,
+                            "Save",
+                            "Save external application",
+                            None,
+                            move || {
+                                self.prefer(Preference::Opener(TxtOpener::External(
+                                    program.get_untracked(),
+                                )))
+                            },
+                        ))
                 },
             ))
             .into_element()
@@ -507,16 +579,22 @@ fn section_title(title: &'static str) -> Text {
 pub(crate) fn settings_section() -> AnyElement {
     let tab = signal("text");
     view()
-        .gap_6()
-        .child(ui::segmented(
-            "Reader type",
-            vec![
-                Segment::new("text", "Text"),
-                Segment::new("manga", "Manga"),
-            ],
-            move || tab.get(),
-            move |key| tab.set(key),
-        ))
+        .gap_5()
+        .child(
+            view()
+                .pb_4()
+                .border_b_1()
+                .border_color(move || theme().border)
+                .child(ui::segmented(
+                    "Reader type",
+                    vec![
+                        Segment::new("text", "Text"),
+                        Segment::new("manga", "Manga"),
+                    ],
+                    move || tab.get(),
+                    move |key| tab.set(key),
+                )),
+        )
         .child(dynamic(move || match tab.get() {
             "manga" => untracked(super::manga::settings_section),
             _ => untracked(text_settings_section),

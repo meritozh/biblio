@@ -448,6 +448,23 @@ fn trims_whitespace_around_extracted_titles_and_counts_volumes() {
         contents.entries[2].title.resolve(&book, &stop).unwrap(),
         long_ch_body
     );
+
+    let padded_book = self::book(
+        "\u{feff}\u{3000}\u{3000}【序章】\u{200b}\u{2800}\n正文".as_bytes(),
+        Encoding::Utf8,
+    );
+    let padded_rule = ChapterRule::compile(&draft(PatternMode::Regex, ".*【.*】.*", None)).unwrap();
+    let padded_outline = outline(&padded_book, &padded_rule, &stop).unwrap();
+    assert_eq!(
+        padded_outline.entries[0].title.resolve(&padded_book, &stop).unwrap(),
+        "【序章】"
+    );
+    assert_eq!(
+        Title::Text("\u{feff}\u{3000}\u{3000}第一回 风起\u{3164}\u{2060}".into())
+            .resolve(&padded_book, &stop)
+            .unwrap(),
+        "第一回 风起"
+    );
 }
 
 #[test]
