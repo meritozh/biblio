@@ -8,23 +8,9 @@ use super::{
 use crate::Library;
 use sqlx::{Row, SqliteConnection, types::Json};
 
-/// How comic archives open from the library.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum MangaOpener {
-    BuiltIn,
-    External(String),
-}
-
-impl MangaOpener {
-    fn from_program(program: Option<String>) -> Self {
-        program.map_or(Self::BuiltIn, Self::External)
-    }
-}
-
 /// Global manga reader preferences (`manga_preferences` id = 1).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MangaPreferences {
-    pub opener: MangaOpener,
     pub page_mode: PageMode,
     pub direction: ReadingDirection,
     pub fit_mode: FitMode,
@@ -36,7 +22,6 @@ pub struct MangaPreferences {
 impl Default for MangaPreferences {
     fn default() -> Self {
         Self {
-            opener: MangaOpener::BuiltIn,
             page_mode: PageMode::Double,
             direction: ReadingDirection::Rtl,
             fit_mode: FitMode::Contain,
@@ -91,7 +76,6 @@ impl MangaReaderState {
 /// Global preference edits.
 #[derive(Clone, Debug)]
 pub enum MangaPreferenceEdit {
-    Opener(MangaOpener),
     PageMode(PageMode),
     Direction(ReadingDirection),
     FitMode(FitMode),
@@ -148,21 +132,12 @@ impl MangaStore {
         Self { db }
     }
 
-    /// Reads only the global comic-opening preference.
-    pub async fn opener(&self) -> Result<MangaOpener, MangaStoreError> {
-        let program: Option<String> =
-            sqlx::query_scalar("SELECT external_app FROM manga_preferences WHERE id = 1")
-                .fetch_one(&self.db.pool)
-                .await?;
-        Ok(MangaOpener::from_program(program))
-    }
-
     /// Loads global manga preferences and, when `file` is `Some`, that file's
     /// per-book reading position and overrides.
     pub async fn load(&self, file: Option<i64>) -> Result<MangaReaderState, MangaStoreError> {
         let mut tx = self.db.pool.begin().await?;
         let prefs_row = sqlx::query(
-            "SELECT external_app, page_mode, direction, fit_mode, first_page_single, page_gap, background
+            "SELECT page_mode, direction, fit_mode, first_page_single, page_gap, background
              FROM manga_preferences WHERE id = 1",
         )
         .fetch_one(&mut *tx)
@@ -175,7 +150,6 @@ impl MangaStore {
         let page_gap_raw: i64 = prefs_row.try_get("page_gap")?;
 
         let prefs = MangaPreferences {
-            opener: MangaOpener::from_program(prefs_row.try_get("external_app")?),
             page_mode: PageMode::parse(&page_mode_raw).unwrap_or_default(),
             direction: ReadingDirection::parse(&direction_raw).unwrap_or_default(),
             fit_mode: FitMode::parse(&fit_mode_raw).unwrap_or_default(),
@@ -199,17 +173,6 @@ impl MangaStore {
         change: MangaPreferenceEdit,
     ) -> Result<(), MangaStoreError> {
         let update = match change {
-            MangaPreferenceEdit::Opener(opener) => {
-                let program = match opener {
-                    MangaOpener::BuiltIn => None,
-                    MangaOpener::External(program) if program.trim().is_empty() => {
-                        return Err(MangaStoreError::Invalid("Choose an external application"));
-                    }
-                    MangaOpener::External(program) => Some(program),
-                };
-                sqlx::query("UPDATE manga_preferences SET external_app = ? WHERE id = 1")
-                    .bind(program)
-            }
             MangaPreferenceEdit::PageMode(mode) => {
                 sqlx::query("UPDATE manga_preferences SET page_mode = ? WHERE id = 1")
                     .bind(mode.as_str())
@@ -352,14 +315,6 @@ mod tests {
         // Validation guards
         assert!(matches!(
             store
-                .edit_preference(MangaPreferenceEdit::Opener(MangaOpener::External(
-                    "   ".into()
-                )))
-                .await,
-            Err(MangaStoreError::Invalid(_))
-        ));
-        assert!(matches!(
-            store
                 .edit_preference(MangaPreferenceEdit::PageGap(60))
                 .await,
             Err(MangaStoreError::Invalid(_))
@@ -371,12 +326,6 @@ mod tests {
 
         // Update global preferences
         store
-            .edit_preference(MangaPreferenceEdit::Opener(MangaOpener::External(
-                "YACReader".into(),
-            )))
-            .await
-            .unwrap();
-        store
             .edit_preference(MangaPreferenceEdit::PageGap(12))
             .await
             .unwrap();
@@ -384,10 +333,6 @@ mod tests {
             .edit_preference(MangaPreferenceEdit::Background(StageBackground::Black))
             .await
             .unwrap();
-        assert_eq!(
-            store.opener().await.unwrap(),
-            MangaOpener::External("YACReader".into())
-        );
 
         // Save per-book position & overrides without altering global RTL default
         let stamp = MangaSourceStamp {

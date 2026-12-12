@@ -1,12 +1,11 @@
 //! The Text Reader in the real window, on temp profiles holding TXT files
 //! the tests write: opening from the library and back, resuming, the
-//! outline, find, chapter rules, encodings, the Settings section and the
-//! external application.
+//! outline, find, chapter rules, encodings, and the Settings section.
 
 use biblio_core::{
     Library,
     commands::{
-        cache::{CopyState, ExternalOpener},
+        cache::CopyState,
         category::category_create,
         file::create_replace::{file_create, file_get},
         settings::settings_set,
@@ -15,7 +14,7 @@ use biblio_core::{
         CancellationToken,
         book::{Encoding, ReadingPosition, TextBook},
         rules,
-        store::{BookEdit, BookRule, DefaultRule, ReaderState, ReaderStore, TxtOpener},
+        store::{BookEdit, BookRule, DefaultRule, ReaderState, ReaderStore},
     },
 };
 use biblio_ui::reader::{FontFamilies, OpenServices, Scanner};
@@ -172,6 +171,16 @@ fn click(w: &mut Headless, label: &str) -> Result<(), String> {
     w.press(&selector)
 }
 
+fn toc_item(title: &str) -> String {
+    format!("label:Table of contents >> role:button[{title}]")
+}
+
+fn click_toc(w: &mut Headless, title: &str) -> Result<(), String> {
+    let selector = toc_item(title);
+    w.wait_for(&selector)?;
+    w.press(&selector)
+}
+
 /// Presses the book's card in the library.
 fn open(w: &mut Headless, name: &str) -> Result<(), String> {
     click(w, &format!("View {name}"))
@@ -180,18 +189,6 @@ fn open(w: &mut Headless, name: &str) -> Result<(), String> {
 /// Lets the window run a moment (a late result would show by then).
 fn pause(w: &mut Headless) {
     let _ = w.wait_until("a moment passes", Duration::from_millis(400), |_| false);
-}
-
-/// Runs the window until `done` holds (for effects outside the screen).
-fn until(w: &mut Headless, what: &str, done: impl Fn() -> bool) -> Result<(), String> {
-    let deadline = std::time::Instant::now() + WAIT;
-    while !done() {
-        if std::time::Instant::now() > deadline {
-            return Err(format!("{what} never happened"));
-        }
-        let _ = w.wait_until(what, Duration::from_millis(50), |_| false);
-    }
-    Ok(())
 }
 
 fn back(w: &mut Headless) -> Result<(), String> {
@@ -330,8 +327,8 @@ fn jumps_through_the_outline_of_chinese_chapters() -> Result<(), String> {
     w.wait_for("label:序言")?;
     w.wait_for("text:3 chapters")?;
     click(&mut w, "Contents")?;
-    w.wait_for("label:/^扉页 ·/")?;
-    click(&mut w, "/^第三章 归途 ·/")?;
+    w.wait_for(&toc_item("扉页"))?;
+    click_toc(&mut w, "第三章 归途")?;
     w.wait_for("id:reader-viewport >> text:第三章 归途")?;
     w.wait_for("id:reader-viewport >> label:/^段落3-000/")?;
     w.wait_until("the heading is set larger and bolder", WAIT, |s| {
@@ -340,7 +337,7 @@ fn jumps_through_the_outline_of_chinese_chapters() -> Result<(), String> {
         matches!((title, body), (Ok(t), Ok(b)) if t.font_size > b.font_size && t.font_weight > b.font_weight)
     })?;
     // Back to the text before the first chapter.
-    click(&mut w, "/^扉页 ·/")?;
+    click_toc(&mut w, "扉页")?;
     w.wait_for("id:reader-viewport >> label:序言")?;
     Ok(())
 }
@@ -402,12 +399,12 @@ fn previews_a_rule_then_applies_it_to_the_book() -> Result<(), String> {
     w.wait_for("text:Detected · English chapters")?;
     click(&mut w, "Numbers only")?;
     w.wait_for("text:Preview · 2 chapters")?;
-    w.wait_for("text:1 · 3")?;
+    w.wait_for("label:Preview contents >> text:1")?;
     // Cancelling the preview keeps the outline.
     click(&mut w, "Cancel selection")?;
     click(&mut w, "Close chapter rules")?;
     click(&mut w, "Contents")?;
-    w.wait_for("label:Chapter 1 · 10")?;
+    w.wait_for(&toc_item("Chapter 1"))?;
     rules_dialog(&mut w)?;
     click(&mut w, "Numbers only")?;
     w.wait_for("text:Preview · 2 chapters")?;
@@ -415,7 +412,7 @@ fn previews_a_rule_then_applies_it_to_the_book() -> Result<(), String> {
     w.wait_for("text:Default · Auto-detect   This book · Numbers only")?;
     click(&mut w, "Close chapter rules")?;
     click(&mut w, "Contents")?;
-    w.wait_for("label:2 · 1")?;
+    w.wait_for(&toc_item("2"))?;
     drop(w);
     let saved = books.eventually("the book's rule", |s| {
         s.book.as_ref().is_some_and(|b| b.rule != BookRule::Inherit)
@@ -459,9 +456,9 @@ fn creates_tests_applies_and_deletes_a_template_rule() -> Result<(), String> {
     click(&mut w, "Close chapter rules")?;
     w.wait_for("text:2 chapters")?;
     click(&mut w, "Contents")?;
-    w.wait_for("label:Volume 1 · 0")?;
+    w.wait_for(&toc_item("Volume 1"))?;
     // The chapter runs to the next heading of this rule.
-    w.wait_for("label:Act 2 · 10")?;
+    w.wait_for(&toc_item("Act 2"))?;
 
     // Deleting it returns the book to the global default.
     rules_dialog(&mut w)?;
@@ -471,7 +468,7 @@ fn creates_tests_applies_and_deletes_a_template_rule() -> Result<(), String> {
     click(&mut w, "Close chapter rules")?;
     w.wait_for("text:1 chapter")?;
     click(&mut w, "Contents")?;
-    w.wait_for("label:Chapter 1 · 1")?;
+    w.wait_for(&toc_item("Chapter 1"))?;
     drop(w);
     let state = books.eventually("the rule gone", |s| {
         s.book.as_ref().is_some_and(|b| b.rule == BookRule::Inherit)
@@ -532,7 +529,7 @@ fn opens_a_gbk_book_with_chinese_chapters_by_detection() -> Result<(), String> {
     w.wait_for("id:reader-viewport >> label:清晨的雨落在石阶上。")?;
     w.wait_for("text:2 chapters")?;
     click(&mut w, "Contents")?;
-    w.wait_for("label:第二章 渡口 · 12")?;
+    w.wait_for(&toc_item("第二章 渡口"))?;
     Ok(())
 }
 
@@ -549,6 +546,7 @@ fn settings_and_the_reader_share_the_reading_preferences() -> Result<(), String>
     let mut w = books
         .window_with(|| provide_context(FontFamilies(vec!["Test Reader Serif".into()].into())));
     settings_reader(&mut w)?;
+    assert!(!w.screen().matches("label:External application")?);
     click(&mut w, "Font family")?;
     w.press("text:Test Reader Serif")?;
     click(&mut w, "Increase font size")?;
@@ -593,51 +591,6 @@ fn settings_and_the_reader_share_the_reading_preferences() -> Result<(), String>
     Ok(())
 }
 
-struct Launcher(Arc<Mutex<Vec<(PathBuf, String)>>>);
-
-impl ExternalOpener for Launcher {
-    fn launch(&self, path: &Path, program: Option<&str>) -> Result<(), String> {
-        self.0
-            .lock()
-            .unwrap()
-            .push((path.to_owned(), program.unwrap_or_default().into()));
-        Ok(())
-    }
-}
-
-#[test]
-fn the_external_application_opens_txt_without_the_reader() -> Result<(), String> {
-    let books = Books::new(&[("Book", b"Built-in text")]);
-    let calls = Arc::new(Mutex::new(Vec::new()));
-    let launched = calls.clone();
-    let mut w = books.window_with(move || {
-        provide_context(OpenServices {
-            launcher: Rc::new(Launcher(launched.clone())),
-            ..Default::default()
-        })
-    });
-    settings_reader(&mut w)?;
-    click(&mut w, "External application")?;
-    w.type_text("label:Application name or path", "Example Reader")?;
-    click(&mut w, "Save external application")?;
-    click(&mut w, "Close")?;
-    open(&mut w, "Book")?;
-    until(&mut w, "the program opens the book", || {
-        calls.lock().unwrap().len() == 1
-    })?;
-    assert!(!w.screen().matches("id:reader")?);
-    assert_eq!(
-        *calls.lock().unwrap(),
-        vec![(books.paths[0].1.clone(), "Example Reader".into())]
-    );
-    drop(w);
-    assert_eq!(
-        books.state(0).opener,
-        TxtOpener::External("Example Reader".into())
-    );
-    Ok(())
-}
-
 #[test]
 fn a_remote_book_waits_for_its_download_retries_and_goes_back() -> Result<(), String> {
     let books = Books::new(&[("Book", b"Downloaded words")]);
@@ -655,7 +608,6 @@ fn a_remote_book_waits_for_its_download_retries_and_goes_back() -> Result<(), St
                 let rx = source.subscribe();
                 Box::pin(async move { Ok(rx) })
             }),
-            ..Default::default()
         })
     });
     open(&mut w, "Book")?;
@@ -862,10 +814,10 @@ fn jumps_across_and_within_overlapping_windows_after_scrolling_deep() -> Result<
     open(&mut w, "Long Journey")?;
     w.wait_for("text:22 chapters")?;
     click(&mut w, "Contents")?;
-    w.wait_for("label:/^第12章 卷中记事 ·/")?;
+    w.wait_for(&toc_item("第12章 卷中记事"))?;
 
     // Scroll deep first so `vp.offset` is large before jumping.
-    click(&mut w, "/^第12章 卷中记事 ·/")?;
+    click_toc(&mut w, "第12章 卷中记事")?;
     w.wait_for("id:reader-viewport >> label:/^段落12-000/")?;
     w.press("label:Book text")?;
     for _ in 0..8 {
@@ -875,7 +827,7 @@ fn jumps_across_and_within_overlapping_windows_after_scrolling_deep() -> Result<
 
     // Jump to a distant later chapter across read windows, then verify it landed
     // near the top of the viewport and upward scrolling loads the previous window.
-    click(&mut w, "/^第21章 卷中记事 ·/")?;
+    click_toc(&mut w, "第21章 卷中记事")?;
     w.wait_for("id:reader-viewport >> label:/^段落21-000/")?;
     w.wait_until("chapter 21 heading is near viewport top", WAIT, |s| {
         let Ok(Some(vp)) = s.layout("id:reader-viewport") else {
@@ -892,7 +844,7 @@ fn jumps_across_and_within_overlapping_windows_after_scrolling_deep() -> Result<
 
     // Jump backward to an earlier chapter that is ALREADY inside the loaded
     // overlapping window: reordering keys must not leave the old chapter pinned.
-    click(&mut w, "/^第19章 卷中记事 ·/")?;
+    click_toc(&mut w, "第19章 卷中记事")?;
     w.wait_for("id:reader-viewport >> label:/^段落19-000/")?;
     w.wait_until("chapter 19 heading is near viewport top", WAIT, |s| {
         let Ok(Some(vp)) = s.layout("id:reader-viewport") else {
@@ -910,7 +862,7 @@ fn jumps_across_and_within_overlapping_windows_after_scrolling_deep() -> Result<
         w.press_key("pagedown")?;
     }
     w.wait_for_gone("id:reader-viewport >> text:第19章 卷中记事", WAIT)?;
-    click(&mut w, "/^第19章 卷中记事 ·/")?;
+    click_toc(&mut w, "第19章 卷中记事")?;
     w.wait_until("chapter 19 returns to viewport top on second click", WAIT, |s| {
         let Ok(Some(vp)) = s.layout("id:reader-viewport") else {
             return false;
@@ -1336,6 +1288,218 @@ fn preserves_mid_paragraph_position_across_narrow_resize_and_multi_segment_scrol
     assert!(
         (bottom - vp_top).abs() < 250.0,
         "expected reflow to stay near segment 0 bottom ({vp_top}), got {bottom}"
+    );
+    Ok(())
+}
+
+#[test]
+fn trims_toc_titles_and_edits_and_resets_builtin_volume_rules() -> Result<(), String> {
+    let source = "\u{3000}第一卷 江湖初起\u{3000}\n\
+                    \u{0020} 第一章 初入江湖  \n正文甲\n\
+                    \t第二章\u{3000}风云再起\t\n正文乙\n\
+                    部二 隐世风云\n\
+                    \u{3000}\u{3000}第三章 归隐\n正文丙\n";
+    let books = Books::new(&[("TrimAndEdit", source.as_bytes())]);
+    let mut w = books.window();
+    open(&mut w, "TrimAndEdit")?;
+    w.wait_for("text:3 chapters")?;
+    click(&mut w, "Contents")?;
+    w.wait_for(&toc_item("第一卷 江湖初起"))?;
+    w.wait_for(&toc_item("第一章 初入江湖"))?;
+    w.wait_for(&toc_item("第二章\u{3000}风云再起"))?;
+    w.wait_for(&toc_item("第三章 归隐"))?;
+
+    let screen = w.screen();
+    assert!(!screen.matches("label:Table of contents >> text:0")?);
+    assert!(!screen.matches("label:Table of contents >> text:3")?);
+    assert!(!screen.matches("label:Table of contents >> text:9")?);
+    let vol_x = screen
+        .layout(&format!("{} >> text:第一卷 江湖初起", toc_item("第一卷 江湖初起")))?
+        .ok_or("missing volume text")?
+        .bounds
+        .origin
+        .x
+        .0;
+    let ch1_x = screen
+        .layout(&format!("{} >> text:第一章 初入江湖", toc_item("第一章 初入江湖")))?
+        .ok_or("missing chapter 1 text")?
+        .bounds
+        .origin
+        .x
+        .0;
+    let ch2_x = screen
+        .layout(&format!(
+            "{} >> text:第二章\u{3000}风云再起",
+            toc_item("第二章\u{3000}风云再起")
+        ))?
+        .ok_or("missing chapter 2 text")?
+        .bounds
+        .origin
+        .x
+        .0;
+    let ch3_x = screen
+        .layout(&format!("{} >> text:第三章 归隐", toc_item("第三章 归隐")))?
+        .ok_or("missing chapter 3 text")?
+        .bounds
+        .origin
+        .x
+        .0;
+    assert!(
+        (ch1_x - ch2_x).abs() < 0.5 && (ch1_x - ch3_x).abs() < 0.5,
+        "chapters aligned: {ch1_x}, {ch2_x}, {ch3_x}"
+    );
+    assert!(
+        vol_x < ch1_x - 8.0,
+        "volume ({vol_x}) sits left of indented chapters ({ch1_x})"
+    );
+
+    rules_dialog(&mut w)?;
+    click(&mut w, "Chinese chapters")?;
+    w.wait_for("text:Built-in")?;
+    w.wait_for("text:REGEX")?;
+    w.wait_for("text:Preview · 3 chapters")?;
+    w.wait_for("text:· 1 volume")?;
+    click(&mut w, "Edit rule")?;
+    w.clear("label:Volume expression")?;
+    w.type_text(
+        "label:Volume expression",
+        r"^\s*(?:第.+卷|部[一二三]).*$",
+    )?;
+    click(&mut w, "Save rule")?;
+    w.wait_for("text:Built-in · Modified")?;
+    w.wait_for("role:button[Reset to default]")?;
+    w.wait_for("text:Preview · 3 chapters")?;
+    w.wait_for("text:· 2 volumes")?;
+    click(&mut w, "Close chapter rules")?;
+    w.wait_for_gone("label:New rule", WAIT)?;
+    click(&mut w, "Contents")?;
+    w.wait_for(&toc_item("部二 隐世风云"))?;
+    w.wait_for(&toc_item("第二章\u{3000}风云再起"))?;
+
+    // Persist edited built-in rule across reopening the window.
+    drop(w);
+    let mut w = books.window();
+    open(&mut w, "TrimAndEdit")?;
+    w.wait_for("text:3 chapters")?;
+    click(&mut w, "Contents")?;
+    w.wait_for(&toc_item("部二 隐世风云"))?;
+
+    // Reset built-in rule back to factory default.
+    rules_dialog(&mut w)?;
+    click(&mut w, "Chinese chapters")?;
+    w.wait_for("text:Built-in · Modified")?;
+    click(&mut w, "Reset to default")?;
+    w.wait_for("text:Built-in")?;
+    w.wait_for("text:· 1 volume")?;
+    w.wait_for_gone("role:button[Reset to default]", WAIT)?;
+    click(&mut w, "Close chapter rules")?;
+    w.wait_for_gone("label:New rule", WAIT)?;
+    click(&mut w, "Contents")?;
+    w.wait_for_gone(&toc_item("部二 隐世风云"), WAIT)?;
+    w.wait_for(&toc_item("第二章\u{3000}风云再起"))?;
+    Ok(())
+}
+
+#[test]
+fn reading_settings_and_chapter_rules_layout_alignment() -> Result<(), String> {
+    let source = "\u{0020} 第一章 告别与重逢的漫长旅途标题超长截断左对齐检查\n正文一\n\
+                    \u{3000}\u{3000}第一回 风起云涌山河万里长标题同样需要严格左对齐\n正文二\n";
+    let books = Books::new(&[("LayoutBook", source.as_bytes())]);
+    let mut w = books.window();
+    open(&mut w, "LayoutBook")?;
+    w.wait_for("text:1 chapter")?;
+
+    click(&mut w, "Reading settings")?;
+    w.wait_for("text:READING SETTINGS")?;
+    w.wait_for("text:Typography")?;
+    w.wait_for("label:Book encoding")?;
+    let screen = w.screen();
+    let rs_header = screen
+        .layout("text:READING SETTINGS")?
+        .ok_or("missing READING SETTINGS header")?;
+    let typography = screen
+        .layout("text:Typography")?
+        .ok_or("missing Typography title")?;
+    assert!(
+        typography.bounds.origin.y.0 - (rs_header.bounds.origin.y.0 + rs_header.bounds.size.height.0)
+            >= 20.0,
+        "expected top breathing room below READING SETTINGS header"
+    );
+    let change_encoding = screen
+        .layout("label:Book encoding")?
+        .ok_or("missing Book encoding button")?;
+    assert!(
+        change_encoding.bounds.size.width.0 < 120.0,
+        "expected compact Book encoding action button, got width {}",
+        change_encoding.bounds.size.width.0
+    );
+
+    w.wait_for("role:button[Chapter rules]")?;
+    w.press("role:button[Chapter rules]")?;
+    w.wait_for("label:New rule")?;
+    w.wait_for("label:Auto-detect")?;
+    w.wait_for("label:Chinese chapters")?;
+    w.wait_for("label:Classic chapters")?;
+
+    let screen = w.screen();
+    let new_rule = screen
+        .layout("label:New rule")?
+        .ok_or("missing New rule button")?;
+    let auto_card = screen
+        .layout("label:Auto-detect")?
+        .ok_or("missing Auto-detect card")?;
+    let chinese_card = screen
+        .layout("label:Chinese chapters")?
+        .ok_or("missing Chinese chapters card")?;
+    let classic_card = screen
+        .layout("label:Classic chapters")?
+        .ok_or("missing Classic chapters card")?;
+
+    // No dead vertical gaps above the card grid.
+    let top_gap = auto_card.bounds.origin.y.0 - (new_rule.bounds.origin.y.0 + new_rule.bounds.size.height.0);
+    assert!(
+        (8.0..32.0).contains(&top_gap),
+        "expected tight vertical gap above grid, got {top_gap}"
+    );
+
+    // 3 equal-width cards spanning flush to the New rule right edge.
+    let new_rule_right = new_rule.bounds.origin.x.0 + new_rule.bounds.size.width.0;
+    let classic_right = classic_card.bounds.origin.x.0 + classic_card.bounds.size.width.0;
+    assert!(
+        (new_rule_right - classic_right).abs() < 2.0,
+        "expected right edge alignment: new_rule={new_rule_right}, classic={classic_right}"
+    );
+    assert!(
+        (auto_card.bounds.size.width.0 - chinese_card.bounds.size.width.0).abs() < 2.0
+            && (chinese_card.bounds.size.width.0 - classic_card.bounds.size.width.0).abs() < 2.0,
+        "expected equal card widths"
+    );
+
+    // Truncated example lines remain flush-left with card titles.
+    let ch_title = screen
+        .layout("label:Chinese chapters >> text:Chinese chapters")?
+        .ok_or("missing Chinese card title")?;
+    let ch_example = screen
+        .layout("label:Chinese chapters >> text:/第一章/")?
+        .ok_or("missing Chinese card example")?;
+    assert!(
+        (ch_title.bounds.origin.x.0 - ch_example.bounds.origin.x.0).abs() < 1.0,
+        "expected flush-left truncated Chinese example: title_x={}, ex_x={}",
+        ch_title.bounds.origin.x.0,
+        ch_example.bounds.origin.x.0
+    );
+
+    let cl_title = screen
+        .layout("label:Classic chapters >> text:Classic chapters")?
+        .ok_or("missing Classic card title")?;
+    let cl_example = screen
+        .layout("label:Classic chapters >> text:/第一回/")?
+        .ok_or("missing Classic card example")?;
+    assert!(
+        (cl_title.bounds.origin.x.0 - cl_example.bounds.origin.x.0).abs() < 1.0,
+        "expected flush-left truncated Classic example: title_x={}, ex_x={}",
+        cl_title.bounds.origin.x.0,
+        cl_example.bounds.origin.x.0
     );
     Ok(())
 }

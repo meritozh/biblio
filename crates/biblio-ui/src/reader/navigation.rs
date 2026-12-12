@@ -1,5 +1,5 @@
-//! One open request from the press on a card to the last side effect: the
-//! reader over the window, or one launch of the external application.
+//! One open request from the press on a card to opening the reader or the
+//! catalog file handler.
 
 use super::{
     kit::{note, outline},
@@ -8,14 +8,14 @@ use super::{
     writes::{ReaderWrites, WindowWriter},
 };
 use crate::{
-    runtime::{Backend, backend, run_service},
+    runtime::{Backend, backend},
     ui::{self, spinner},
 };
 use biblio_core::{
     Library,
     commands::{
         cache::cache_open,
-        text_open::{self, CopyState, Entry, ExternalOpener, OpenTarget, SystemOpener},
+        text_open::{self, CopyState, Entry, OpenTarget},
     },
 };
 use nsh_base::theme;
@@ -25,14 +25,12 @@ use tokio::sync::watch;
 
 type CopyFuture = Pin<Box<dyn Future<Output = Result<watch::Receiver<CopyState>, String>> + Send>>;
 
-/// How an open reaches the file and the external application. Provide one
-/// above the shell to replace them (tests).
+/// How an open reaches the file copy. Provide one above the shell to replace it
+/// (tests).
 #[derive(Clone)]
 pub struct OpenServices {
     /// `text_open::readable_copy`.
     pub readable: Rc<dyn Fn(Library, i64) -> CopyFuture>,
-    /// Launches the external application on a ready copy.
-    pub launcher: Rc<dyn ExternalOpener>,
 }
 
 impl Default for OpenServices {
@@ -41,7 +39,6 @@ impl Default for OpenServices {
             readable: Rc::new(|db, id| {
                 Box::pin(async move { text_open::readable_copy(&db, id).await })
             }),
-            launcher: Rc::new(SystemOpener),
         }
     }
 }
@@ -60,9 +57,6 @@ pub(super) struct Opened {
     pub id: i64,
     pub title: String,
     pub kind: ReaderKind,
-    /// The external application to launch once a download is ready; the
-    /// layer only waits for the copy then.
-    pub program: Option<String>,
 }
 
 /// The window's reader: what is open over the window, the serial number
@@ -123,16 +117,15 @@ impl ReaderNav {
         self.open.with(Option::is_some)
     }
 
-    /// Opens file `id` as `entry` asks: the reader or the external
-    /// application for a TXT, the old behavior for anything else. A later
-    /// open or [`ReaderNav::back`] abandons this one.
+    /// Opens file `id` as `entry` asks: the built-in reader for TXT or comic
+    /// archives, and the catalog behavior for anything else. A later open or
+    /// [`ReaderNav::back`] abandons this one.
     pub fn activate(self, id: i64, title: String, entry: Entry) {
         if self.open.with_untracked(Option::is_some) {
             return;
         }
         let serial = self.next_serial();
         let db = self.library();
-        // Behind every accepted preference edit, the opener included.
         let target = self
             .writes()
             .ordered(async move { text_open::target(&db, id, entry).await });
@@ -158,59 +151,16 @@ impl ReaderNav {
                         id,
                         title,
                         kind: ReaderKind::Text,
-                        program: None,
                     })),
-                    Ok(OpenTarget::ExternalTxt { id, program }) => {
-                        self.external(serial, id, title, ReaderKind::Text, program)
-                    }
                     Ok(OpenTarget::MangaReader(id)) => self.open.set(Some(Opened {
                         serial,
                         id,
                         title,
                         kind: ReaderKind::Manga,
-                        program: None,
                     })),
-                    Ok(OpenTarget::ExternalManga { id, program }) => {
-                        self.external(serial, id, title, ReaderKind::Manga, program)
-                    }
                     Err(error) => ui::alert(format!("Failed to open: {error}")),
                 }
             });
-        });
-    }
-
-    /// A ready copy launches at once; a download waits over the window.
-    fn external(
-        self,
-        serial: u64,
-        id: i64,
-        title: String,
-        kind: ReaderKind,
-        program: String,
-    ) {
-        let services = self.services.get();
-        let copy = run_service((services.readable)(self.library(), id));
-        self.owner.run(|| {
-            spawn(async move {
-                let state = copy.await.and_then(|r| r).map(|rx| rx.borrow().clone());
-                if !self.is_current(serial) {
-                    return;
-                }
-                match state {
-                    Ok(CopyState::Ready(path)) => {
-                        if let Err(error) = services.launcher.launch(&path, Some(&program)) {
-                            ui::alert(format!("Failed to open: {error}"));
-                        }
-                    }
-                    _ => self.open.set(Some(Opened {
-                        serial,
-                        id,
-                        title,
-                        kind,
-                        program: Some(program),
-                    })),
-                }
-            })
         });
     }
 
@@ -308,8 +258,7 @@ pub(super) fn watch_copy(
     let serial = opened.serial;
     let id = opened.id;
     let active = move || nav.is_current(serial) && retry.get_untracked() == attempt;
-    let task = run_service((services.readable)(nav.library(), id));
-    let program = opened.program.clone();
+    let task = crate::runtime::run_service((services.readable)(nav.library(), id));
     spawn(async move {
         let result = async {
             let mut watch = task.await??;
@@ -320,12 +269,7 @@ pub(super) fn watch_copy(
                 let state = watch.borrow_and_update().clone();
                 match state {
                     CopyState::Ready(path) => {
-                        if let Some(program) = &program {
-                            services.launcher.launch(&path, Some(program))?;
-                            nav.back();
-                        } else {
-                            status.set(Rc::new(OpenStatus::Ready(path)));
-                        }
+                        status.set(Rc::new(OpenStatus::Ready(path)));
                         return Ok(());
                     }
                     CopyState::Failed(error) => return Err(error),

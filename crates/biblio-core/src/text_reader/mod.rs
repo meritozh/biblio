@@ -22,9 +22,8 @@
 //!
 //! 1. `commands::text_open::target(&db, id, Entry::Shelf | Entry::DetailOpen)`
 //!    routes the press. TXT files (by recorded filename, ASCII
-//!    case-insensitive, local or remote) give `OpenTarget::Reader(id)` or
-//!    `OpenTarget::ExternalTxt { id, program }` from the global opener
-//!    preference. Other files give `Details(id)` from the shelf and
+//!    case-insensitive, local or remote) give `OpenTarget::Reader(id)`.
+//!    Other files give `Details(id)` from the shelf and
 //!    `CategoryFile(id)` from the detail page; open those with
 //!    `commands::cache::cache_open` as before.
 //! 2. `commands::text_open::readable_copy(&db, id)` returns a
@@ -37,10 +36,7 @@
 //!    committed. Dropping the receiver leaves the download running; call
 //!    `readable_copy` again to retry after `Failed`. Progress also arrives
 //!    as the existing `remote-download-progress` events.
-//! 3. For `ExternalTxt`, launch the ready path with
-//!    `SystemOpener.launch(&path, Some(&program))` (trait
-//!    `ExternalOpener`; inject a fake in tests). A missing app is an `Err`.
-//! 4. For the reader, load the saved state with
+//! 3. For the reader, load the saved state with
 //!    `ReaderStore::new(db).load(Some(id))`, then on a worker thread call
 //!    `TextBook::open(File::open(path)?, state.book.encoding, &stop)`.
 //!    `None` auto-detects (BOM, UTF-16, UTF-8, then charset-normalizer);
@@ -140,23 +136,23 @@
 //!
 //! `ReaderStore::new(db)` writes migration 8's tables.
 //!
-//! - `load(file) -> ReaderState`: `opener` (`TxtOpener::BuiltIn` or
-//!   `External(program)`), `typography` (`family: None` is the system font,
-//!   `size` pt, `leading` ratio, `spacing` pt; defaults 18, 1.6, 0),
-//!   `collapse_blanks`, `default_rule`, `rules` (the six built-in drafts,
-//!   then the custom rules) and `book: Some(BookState { checkpoint,
-//!   encoding, rule })` for a requested file, with defaults on first open.
-//!   `opener()` reads only the opener.
-//! - `preference(Preference::{Opener, Type, ResetType, Collapse,
-//!   Default})` writes one global field. `ResetType` restores only the four
-//!   typography fields. An empty external program is rejected.
-//! - `edit_rule(RuleEdit::Save { id: None | Some(custom_id), draft,
-//!   make_default })` compiles, then inserts or updates a custom rule (and
-//!   sets it as default in the same transaction) and returns its ID.
-//!   Built-in IDs are read-only: copy a built-in by saving its draft with
-//!   `id: None`. `RuleEdit::Remove(id)` deletes a custom rule; books that
-//!   used it inherit the global default again and a deleted global
-//!   default becomes `Auto`. Reading positions are kept.
+//! - `load(file) -> ReaderState`: `typography` (`family: None` is the
+//!   system font, `size` pt, `leading` ratio, `spacing` pt; defaults 18,
+//!   1.6, 0), `collapse_blanks`, `default_rule`, `rules` (the six built-in
+//!   drafts, then the custom rules) and `book: Some(BookState {
+//!   checkpoint, encoding, rule })` for a requested file, with defaults on
+//!   first open.
+//! - `preference(Preference::{Type, ResetType, Collapse, Default})` writes
+//!   one global field. `ResetType` restores only the four typography
+//!   fields.
+//! - `edit_rule(RuleEdit::Save { id: None | Some(rule_id), draft,
+//!   make_default })` compiles, then inserts or updates a custom rule or
+//!   overrides one of the six fixed built-in presets (and sets it as default
+//!   in the same transaction) and returns its ID. `RuleEdit::Reset(id)`
+//!   restores a built-in preset to its factory expression. `"auto"` cannot
+//!   be edited, and `RuleEdit::Remove(id)` only deletes custom rules; books
+//!   that used a deleted rule inherit the global default again and a deleted
+//!   global default becomes `Auto`. Reading positions are kept.
 //! - `edit_book(id, BookEdit::{Position, Encoding, Rule})` writes only that
 //!   field, so a late position save never overwrites an encoding or rule.
 //!   `BookRule::Inherit` follows the global default, `Auto` and

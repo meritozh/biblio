@@ -2,19 +2,22 @@
 //! comic ZIP/CBZ archives: Japanese RTL double-page spreads, automatic wide
 //! spread (見開き) isolation, cover offset (`o`), direction flip (`r`), mode
 //! switching (`1`/`2`/`3`), position & override resume, Pages/Chapters panel,
-//! Settings › Reader › Manga, remote downloads, external comic opener,
-//! galgame `.zip` isolation, and corrupt archive error recovery.
+//! Settings › Reader › Manga, remote downloads, galgame `.zip` isolation,
+//! and corrupt archive error recovery.
 
 use biblio_core::{
     Library,
     commands::{
-        cache::{CopyState, ExternalOpener},
+        cache::CopyState,
         category::category_create,
         file::create_replace::{file_create, file_get},
         schemas::schema_list,
         settings::settings_set,
     },
-    manga_reader::store::{MangaOpener, MangaReaderState, MangaStore},
+    manga_reader::{
+        layout::FitMode,
+        store::{MangaReaderState, MangaStore},
+    },
 };
 use biblio_ui::{import::state::filter_importable, reader::OpenServices};
 use nsh_core::prelude::*;
@@ -24,14 +27,12 @@ use std::{
     path::{Path, PathBuf},
     rc::Rc,
     sync::{
-        Arc, Mutex,
+        Arc,
         atomic::{AtomicUsize, Ordering},
     },
     time::Duration,
 };
 use tokio::sync::watch;
-
-const WAIT: Duration = Duration::from_secs(10);
 
 fn crc32_ieee(data: &[u8]) -> u32 {
     let mut crc = 0xFFFF_FFFFu32;
@@ -287,17 +288,6 @@ fn open(w: &mut Headless, title: &str) -> Result<(), String> {
 
 fn back(w: &mut Headless) -> Result<(), String> {
     click(w, "Back to library")
-}
-
-fn until(w: &mut Headless, what: &str, done: impl Fn() -> bool) -> Result<(), String> {
-    let deadline = std::time::Instant::now() + WAIT;
-    while !done() {
-        if std::time::Instant::now() > deadline {
-            return Err(format!("{what} never happened"));
-        }
-        let _ = w.wait_until(what, Duration::from_millis(50), |_| false);
-    }
-    Ok(())
 }
 
 fn pause(w: &mut Headless) {
@@ -661,21 +651,8 @@ fn imports_and_opens_cbt_cb7_tar_comic_formats() -> Result<(), String> {
     Ok(())
 }
 
-struct Launcher(Arc<Mutex<Vec<(PathBuf, String)>>>);
-
-impl ExternalOpener for Launcher {
-    fn launch(&self, path: &Path, program: Option<&str>) -> Result<(), String> {
-        self.0
-            .lock()
-            .unwrap()
-            .push((path.to_owned(), program.unwrap_or_default().into()));
-        Ok(())
-    }
-}
-
 #[test]
-fn settings_manga_tab_external_opener_remote_download_galgame_isolation_and_error_retry()
--> Result<(), String> {
+fn settings_manga_tab_remote_download_galgame_isolation_and_error_retry() -> Result<(), String> {
     // 1. Corrupt archive error recovery + retry
     let corrupt_comics = Comics::new(&[("Broken", "broken.cbz", b"not a zip".to_vec())]);
     let mut w = corrupt_comics.window();
@@ -696,7 +673,7 @@ fn settings_manga_tab_external_opener_remote_download_galgame_isolation_and_erro
     assert!(!w.screen().matches("id:reader")?, "galgame zip must not open reader");
     drop(w);
 
-    // 3. Remote download waiting + Settings > Reader > Manga external opener
+    // 3. Remote download waiting + Settings > Reader > Manga preferences
     let zip = stored_zip(&[("001.png", solid_png(60, 90, [90, 140, 210]))]);
     let comics = Comics::new(&[("Remote Vol", "remote.cbz", zip)]);
     let path = comics.paths[0].1.clone();
@@ -713,7 +690,6 @@ fn settings_manga_tab_external_opener_remote_download_galgame_isolation_and_erro
                 let rx = source.subscribe();
                 Box::pin(async move { Ok(rx) })
             }),
-            ..Default::default()
         })
     });
     open(&mut w, "Remote Vol")?;
@@ -721,46 +697,29 @@ fn settings_manga_tab_external_opener_remote_download_galgame_isolation_and_erro
     w.wait_for("id:reader-toolbar >> text:Remote Vol")?;
     tx.send_replace(CopyState::Downloading);
     w.wait_for("text:Downloading file…")?;
-    tx.send_replace(CopyState::Ready(path.clone()));
+    tx.send_replace(CopyState::Ready(path));
     w.wait_for("id:manga-page-1")?;
     back(&mut w)?;
     w.wait_for("label:View Remote Vol")?;
     drop(w);
     assert_eq!(attempts.load(Ordering::SeqCst), 1);
 
-    // Configure external comic app in Settings > Reader > Manga
-    let calls = Arc::new(Mutex::new(Vec::new()));
-    let launched = calls.clone();
-    let mut w = comics.window_with(move || {
-        provide_context(OpenServices {
-            launcher: Rc::new(Launcher(launched.clone())),
-            ..Default::default()
-        })
-    });
+    // Configure manga preferences in Settings > Reader > Manga (no external comic app option)
+    let mut w = comics.window();
     click(&mut w, "Settings")?;
     w.wait_for("role:button[Reader]")?;
     w.press("role:button[Reader]")?;
     w.wait_for("label:Manga")?;
     click(&mut w, "Manga")?;
-    w.wait_for("label:External comic app")?;
-    click(&mut w, "External comic app")?;
-    w.type_text("label:Comic application name or path", "YACReader")?;
-    click(&mut w, "Save external comic application")?;
+    w.wait_for("label:Fit Width")?;
+    assert!(!w.screen().matches("label:External comic app")?);
+    click(&mut w, "Fit Width")?;
+    click(&mut w, "Increase page gap")?;
+    w.wait_for("text:4 px")?;
     click(&mut w, "Close")?;
-
-    open(&mut w, "Remote Vol")?;
-    until(&mut w, "external comic app launches", || {
-        calls.lock().unwrap().len() == 1
-    })?;
-    assert!(!w.screen().matches("id:reader")?);
-    assert_eq!(
-        *calls.lock().unwrap(),
-        vec![(path, "YACReader".into())]
-    );
     drop(w);
-    assert_eq!(
-        comics.state(0).prefs.opener,
-        MangaOpener::External("YACReader".into())
-    );
+    let state = comics.state(0);
+    assert_eq!(state.prefs.fit_mode, FitMode::Width);
+    assert_eq!(state.prefs.page_gap, 4);
     Ok(())
 }

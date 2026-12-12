@@ -4,14 +4,14 @@
 use super::session::MangaSession;
 use crate::{
     reader::{
-        kit::{error_line, note, primary, setting, tool},
+        kit::{error_banner, error_line, note, section_heading, setting, stepper},
         navigation::reader_nav,
     },
-    ui::{self, Icon, Segment},
+    ui::{self, Segment},
 };
 use biblio_core::manga_reader::{
     layout::{FitMode, PageMode, ReadingDirection, StageBackground},
-    store::{MangaBookEdit, MangaOpener, MangaPreferenceEdit, MangaReaderState, MangaStore},
+    store::{MangaBookEdit, MangaPreferenceEdit, MangaReaderState, MangaStore},
 };
 use nsh_base::theme;
 use nsh_core::prelude::*;
@@ -44,8 +44,8 @@ pub(in crate::reader) fn settings_section() -> AnyElement {
 
 /// Active reader right-hand Reading settings panel.
 pub(super) fn session_panel(session: MangaSession) -> AnyElement {
-    let mut panel = view().gap_4();
-    panel = panel
+    view()
+        .gap_5()
         .child(shared_controls(
             move || session.state.get(),
             Some(session),
@@ -58,36 +58,26 @@ pub(super) fn session_panel(session: MangaSession) -> AnyElement {
                 .flex_row()
                 .items_center()
                 .justify_between()
-                .child(ui::field_label("Zoom"))
+                .gap_3()
                 .child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .gap_1()
-                        .child(tool("Decrease zoom", Icon::Minus, move || {
-                            session.zoom_out()
-                        }))
-                        .child(
-                            ui::mono_label(move || {
-                                SharedString::from(format!(
-                                    "{}%",
-                                    (session.zoom.get() * 100.0).round() as u32
-                                ))
-                            })
-                            .min_w(px(52.0))
-                            .text_center()
-                            .tabular_nums(),
-                        )
-                        .child(tool("Increase zoom", Icon::Plus, move || {
-                            session.zoom_in()
-                        })),
-                ),
+                    text("Zoom")
+                        .text_size(px(13.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(move || theme().foreground),
+                )
+                .child(stepper(
+                    move || format!("{}%", (session.zoom.get() * 100.0).round() as u32),
+                    "Decrease zoom".into(),
+                    move || session.zoom_out(),
+                    "Increase zoom".into(),
+                    move || session.zoom_in(),
+                    true,
+                )),
         )
         .child(ui::separator())
         .child(shortcuts_hint())
-        .child(error_line(move || session.error.get()));
-
-    panel.into_element()
+        .child(error_banner(move || session.error.get()))
+        .into_element()
 }
 
 fn settings_panel(
@@ -114,74 +104,14 @@ fn settings_panel(
     };
 
     view()
-        .gap_4()
-        .child(opening_section(state, commit))
-        .child(ui::separator())
+        .gap_6()
         .child(shared_controls(
             move || state.get(),
             None,
             commit,
             |_| {},
         ))
-        .child(error_line(move || error.get()))
-        .into_element()
-}
-
-fn opening_section(
-    state: Signal<Rc<MangaReaderState>>,
-    commit: impl Fn(MangaPreferenceEdit) + Copy + 'static,
-) -> AnyElement {
-    let saved = match &state.get_untracked().prefs.opener {
-        MangaOpener::BuiltIn => None,
-        MangaOpener::External(s) => Some(s.clone()),
-    };
-    let program = signal(saved.clone().unwrap_or_default());
-    let external = signal(saved.is_some());
-
-    view()
-        .gap_3()
-        .child(
-            view()
-                .child(section_title("Open comic archives"))
-                .child(
-                    ui::muted("Clicking a comic archive in the library opens it in Manga Reader.")
-                        .text_xs(),
-                ),
-        )
-        .child(ui::segmented(
-            "Comic opening preference",
-            vec![
-                Segment::new("reader", "Manga Reader"),
-                Segment::new("external", "External comic app"),
-            ],
-            move || if external.get() { "external" } else { "reader" },
-            move |key| {
-                external.set(key == "external");
-                if key == "reader" {
-                    commit(MangaPreferenceEdit::Opener(MangaOpener::BuiltIn));
-                }
-            },
-        ))
-        .child(when(
-            move || external.get(),
-            move || {
-                view()
-                    .flex_row()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        ui::text_field(program)
-                            .label("Comic application name or path")
-                            .placeholder("Comic application name or path")
-                            .flex_1(),
-                    )
-                    .child(primary("Save external comic application", move || {
-                        commit(MangaPreferenceEdit::Opener(MangaOpener::External(
-                            program.get_untracked(),
-                        )))
-                    }))
-            },
-        ))
+        .child(error_banner(move || error.get()))
         .into_element()
 }
 
@@ -236,22 +166,17 @@ fn shared_controls(
         .child(
             view()
                 .flex_row()
-                .items_start()
+                .items_center()
                 .justify_between()
                 .gap_4()
-                .child(
-                    view()
-                        .flex_1()
-                        .min_w(px(0.0))
-                        .child(ui::field_label("First page as cover"))
-                        .child(
-                            ui::muted("Display page 1 alone so spreads align properly.")
-                                .text_xs(),
-                        ),
-                )
+                .child(view().flex_1().min_w(px(0.0)).child(section_heading(
+                    "First page as cover",
+                    "Display page 1 alone so spreads align properly.",
+                )))
                 .child(
                     ui::toggle_switch(move || get_state().effective_first_page_single())
                         .accessibility_label("First page as cover")
+                        .flex_shrink_0()
                         .on_change(move |on: &bool| {
                             if is_session {
                                 commit_book(MangaBookEdit::FirstPageSingle(Some(*on)));
@@ -286,29 +211,27 @@ fn shared_controls(
                 .flex_row()
                 .items_center()
                 .justify_between()
-                .child(ui::field_label("Page gap"))
+                .gap_3()
                 .child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .gap_1()
-                        .child(tool("Decrease page gap", Icon::Minus, move || {
-                            let cur = get_state().prefs.page_gap;
-                            commit_pref(MangaPreferenceEdit::PageGap(cur.saturating_sub(4)));
-                        }))
-                        .child(
-                            ui::mono_label(move || {
-                                SharedString::from(format!("{} px", get_state().prefs.page_gap))
-                            })
-                            .min_w(px(52.0))
-                            .text_center()
-                            .tabular_nums(),
-                        )
-                        .child(tool("Increase page gap", Icon::Plus, move || {
-                            let cur = get_state().prefs.page_gap;
-                            commit_pref(MangaPreferenceEdit::PageGap((cur + 4).min(48)));
-                        })),
-                ),
+                    text("Page gap")
+                        .text_size(px(13.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(move || theme().foreground),
+                )
+                .child(stepper(
+                    move || format!("{} px", get_state().prefs.page_gap),
+                    "Decrease page gap".into(),
+                    move || {
+                        let cur = get_state().prefs.page_gap;
+                        commit_pref(MangaPreferenceEdit::PageGap(cur.saturating_sub(4)));
+                    },
+                    "Increase page gap".into(),
+                    move || {
+                        let cur = get_state().prefs.page_gap;
+                        commit_pref(MangaPreferenceEdit::PageGap((cur + 4).min(48)));
+                    },
+                    is_session,
+                )),
         )
         .child(setting(
             "Background",

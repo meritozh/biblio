@@ -210,6 +210,18 @@ fn get_migrations() -> Vec<Migration> {
                       updated_at TEXT NOT NULL DEFAULT (datetime('now'))\
                   );",
         },
+        Migration {
+            version: 12,
+            description: "editable builtin reader rules",
+            sql: "CREATE TABLE IF NOT EXISTS reader_rule_overrides (\
+                      rule_id TEXT PRIMARY KEY NOT NULL REFERENCES reader_rules(id) ON DELETE CASCADE, \
+                      name TEXT NOT NULL, \
+                      mode TEXT NOT NULL CHECK (mode IN ('template', 'regex')), \
+                      chapter TEXT NOT NULL CHECK (length(chapter) > 0), \
+                      volume TEXT, \
+                      CHECK (rule_id != 'auto')\
+                  );",
+        },
     ]
 }
 
@@ -364,7 +376,7 @@ mod tests {
         populate_legacy_database(dir.path(), 1).await.close().await;
         for _ in 0..2 {
             let pool = open(dir.path()).await.unwrap();
-            assert_ledger(&pool, 11).await;
+            assert_ledger(&pool, 12).await;
             assert_legacy_data(&pool).await;
             let comic_exts: String =
                 sqlx::query_scalar("SELECT accepted_extensions FROM schemas WHERE id='comic'")
@@ -459,7 +471,7 @@ mod tests {
             .unwrap();
         old.close().await;
         let upgraded = open(dir.path()).await.unwrap();
-        assert_ledger(&upgraded, 11).await;
+        assert_ledger(&upgraded, 12).await;
         assert_legacy_data(&upgraded).await;
         upgraded.close().await;
     }
@@ -477,7 +489,7 @@ mod tests {
         db.close().await;
 
         let upgraded = open(dir.path()).await.unwrap();
-        assert_ledger(&upgraded, 11).await;
+        assert_ledger(&upgraded, 12).await;
         let comic_exts: String =
             sqlx::query_scalar("SELECT accepted_extensions FROM schemas WHERE id='comic'")
                 .fetch_one(&upgraded)
@@ -637,8 +649,47 @@ mod tests {
                     .collect()
             })
             .collect();
-        assert_eq!(ours.len(), 11);
+        assert_eq!(ours.len(), 12);
         assert_eq!(&ours[..MAIN.len()], &MAIN[..]);
+    }
+
+    #[tokio::test]
+    async fn migration_v12_supports_builtin_overrides_and_rejects_auto() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = open(dir.path()).await.unwrap();
+        sqlx::query(
+            "INSERT INTO reader_rule_overrides (rule_id, name, mode, chapter, volume)
+             VALUES ('common', 'My Chinese', 'regex', '^第.+章', '^第.+卷')",
+        )
+        .execute(&db)
+        .await
+        .unwrap();
+
+        let err = sqlx::query(
+            "INSERT INTO reader_rule_overrides (rule_id, name, mode, chapter, volume)
+             VALUES ('auto', 'Auto', 'regex', '^Chapter', NULL)",
+        )
+        .execute(&db)
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("CHECK constraint"), "{err}");
+
+        let rules_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM reader_rules WHERE kind='builtin'")
+            .fetch_one(&db)
+            .await
+            .unwrap();
+        assert_eq!(rules_count, 7);
+        let prefs_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM reader_preferences")
+            .fetch_one(&db)
+            .await
+            .unwrap();
+        assert_eq!(prefs_count, 1);
+        let books_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM reader_books")
+            .fetch_one(&db)
+            .await
+            .unwrap();
+        assert_eq!(books_count, 0);
+        db.close().await;
     }
 
     #[tokio::test]
