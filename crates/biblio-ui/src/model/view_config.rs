@@ -143,10 +143,6 @@ mod tests {
         Category {
             id: 1,
             name: "Novels".into(),
-            description: None,
-            icon: None,
-            is_default: false,
-            folder_name: None,
             schema_slug: "novel".into(),
             view_config: view_config.map(str::to_owned),
             created_at: String::new(),

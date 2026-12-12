@@ -22,11 +22,8 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize, sqlx::FromRow)]
 pub struct Category {
     pub id: i64,
+    /// The label of its `crate::category::Spec`.
     pub name: String,
-    pub description: Option<String>,
-    pub icon: Option<String>,
-    pub is_default: bool,
-    pub folder_name: Option<String>,
     /// The slug of the `crate::category::Spec` the row stands for, which
     /// drives form sections, card layout, and prompt resolution. Unique.
     pub schema_slug: String,

@@ -240,10 +240,6 @@ mod tests {
         Category {
             id,
             name: format!("c{id}"),
-            description: None,
-            icon: None,
-            is_default: false,
-            folder_name: None,
             schema_slug: slug.into(),
             view_config: None,
             created_at: String::new(),

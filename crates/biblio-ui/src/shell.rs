@@ -222,21 +222,17 @@ fn category_row(
         state.route.get() == Route::Library && state.selected_category_id.get() == Some(id())
     };
     let icon_view = dynamic(move || {
-        let custom = category.with(|c| c.icon.clone().filter(|s| !s.is_empty()));
         let slug = category.with(|c| c.schema_slug.clone());
-        untracked(move || match custom {
-            Some(glyph) => text(glyph).text_sm().into_element(),
-            None => {
-                let glyph = match slug.as_str() {
-                    "novel" => Icon::BookOpen,
-                    "comic" => Icon::Layers,
-                    "galgame" => Icon::Sparkles,
-                    _ => Icon::Folder,
-                };
-                icon(glyph)
-                    .text_color(move || ui::schema_color(&slug))
-                    .into_element()
-            }
+        untracked(move || {
+            let glyph = match slug.as_str() {
+                "novel" => Icon::BookOpen,
+                "comic" => Icon::Layers,
+                "galgame" => Icon::Sparkles,
+                _ => Icon::Folder,
+            };
+            icon(glyph)
+                .text_color(move || ui::schema_color(&slug))
+                .into_element()
         })
     });
     button()

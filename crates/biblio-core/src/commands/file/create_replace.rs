@@ -11,14 +11,9 @@ pub async fn file_get(app: Library, id: i64) -> Result<FileWithDetails, String> 
     .map_err(|e| e.to_string())?
     .ok_or("File not found")?;
 
-    let category: Option<Category> = if let Some(cat_id) = file.category_id {
-        sqlx::query_as("SELECT id, name, description, icon, is_default, folder_name, schema_slug, view_config, created_at FROM categories WHERE id = ?")
-            .bind(cat_id)
-            .fetch_optional(&pool)
-            .await
-            .map_err(|e| e.to_string())?
-    } else {
-        None
+    let category: Option<Category> = match file.category_id {
+        Some(cat_id) => crate::commands::category::category_row(&pool, cat_id).await?,
+        None => None,
     };
 
     let tags: Vec<Tag> = sqlx::query_as(

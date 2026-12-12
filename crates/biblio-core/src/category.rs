@@ -322,14 +322,13 @@ pub(crate) async fn of_row(pool: &sqlx::SqlitePool, id: i64) -> Result<&'static 
 pub(crate) async fn ensure_rows(pool: &sqlx::SqlitePool) -> Result<(), String> {
     for spec in ALL {
         sqlx::query(
-            "INSERT INTO categories (name, schema_slug, folder_name)
+            "INSERT INTO categories (name, schema_slug)
              SELECT CASE WHEN EXISTS (SELECT 1 FROM categories WHERE name = ?1)
-                         THEN ?1 || ' (' || ?2 || ')' ELSE ?1 END, ?2, ?3
+                         THEN ?1 || ' (' || ?2 || ')' ELSE ?1 END, ?2
               WHERE NOT EXISTS (SELECT 1 FROM categories WHERE schema_slug = ?2)",
         )
         .bind(spec.label)
         .bind(spec.slug)
-        .bind(spec.folder)
         .execute(pool)
         .await
         .map_err(|e| e.to_string())?;
@@ -399,17 +398,17 @@ mod tests {
             .unwrap();
         ensure_rows(&pool).await.unwrap();
         ensure_rows(&pool).await.unwrap();
-        let rows: Vec<(String, String, Option<String>)> =
-            sqlx::query_as("SELECT schema_slug, name, folder_name FROM categories ORDER BY id")
+        let rows: Vec<(String, String)> =
+            sqlx::query_as("SELECT schema_slug, name FROM categories ORDER BY id")
                 .fetch_all(&pool)
                 .await
                 .unwrap();
         assert_eq!(
             rows,
             [
-                ("novel".into(), "Comic".into(), None),
-                ("comic".into(), "Comic (comic)".into(), Some("comic".into())),
-                ("galgame".into(), "Galgame".into(), Some("galgame".into())),
+                ("novel".into(), "Comic".into()),
+                ("comic".into(), "Comic (comic)".into()),
+                ("galgame".into(), "Galgame".into()),
             ]
         );
     }

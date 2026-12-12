@@ -227,6 +227,22 @@ fn get_migrations() -> Vec<Migration> {
             description: "one category per built-in kind",
             sql: include_str!("fixed_categories.sql"),
         },
+        Migration {
+            version: 14,
+            description: "drop runtime schemas",
+            // Categories and schemas live in code (`crate::category`) since
+            // migration 13: the runtime schema tables and the categories'
+            // name-derived folder, icon, description and default flag are
+            // read by nothing. Values of retired custom fields stay in
+            // `metadata`.
+            sql: "DROP TABLE IF EXISTS schema_pipeline_steps;\
+                  DROP TABLE IF EXISTS schema_fields;\
+                  DROP TABLE IF EXISTS schemas;\
+                  ALTER TABLE categories DROP COLUMN description;\
+                  ALTER TABLE categories DROP COLUMN icon;\
+                  ALTER TABLE categories DROP COLUMN is_default;\
+                  ALTER TABLE categories DROP COLUMN folder_name;",
+        },
     ]
 }
 
@@ -392,7 +408,7 @@ mod tests {
         populate_legacy_database(dir.path(), 1).await.close().await;
         for _ in 0..2 {
             let pool = open(dir.path()).await.unwrap();
-            assert_ledger(&pool, 13).await;
+            assert_ledger(&pool, 14).await;
             assert_legacy_data(&pool).await;
             let categories: Vec<(String, String, Option<String>)> =
                 sqlx::query_as("SELECT schema_slug, name, view_config FROM categories ORDER BY id")
@@ -407,15 +423,13 @@ mod tests {
                     ("galgame".into(), "Galgame".into(), None),
                 ]
             );
-            let comic_exts: String =
-                sqlx::query_scalar("SELECT accepted_extensions FROM schemas WHERE id='comic'")
-                    .fetch_one(&pool)
-                    .await
-                    .unwrap();
-            assert_eq!(
-                comic_exts,
-                r#"["cbz","zip","cbr","rar","cb7","cbt","tar"]"#
-            );
+            let schema_tables: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM sqlite_schema WHERE type='table' AND name GLOB 'schema*'",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert_eq!(schema_tables, 0);
             let rules: Vec<String> =
                 sqlx::query_scalar("SELECT id FROM reader_rules WHERE kind='builtin' ORDER BY id")
                     .fetch_all(&pool)
@@ -500,7 +514,7 @@ mod tests {
             .unwrap();
         old.close().await;
         let upgraded = open(dir.path()).await.unwrap();
-        assert_ledger(&upgraded, 13).await;
+        assert_ledger(&upgraded, 14).await;
         assert_legacy_data(&upgraded).await;
         upgraded.close().await;
     }
@@ -517,7 +531,7 @@ mod tests {
         .unwrap();
         db.close().await;
 
-        let upgraded = open(dir.path()).await.unwrap();
+        let upgraded = open_through(dir.path(), 13).await.unwrap();
         assert_ledger(&upgraded, 13).await;
         let comic_exts: String =
             sqlx::query_scalar("SELECT accepted_extensions FROM schemas WHERE id='comic'")
@@ -678,7 +692,7 @@ mod tests {
                     .collect()
             })
             .collect();
-        assert_eq!(ours.len(), 13);
+        assert_eq!(ours.len(), 14);
         assert_eq!(&ours[..MAIN.len()], &MAIN[..]);
     }
 
@@ -710,7 +724,7 @@ mod tests {
         db.close().await;
 
         let db = open(dir.path()).await.unwrap();
-        assert_ledger(&db, 13).await;
+        assert_ledger(&db, 14).await;
         let categories: Vec<(i64, String, String, Option<String>)> = sqlx::query_as(
             "SELECT id, name, schema_slug, view_config FROM categories ORDER BY schema_slug",
         )

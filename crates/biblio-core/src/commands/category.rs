@@ -1,7 +1,8 @@
-//! The library's categories. Migration 13 fixes them to one row per
-//! built-in kind (`categories.schema_slug` is unique); the rows anchor
-//! `files.category_id` and remember each category's last view. They are
-//! not created, renamed or deleted at runtime.
+//! The library's categories: one row per `crate::category::Spec`
+//! (`categories.schema_slug` is unique). The rows anchor
+//! `files.category_id` and remember each category's last view; the name
+//! comes from the spec. They are not created, renamed or deleted at
+//! runtime.
 
 use crate::Library;
 use crate::commands::*;
@@ -9,7 +10,7 @@ use crate::commands::*;
 macro_rules! category_select {
     ($tail:literal) => {
         concat!(
-            "SELECT id, name, description, icon, is_default, folder_name, schema_slug, view_config, created_at FROM categories ",
+            "SELECT id, name, schema_slug, view_config, created_at FROM categories ",
             $tail
         )
     };
@@ -21,7 +22,10 @@ pub async fn category_list(app: Library) -> Result<Vec<Category>, String> {
     let mut categories: Vec<Category> = sqlx::query_as(category_select!("ORDER BY id"))
         .fetch_all(&pool)
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .map(labeled)
+        .collect();
     categories.sort_by_key(|c| {
         crate::category::ALL
             .iter()
@@ -32,24 +36,40 @@ pub async fn category_list(app: Library) -> Result<Vec<Category>, String> {
 }
 
 pub async fn category_get(app: Library, id: i64) -> Result<Category, String> {
-    let pool = app.pool.clone();
-    sqlx::query_as(category_select!("WHERE id = ?"))
-        .bind(id)
-        .fetch_optional(&pool)
-        .await
-        .map_err(|e| e.to_string())?
+    category_row(&app.pool, id)
+        .await?
         .ok_or("CATEGORY_NOT_FOUND".to_string())
+}
+
+pub(crate) async fn category_row(
+    pool: &sqlx::SqlitePool,
+    id: i64,
+) -> Result<Option<Category>, String> {
+    let row: Option<Category> = sqlx::query_as(category_select!("WHERE id = ?"))
+        .bind(id)
+        .fetch_optional(pool)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(row.map(labeled))
+}
+
+/// The row with the name of its spec.
+fn labeled(mut category: Category) -> Category {
+    category.name = crate::category::for_slug(&category.schema_slug)
+        .label
+        .to_owned();
+    category
 }
 
 /// The category of a kind (`novel`, `comic`, `galgame`).
 pub async fn category_for_slug(app: Library, slug: String) -> Result<Category, String> {
     let pool = app.pool.clone();
-    sqlx::query_as(category_select!("WHERE schema_slug = lower(?)"))
+    let row: Option<Category> = sqlx::query_as(category_select!("WHERE schema_slug = lower(?)"))
         .bind(slug.trim())
         .fetch_optional(&pool)
         .await
-        .map_err(|e| e.to_string())?
-        .ok_or("CATEGORY_NOT_FOUND".to_string())
+        .map_err(|e| e.to_string())?;
+    row.map(labeled).ok_or("CATEGORY_NOT_FOUND".to_string())
 }
 
 /// Store the category's remembered view (`CategoryViewConfig` JSON, owned
