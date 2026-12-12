@@ -169,7 +169,6 @@ struct Page {
     include_omnibus: Signal<bool>,
     tier_filter: Signal<Option<DuplicateTier>>,
     dismissed_pair_count: Signal<i64>,
-    pending_cover_fingerprints: Signal<i64>,
     last_dismissed: Signal<Option<(String, Vec<DuplicatePair>)>>,
     reload_seq: Signal<u64>,
     scan_seq: Stored<u64>,
@@ -205,7 +204,6 @@ impl Page {
             include_omnibus: signal(false),
             tier_filter,
             dismissed_pair_count: signal(0),
-            pending_cover_fingerprints: signal(0),
             last_dismissed: signal(None),
             reload_seq: signal(0),
             scan_seq: stored(0),
@@ -242,7 +240,6 @@ impl Page {
                         outcome,
                         self.groups,
                         self.dismissed_pair_count,
-                        self.pending_cover_fingerprints,
                         self.loading_groups,
                         self.expanded,
                         self.expand_default,
@@ -353,7 +350,6 @@ fn apply_scan_if_latest(
     result: Result<DuplicateScanResponse, String>,
     groups_signal: Signal<Vec<Group>>,
     dismissed_pair_count: Signal<i64>,
-    pending_cover_fingerprints: Signal<i64>,
     loading_groups: Signal<bool>,
     expanded: Signal<HashMap<String, bool>>,
     expand_default: Signal<bool>,
@@ -366,7 +362,6 @@ fn apply_scan_if_latest(
     match result {
         Ok(scan) => {
             let dismissed_count = scan.dismissed_pair_count;
-            let pending_covers = scan.pending_cover_fingerprints;
             let next_groups: Vec<Group> = scan.groups.into_iter().map(Group::from).collect();
             let hydrated: Vec<FileEntry> = next_groups
                 .iter()
@@ -377,7 +372,6 @@ fn apply_scan_if_latest(
                 expand_default.set(next_groups.len() <= AUTO_EXPAND_LIMIT);
                 expanded.set(HashMap::new());
                 dismissed_pair_count.set(dismissed_count);
-                pending_cover_fingerprints.set(pending_covers);
                 groups_signal.set(next_groups);
                 loading_groups.set(false);
             });
@@ -634,10 +628,6 @@ fn similar_names_section(page: Page) -> impl IntoElement {
                 ),
         )
         .child(when(
-            move || page.pending_cover_fingerprints.get() > 0,
-            move || pending_covers_banner(page),
-        ))
-        .child(when(
             move || page.last_dismissed.with(Option::is_some),
             move || undo_banner(page),
         ))
@@ -661,37 +651,6 @@ fn similar_names_section(page: Page) -> impl IntoElement {
                 Shown::Groups => groups_list(page).into_element(),
             })
         }))
-}
-
-fn pending_covers_banner(page: Page) -> impl IntoElement {
-    view()
-        .flex_row()
-        .items_center()
-        .justify_between()
-        .gap_3()
-        .rounded_lg()
-        .border_1()
-        .border_color(move || theme().border)
-        .bg(move || theme().muted.opacity(0.3))
-        .px_4()
-        .py_2()
-        .child(
-            text(move || {
-                format!(
-                    "Cover fingerprints indexing ({} remaining).",
-                    page.pending_cover_fingerprints.get()
-                )
-            })
-            .text_sm()
-            .flex_1()
-            .min_w_0()
-            .number_of_lines(1u32),
-        )
-        .child(
-            ui::btn(Variant::Outline, BtnSize::Sm)
-                .on_press(move || page.reload_seq.update(|n| *n += 1))
-                .child(ui::btn_label("Index more", BtnSize::Sm)),
-        )
 }
 
 fn undo_banner(page: Page) -> impl IntoElement {
@@ -918,7 +877,6 @@ mod tests {
             let scan_seq = stored(0u64);
             let groups = signal(Vec::<Group>::new());
             let dismissed_pair_count = signal(0i64);
-            let pending_cover_fingerprints = signal(0i64);
             let loading_groups = signal(true);
             let expanded = signal(HashMap::<String, bool>::new());
             let expand_default = signal(true);
@@ -986,7 +944,6 @@ mod tests {
                     ],
                 }],
                 dismissed_pair_count: dismissed,
-                pending_cover_fingerprints: 0,
             };
 
             let seq1 = next_scan_seq(scan_seq);
@@ -1000,7 +957,6 @@ mod tests {
                 Ok(make_scan("stale", 99)),
                 groups,
                 dismissed_pair_count,
-                pending_cover_fingerprints,
                 loading_groups,
                 expanded,
                 expand_default,
@@ -1017,7 +973,6 @@ mod tests {
                 Err("old failure".into()),
                 groups,
                 dismissed_pair_count,
-                pending_cover_fingerprints,
                 loading_groups,
                 expanded,
                 expand_default,
@@ -1032,7 +987,6 @@ mod tests {
                 Ok(make_scan("fresh", 3)),
                 groups,
                 dismissed_pair_count,
-                pending_cover_fingerprints,
                 loading_groups,
                 expanded,
                 expand_default,

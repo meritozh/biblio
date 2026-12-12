@@ -323,6 +323,11 @@ fn get_migrations() -> Vec<Migration> {
                       ON file_fingerprints(plaintext_sha256) \
                       WHERE plaintext_sha256 IS NOT NULL;",
         },
+        Migration {
+            version: 18,
+            description: "preserve subsecond mtime on cached file fingerprints",
+            sql: "ALTER TABLE file_fingerprints ADD COLUMN mtime_nanos INTEGER NOT NULL DEFAULT 0;",
+        },
     ]
 }
 
@@ -488,7 +493,7 @@ mod tests {
         populate_legacy_database(dir.path(), 1).await.close().await;
         for _ in 0..2 {
             let pool = open(dir.path()).await.unwrap();
-            assert_ledger(&pool, 17).await;
+            assert_ledger(&pool, 18).await;
             assert_legacy_data(&pool).await;
             let categories: Vec<(String, String, Option<String>)> =
                 sqlx::query_as("SELECT schema_slug, name, view_config FROM categories ORDER BY id")
@@ -594,7 +599,7 @@ mod tests {
             .unwrap();
         old.close().await;
         let upgraded = open(dir.path()).await.unwrap();
-        assert_ledger(&upgraded, 17).await;
+        assert_ledger(&upgraded, 18).await;
         assert_legacy_data(&upgraded).await;
         upgraded.close().await;
     }
@@ -772,7 +777,7 @@ mod tests {
                     .collect()
             })
             .collect();
-        assert_eq!(ours.len(), 17);
+        assert_eq!(ours.len(), 18);
         assert_eq!(&ours[..MAIN.len()], &MAIN[..]);
     }
 
@@ -804,7 +809,7 @@ mod tests {
         db.close().await;
 
         let db = open(dir.path()).await.unwrap();
-        assert_ledger(&db, 17).await;
+        assert_ledger(&db, 18).await;
         let categories: Vec<(i64, String, String, Option<String>)> = sqlx::query_as(
             "SELECT id, name, schema_slug, view_config FROM categories ORDER BY schema_slug",
         )
@@ -889,7 +894,7 @@ mod tests {
         db.close().await;
 
         let db = open(dir.path()).await.unwrap();
-        assert_ledger(&db, 17).await;
+        assert_ledger(&db, 18).await;
         let legacy: Vec<(String, String, bool)> = sqlx::query_as(
             "SELECT name, schema_slug, is_default FROM prompts WHERE name LIKE 'Old %' ORDER BY name",
         )
@@ -1001,7 +1006,7 @@ mod tests {
         old.close().await;
 
         let db = open(dir.path()).await.unwrap();
-        assert_ledger(&db, 17).await;
+        assert_ledger(&db, 18).await;
 
         let reversed =
             sqlx::query("INSERT INTO duplicate_dismissals(file_a, file_b) VALUES (2, 1)")
@@ -1049,7 +1054,7 @@ mod tests {
         old.close().await;
 
         let db = open(dir.path()).await.unwrap();
-        assert_ledger(&db, 17).await;
+        assert_ledger(&db, 18).await;
 
         let insert_fp = "INSERT INTO cover_fingerprints (file_id, version, cover_sha256, dhash_h, dhash_v, aspect_milli, color_sig, is_low_contrast, is_grayscale)
                          VALUES (1, 1, 'abc', 10, 20, 750, X'000102', 0, 0)";
@@ -1113,6 +1118,47 @@ mod tests {
             .unwrap();
         assert_eq!(cover_left, 0);
         assert_eq!(file_left, 0);
+        db.close().await;
+    }
+
+    #[tokio::test]
+    async fn migration_v18_adds_mtime_nanos_to_file_fingerprints() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = open_through(dir.path(), 17).await.unwrap();
+        sqlx::raw_sql(
+            "INSERT INTO files(id, path, display_name) VALUES (1, 'a.cbz', 'A'), (2, 'b.cbz', 'B');
+             INSERT INTO file_fingerprints (file_id, version, file_size, mtime_secs, plaintext_sha256)
+                 VALUES (1, 1, 100, 1700000000, 'abc');",
+        )
+        .execute(&old)
+        .await
+        .unwrap();
+        old.close().await;
+
+        let db = open(dir.path()).await.unwrap();
+        assert_ledger(&db, 18).await;
+
+        let existing_nanos: i64 =
+            sqlx::query_scalar("SELECT mtime_nanos FROM file_fingerprints WHERE file_id = 1")
+                .fetch_one(&db)
+                .await
+                .unwrap();
+        assert_eq!(existing_nanos, 0);
+
+        sqlx::query(
+            "INSERT INTO file_fingerprints (file_id, version, file_size, mtime_secs, mtime_nanos, plaintext_sha256)
+             VALUES (2, 2, 200, 1700000000, 123456789, 'def')",
+        )
+        .execute(&db)
+        .await
+        .unwrap();
+        let inserted: (i64, i64) = sqlx::query_as(
+            "SELECT mtime_secs, mtime_nanos FROM file_fingerprints WHERE file_id = 2",
+        )
+        .fetch_one(&db)
+        .await
+        .unwrap();
+        assert_eq!(inserted, (1_700_000_000, 123_456_789));
         db.close().await;
     }
 }

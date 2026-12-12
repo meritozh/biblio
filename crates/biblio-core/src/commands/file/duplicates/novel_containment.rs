@@ -2,7 +2,7 @@ use std::io::Read;
 use std::path::Path;
 use unicode_normalization::UnicodeNormalization;
 
-pub(crate) const TEXT_FP_VERSION: i64 = 1;
+pub(crate) const TEXT_FP_VERSION: i64 = 2;
 const MIN_NOVEL_BYTES: u64 = 512;
 const MAX_PREFIX_READ_BYTES: u64 = 256 * 1024;
 const MAX_NORM_CHARS: usize = 32_000;

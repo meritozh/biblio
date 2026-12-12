@@ -1645,3 +1645,436 @@ async fn omnibus_coverage_is_off_by_default_and_anchored_star_when_enabled() {
         BTreeSet::from([omni, ch1, ch2])
     );
 }
+
+#[tokio::test]
+async fn subsecond_same_length_edits_invalidate_sha256_and_novel_text_caches() {
+    use std::time::{Duration, UNIX_EPOCH};
+
+    let (_p, _s, sources, lib) = setup_library().await;
+    let comic = category_for_slug(lib.clone(), "comic".into()).await.unwrap();
+    let novel = category_for_slug(lib.clone(), "novel".into()).await.unwrap();
+    let author = author_create(lib.clone(), "Subsec Author".into()).await.unwrap();
+    let roots = crate::commands::settings::load_path_roots(&lib.pool)
+        .await
+        .unwrap();
+
+    let t1 = UNIX_EPOCH + Duration::from_secs(1_700_000_000) + Duration::from_millis(100);
+    let t2 = UNIX_EPOCH + Duration::from_secs(1_700_000_000) + Duration::from_millis(600);
+
+    // Part A: Identical comic bytes edited to different same-length bytes within the same second.
+    let c_payload_1 = b"SAME-LEN-SUBSEC-PAYLOAD-0001";
+    let c_payload_2 = b"DIFF-LEN-SUBSEC-PAYLOAD-0002";
+    assert_eq!(c_payload_1.len(), c_payload_2.len());
+
+    let c1 = create_local_file(
+        &lib,
+        sources.path(),
+        "subsec_c1.cbz",
+        c_payload_1,
+        "Subsec Alpha",
+        Some(comic.id),
+        vec![],
+        None,
+    )
+    .await;
+    let c2 = create_local_file(
+        &lib,
+        sources.path(),
+        "subsec_c2.cbz",
+        c_payload_1,
+        "Subsec Beta",
+        Some(comic.id),
+        vec![],
+        None,
+    )
+    .await;
+
+    let rel_c1: String = sqlx::query_scalar("SELECT path FROM files WHERE id = ?")
+        .bind(c1)
+        .fetch_one(&lib.pool)
+        .await
+        .unwrap();
+    let rel_c2: String = sqlx::query_scalar("SELECT path FROM files WHERE id = ?")
+        .bind(c2)
+        .fetch_one(&lib.pool)
+        .await
+        .unwrap();
+    let abs_c1 =
+        crate::path_resolve::to_absolute("local", &rel_c1, &roots.storage_path, &roots.app_root);
+    let abs_c2 =
+        crate::path_resolve::to_absolute("local", &rel_c2, &roots.storage_path, &roots.app_root);
+
+    std::fs::File::options()
+        .write(true)
+        .open(&abs_c1)
+        .unwrap()
+        .set_modified(t1)
+        .unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&abs_c2)
+        .unwrap()
+        .set_modified(t1)
+        .unwrap();
+
+    let scan_c1 = file_duplicate_groups(lib.clone(), Some(comic.id))
+        .await
+        .unwrap();
+    assert_eq!(scan_c1.groups.len(), 1);
+    assert_eq!(scan_c1.groups[0].tier, DuplicateTier::IdenticalFiles);
+
+    let (old_sha, secs1, nanos1): (String, i64, i64) = sqlx::query_as(
+        "SELECT plaintext_sha256, mtime_secs, mtime_nanos FROM file_fingerprints WHERE file_id = ?",
+    )
+    .bind(c1)
+    .fetch_one(&lib.pool)
+    .await
+    .unwrap();
+    assert_eq!((secs1, nanos1), (1_700_000_000, 100_000_000));
+
+    std::fs::write(&abs_c1, c_payload_2).unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&abs_c1)
+        .unwrap()
+        .set_modified(t2)
+        .unwrap();
+
+    let scan_c2 = file_duplicate_groups(lib.clone(), Some(comic.id))
+        .await
+        .unwrap();
+    assert!(
+        scan_c2.groups.is_empty(),
+        "same-second same-length rewrite must invalidate SHA-256 cache: {:?}",
+        scan_c2.groups
+    );
+    let (new_sha, secs2, nanos2): (String, i64, i64) = sqlx::query_as(
+        "SELECT plaintext_sha256, mtime_secs, mtime_nanos FROM file_fingerprints WHERE file_id = ?",
+    )
+    .bind(c1)
+    .fetch_one(&lib.pool)
+    .await
+    .unwrap();
+    assert_ne!(new_sha, old_sha);
+    assert_eq!((secs2, nanos2), (1_700_000_000, 600_000_000));
+
+    // Part B: Novel text fingerprint invalidates on same-length rewrite within the same second.
+    let novel_a: String = (1..=140)
+        .map(|ch| {
+            format!("第{ch:03}章 天元大陆风云起少年踏剑破苍穹万古星辰照山河\n")
+        })
+        .collect();
+    let novel_b: String = (1..=140)
+        .map(|ch| {
+            format!("第{ch:03}回 银河深处星舰巡航量子护盾闪寒光统帅凝望尘埃\n")
+        })
+        .collect();
+    assert_eq!(novel_a.len(), novel_b.len());
+
+    let n1 = create_local_file(
+        &lib,
+        sources.path(),
+        "subsec_n1.txt",
+        novel_a.as_bytes(),
+        "小说甲",
+        Some(novel.id),
+        vec![author.id],
+        None,
+    )
+    .await;
+    // Append one extra line on n2 so Pass 1 SHA-256 differs and Pass 2e handles matching.
+    let novel_a_longer = format!("{novel_a}附加尾声篇章终结留白待续未来征途再启航\n");
+    let n2 = create_local_file(
+        &lib,
+        sources.path(),
+        "subsec_n2.txt",
+        novel_a_longer.as_bytes(),
+        "小说乙",
+        Some(novel.id),
+        vec![author.id],
+        None,
+    )
+    .await;
+
+    let rel_n1: String = sqlx::query_scalar("SELECT path FROM files WHERE id = ?")
+        .bind(n1)
+        .fetch_one(&lib.pool)
+        .await
+        .unwrap();
+    let abs_n1 =
+        crate::path_resolve::to_absolute("local", &rel_n1, &roots.storage_path, &roots.app_root);
+    std::fs::File::options()
+        .write(true)
+        .open(&abs_n1)
+        .unwrap()
+        .set_modified(t1)
+        .unwrap();
+    let _ = n2;
+
+    let scan_n1 = file_duplicate_groups(lib.clone(), Some(novel.id))
+        .await
+        .unwrap();
+    assert_eq!(scan_n1.groups.len(), 1);
+    assert!(
+        scan_n1.groups[0]
+            .reasons
+            .iter()
+            .any(|r| r.contains("Novel text overlap"))
+    );
+
+    let (old_shingles, n_secs1, n_nanos1): (Vec<u8>, i64, i64) = sqlx::query_as(
+        "SELECT text_shingles, mtime_secs, mtime_nanos FROM file_fingerprints WHERE file_id = ?",
+    )
+    .bind(n1)
+    .fetch_one(&lib.pool)
+    .await
+    .unwrap();
+    assert_eq!((n_secs1, n_nanos1), (1_700_000_000, 100_000_000));
+
+    std::fs::write(&abs_n1, novel_b.as_bytes()).unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&abs_n1)
+        .unwrap()
+        .set_modified(t2)
+        .unwrap();
+
+    let scan_n2 = file_duplicate_groups(lib.clone(), Some(novel.id))
+        .await
+        .unwrap();
+    assert!(
+        scan_n2.groups.is_empty(),
+        "same-second same-length novel rewrite must invalidate text shingle cache: {:?}",
+        scan_n2.groups
+    );
+
+    let (new_shingles, n_secs2, n_nanos2): (Vec<u8>, i64, i64) = sqlx::query_as(
+        "SELECT text_shingles, mtime_secs, mtime_nanos FROM file_fingerprints WHERE file_id = ?",
+    )
+    .bind(n1)
+    .fetch_one(&lib.pool)
+    .await
+    .unwrap();
+    assert_ne!(new_shingles, old_shingles);
+    assert_eq!((n_secs2, n_nanos2), (1_700_000_000, 600_000_000));
+}
+
+#[tokio::test]
+async fn novel_partial_containment_reclassifies_same_title_likely_same_work_to_different_editions() {
+    let (_p, _s, sources, lib) = setup_library().await;
+    let novel = category_for_slug(lib.clone(), "novel".into()).await.unwrap();
+    let author = author_create(lib.clone(), "Same Novel Author".into())
+        .await
+        .unwrap();
+
+    let mut short_text = String::new();
+    let mut long_text = String::new();
+    for ch in 1..=140 {
+        let line = format!(
+            "第{ch}章 天元大陆风云起少年踏剑破苍穹万古星辰照山河九天玄雷震四方\n"
+        );
+        short_text.push_str(&line);
+        long_text.push_str(&line);
+    }
+    for ch in 141..=450 {
+        long_text.push_str(&format!(
+            "第{ch}章 续章星海无垠仙路漫漫风云再起大道争锋剑意纵横万里云霄之上\n"
+        ));
+    }
+
+    // Same display_name, same author, no progress, no edition markers -> Pass 2a creates LikelySameWork,
+    // and Pass 2e must reclassify it to DifferentEditions because shorter is contained in longer.
+    let short_id = create_local_file(
+        &lib,
+        sources.path(),
+        "partial_short.txt",
+        short_text.as_bytes(),
+        "星辰传说",
+        Some(novel.id),
+        vec![author.id],
+        None,
+    )
+    .await;
+    let long_id = create_local_file(
+        &lib,
+        sources.path(),
+        "partial_long.txt",
+        long_text.as_bytes(),
+        "星辰传说",
+        Some(novel.id),
+        vec![author.id],
+        None,
+    )
+    .await;
+
+    // Identical byte copies in the same category must remain IdenticalFiles.
+    let exact_text = b"IDENTICAL-EXACT-NOVEL-COPY-CONTENT-FOR-PRESERVATION-CHECK";
+    let identical_a = create_local_file(
+        &lib,
+        sources.path(),
+        "exact_novel_1.txt",
+        exact_text,
+        "完全一致副本",
+        Some(novel.id),
+        vec![author.id],
+        None,
+    )
+    .await;
+    let identical_b = create_local_file(
+        &lib,
+        sources.path(),
+        "exact_novel_2.txt",
+        exact_text,
+        "完全一致副本",
+        Some(novel.id),
+        vec![author.id],
+        None,
+    )
+    .await;
+
+    let scan = file_duplicate_groups(lib.clone(), Some(novel.id))
+        .await
+        .unwrap();
+    assert_eq!(scan.groups.len(), 2, "unexpected groups: {:?}", scan.groups);
+
+    assert_eq!(scan.groups[0].tier, DuplicateTier::IdenticalFiles);
+    assert_eq!(
+        scan.groups[0]
+            .files
+            .iter()
+            .map(|f| f.file.id)
+            .collect::<BTreeSet<_>>(),
+        BTreeSet::from([identical_a, identical_b])
+    );
+
+    assert_eq!(scan.groups[1].tier, DuplicateTier::DifferentEditions);
+    assert_eq!(
+        scan.groups[1]
+            .files
+            .iter()
+            .map(|f| f.file.id)
+            .collect::<BTreeSet<_>>(),
+        BTreeSet::from([short_id, long_id])
+    );
+    assert!(
+        scan.groups[1]
+            .reasons
+            .iter()
+            .any(|r| r.contains("shorter version contained in longer")),
+        "reasons: {:?}",
+        scan.groups[1].reasons
+    );
+}
+
+#[tokio::test]
+async fn progressive_scan_skips_cover_and_text_hashing_for_non_candidates() {
+    let (_p, _s, sources, lib) = setup_library().await;
+    let comic = category_for_slug(lib.clone(), "comic".into()).await.unwrap();
+    let novel = category_for_slug(lib.clone(), "novel".into()).await.unwrap();
+
+    // 5 non-candidate comics with distinct titles & authors, each with a stored cover.
+    for i in 0..5u8 {
+        let auth = author_create(lib.clone(), format!("NonCand Artist {i}"))
+            .await
+            .unwrap();
+        let cid = create_local_file(
+            &lib,
+            sources.path(),
+            &format!("nc_comic_{i}.cbz"),
+            format!("non-candidate-comic-bytes-{i}-{}", "x".repeat(i as usize * 7)).as_bytes(),
+            &format!("Unique NonCandidate Comic {i}"),
+            Some(comic.id),
+            vec![auth.id],
+            None,
+        )
+        .await;
+        crate::commands::cover::cover_set(lib.clone(), cid, make_test_cover_jpeg(i, false), None)
+            .await
+            .unwrap();
+    }
+
+    // 3 non-candidate local novels with distinct titles, authors, and file sizes.
+    for i in 0..3usize {
+        let auth = author_create(lib.clone(), format!("Novel Author {i}"))
+            .await
+            .unwrap();
+        let body = format!("第{i}部 独立长篇文本章节内容{}\n", "甲乙丙丁戊".repeat(200 + i * 37));
+        create_local_file(
+            &lib,
+            sources.path(),
+            &format!("nc_novel_{i}.txt"),
+            body.as_bytes(),
+            &format!("Unique Novel Book {i}"),
+            Some(novel.id),
+            vec![auth.id],
+            None,
+        )
+        .await;
+    }
+
+    // 1 real comic candidate pair sharing title & author with stored covers.
+    let shared_artist = author_create(lib.clone(), "Cand Shared Artist".into())
+        .await
+        .unwrap();
+    let cand_a = create_local_file(
+        &lib,
+        sources.path(),
+        "cand_a.cbz",
+        b"cand-bytes-alpha-1",
+        "Candidate Comic",
+        Some(comic.id),
+        vec![shared_artist.id],
+        None,
+    )
+    .await;
+    let cand_b = create_local_file(
+        &lib,
+        sources.path(),
+        "cand_b.cbz",
+        b"cand-bytes-beta-distinct-size",
+        "Candidate Comic",
+        Some(comic.id),
+        vec![shared_artist.id],
+        None,
+    )
+    .await;
+    let shared_cover = make_test_cover_jpeg(0, false);
+    crate::commands::cover::cover_set(lib.clone(), cand_a, shared_cover.clone(), None)
+        .await
+        .unwrap();
+    crate::commands::cover::cover_set(lib.clone(), cand_b, shared_cover, None)
+        .await
+        .unwrap();
+
+    let scan = file_duplicate_groups(lib.clone(), None).await.unwrap();
+    assert_eq!(scan.groups.len(), 1, "unexpected groups: {:?}", scan.groups);
+    assert_eq!(
+        scan.groups[0]
+            .files
+            .iter()
+            .map(|f| f.file.id)
+            .collect::<BTreeSet<_>>(),
+        BTreeSet::from([cand_a, cand_b])
+    );
+
+    let indexed_covers: Vec<i64> =
+        sqlx::query_scalar("SELECT file_id FROM cover_fingerprints ORDER BY file_id")
+            .fetch_all(&lib.pool)
+            .await
+            .unwrap();
+    let mut expected_covers = vec![cand_a, cand_b];
+    expected_covers.sort_unstable();
+    assert_eq!(
+        indexed_covers, expected_covers,
+        "non-candidate covers must never be decoded"
+    );
+
+    let indexed_files: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM file_fingerprints")
+        .fetch_one(&lib.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        indexed_files, 0,
+        "non-candidate files/novels must not trigger SHA-256 or text fingerprinting"
+    );
+}

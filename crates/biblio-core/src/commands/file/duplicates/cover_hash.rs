@@ -1,4 +1,3 @@
-use super::DuplicatePair;
 use image::imageops::FilterType;
 use image::{DynamicImage, ImageReader};
 use sha2::{Digest, Sha256};
@@ -6,11 +5,8 @@ use std::collections::{HashMap, HashSet};
 use std::io::Cursor;
 
 pub(crate) const COVER_FP_VERSION: i64 = 1;
-pub(crate) const COVER_BACKFILL_BATCH: i64 = 400;
 const BOILERPLATE_MIN_FILES: usize = 4;
 const BOILERPLATE_MIN_CORES: usize = 3;
-const DIRECT_PAIRWISE_LIMIT: usize = 2000;
-const MIH_BUCKET_CAP: usize = 64;
 
 #[derive(Clone, Debug)]
 pub(crate) struct CoverFingerprint {
@@ -193,17 +189,20 @@ struct ComputedBatchEntry {
     fp: Option<CoverFingerprint>,
 }
 
-pub(crate) async fn load_and_backfill_cover_fingerprints(
+pub(crate) async fn load_or_compute_cover_fingerprints(
     pool: &sqlx::SqlitePool,
-    file_ids: &[i64],
-) -> Result<(HashMap<i64, CoverFingerprint>, i64), String> {
+    needed_file_ids: &[i64],
+) -> Result<HashMap<i64, CoverFingerprint>, String> {
     let mut fps: HashMap<i64, CoverFingerprint> = HashMap::new();
-    if file_ids.is_empty() {
-        return Ok((fps, 0));
+    let mut unique_ids = needed_file_ids.to_vec();
+    unique_ids.sort_unstable();
+    unique_ids.dedup();
+    if unique_ids.is_empty() {
+        return Ok(fps);
     }
 
     let mut missing: Vec<i64> = Vec::new();
-    for chunk in file_ids.chunks(500) {
+    for chunk in unique_ids.chunks(500) {
         let placeholders = std::iter::repeat("?")
             .take(chunk.len())
             .collect::<Vec<_>>()
@@ -253,17 +252,13 @@ pub(crate) async fn load_and_backfill_cover_fingerprints(
 
     missing.sort_unstable();
     missing.dedup();
-    let batch_len = missing.len().min(COVER_BACKFILL_BATCH as usize);
-    let pending_remaining = (missing.len() - batch_len) as i64;
-    let batch = &missing[..batch_len];
-
-    if batch.is_empty() {
-        return Ok((fps, 0));
+    if missing.is_empty() {
+        return Ok(fps);
     }
 
-    // Load and decode in bounded chunks to keep peak BLOB memory low.
-    let mut to_upsert: Vec<ComputedBatchEntry> = Vec::with_capacity(batch.len());
-    for chunk in batch.chunks(100) {
+    // Load and decode missing candidate covers in memory-bounded chunks.
+    let mut to_upsert: Vec<ComputedBatchEntry> = Vec::with_capacity(missing.len());
+    for chunk in missing.chunks(100) {
         let placeholders = std::iter::repeat("?")
             .take(chunk.len())
             .collect::<Vec<_>>()
@@ -355,7 +350,7 @@ pub(crate) async fn load_and_backfill_cover_fingerprints(
         .await
         .map_err(|e| format!("Failed to commit cover fingerprints: {e}"))?;
 
-    Ok((fps, pending_remaining))
+    Ok(fps)
 }
 
 pub(crate) fn compute_boilerplate_covers<'a>(
@@ -495,88 +490,6 @@ pub(crate) fn compare_covers(
     }
 
     CoverRelation::UnavailableOrInconclusive
-}
-
-pub(crate) fn find_cover_candidates(
-    category_file_ids: &[i64],
-    fps: &HashMap<i64, CoverFingerprint>,
-    boilerplate: &HashSet<String>,
-) -> Vec<DuplicatePair> {
-    let mut valid: Vec<i64> = category_file_ids
-        .iter()
-        .copied()
-        .filter(|id| is_usable(fps.get(id), boilerplate).is_some())
-        .collect();
-    valid.sort_unstable();
-    valid.dedup();
-
-    if valid.len() < 2 {
-        return Vec::new();
-    }
-
-    if valid.len() <= DIRECT_PAIRWISE_LIMIT {
-        let mut pairs = Vec::new();
-        for i in 0..valid.len() {
-            let a_id = valid[i];
-            let fp_a = fps.get(&a_id);
-            for &b_id in &valid[(i + 1)..] {
-                let fp_b = fps.get(&b_id);
-                if compare_covers(fp_a, fp_b, boilerplate) == CoverRelation::MatchStrong
-                    && let Some(pair) = (DuplicatePair {
-                        file_a: a_id,
-                        file_b: b_id,
-                    })
-                    .canonical()
-                {
-                    pairs.push(pair);
-                }
-            }
-        }
-        return pairs;
-    }
-
-    // 4-band 16-bit Multi-Index Hashing on dhash_h and dhash_v.
-    let mut band_buckets: [HashMap<u16, Vec<i64>>; 8] = std::array::from_fn(|_| HashMap::new());
-    for &id in &valid {
-        let fp = &fps[&id];
-        for b in 0..4usize {
-            let key_h = ((fp.dhash_h >> (b * 16)) & 0xFFFF) as u16;
-            band_buckets[b].entry(key_h).or_default().push(id);
-            let key_v = ((fp.dhash_v >> (b * 16)) & 0xFFFF) as u16;
-            band_buckets[4 + b].entry(key_v).or_default().push(id);
-        }
-    }
-
-    let mut seen_pairs: HashSet<DuplicatePair> = HashSet::new();
-    for bucket_map in band_buckets {
-        for ids in bucket_map.into_values() {
-            if ids.len() < 2 || ids.len() > MIH_BUCKET_CAP {
-                continue;
-            }
-            for i in 0..ids.len() {
-                for j in (i + 1)..ids.len() {
-                    if let Some(pair) = (DuplicatePair {
-                        file_a: ids[i],
-                        file_b: ids[j],
-                    })
-                    .canonical()
-                    {
-                        seen_pairs.insert(pair);
-                    }
-                }
-            }
-        }
-    }
-
-    let mut out: Vec<DuplicatePair> = seen_pairs
-        .into_iter()
-        .filter(|pair| {
-            compare_covers(fps.get(&pair.file_a), fps.get(&pair.file_b), boilerplate)
-                == CoverRelation::MatchStrong
-        })
-        .collect();
-    out.sort_unstable();
-    out
 }
 
 #[cfg(test)]
