@@ -64,22 +64,181 @@ pub(crate) enum ProgressRelation {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ComicProgress {
+    Complete(String),
+    Installment(Installment),
+    RawMarker(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ParsedTitle {
     pub core: String,
     pub display_core: String,
     pub installments: Vec<Installment>,
     pub edition_markers: Vec<String>,
     pub progress: Option<ProgressRange>,
+    pub comic_progress: Option<ComicProgress>,
     pub ambiguous_copy_suffix: Option<u32>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct SecondaryFilenameEvidence {
+    pub core: String,
     pub explicit_installments: Vec<Installment>,
+    pub bare_numbers: Vec<Installment>,
     pub edition_markers: Vec<String>,
 }
 
 // ── Public helpers ────────────────────────────────────────────────────────────
+
+pub(crate) fn sanitize_progress_field(raw: Option<&str>) -> Option<&str> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty()
+        || matches!(
+            trimmed.to_ascii_lowercase().as_str(),
+            "null" | "none" | "nil" | "undefined" | "n/a" | "-"
+        )
+    {
+        None
+    } else {
+        Some(trimmed)
+    }
+}
+
+pub(crate) fn extract_digit_runs(s: &str) -> Vec<String> {
+    let mut runs = Vec::new();
+    let mut cur = String::new();
+    for ch in s.chars() {
+        if ch.is_ascii_digit() {
+            cur.push(ch);
+        } else if !cur.is_empty() {
+            runs.push(std::mem::take(&mut cur));
+        }
+    }
+    if !cur.is_empty() {
+        runs.push(cur);
+    }
+    runs
+}
+
+pub(crate) fn parse_comic_progress_field(raw: &str, kind: CategoryKind) -> Option<ComicProgress> {
+    static RE_CJK_ROUND: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)^第\s*(\d{1,4}|[零〇一二三四五六七八九十百千]+)\s*(r|幕|夜)$")
+            .expect("cjk round progress regex")
+    });
+    static RE_EN_ROUND: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)^(?:r|round)\s*(\d{1,4}(?:\.\d+)?)$").expect("en round progress regex")
+    });
+    static RE_EN_ACT_STAGE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)^(act|stage)\s*(\d{1,4}(?:\.\d+)?)$").expect("act/stage progress regex")
+    });
+    static RE_BARE_NUM: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^(\d{1,4}(?:\.\d+)?)$").expect("bare number progress regex"));
+
+    let norm = nfkc_trim(raw);
+    if norm.is_empty() {
+        return None;
+    }
+    let lower = norm.to_lowercase();
+    if matches!(
+        lower.as_str(),
+        "完结" | "完結" | "已完结" | "已完結" | "完" | "全" | "全本" | "complete" | "completed" | "finished"
+    ) {
+        return Some(ComicProgress::Complete(norm));
+    }
+
+    if let Some(caps) = RE_CJK_ROUND.captures(&norm)
+        && let Some(num) = parse_arabic_or_cjk(&caps[1])
+    {
+        let label = match caps[2].to_ascii_lowercase().as_str() {
+            "r" => format!("r:{num}"),
+            "幕" => format!("act:{num}"),
+            "夜" => format!("night:{num}"),
+            other => format!("{other}:{num}"),
+        };
+        return Some(ComicProgress::Installment(Installment {
+            kind: InstallmentKind::Episode,
+            value: InstallmentValue::Named(label),
+        }));
+    }
+
+    if let Some(caps) = RE_EN_ROUND.captures(&norm) {
+        let num_norm = normalize_decimal_str(&caps[1]);
+        return Some(ComicProgress::Installment(Installment {
+            kind: InstallmentKind::Episode,
+            value: InstallmentValue::Named(format!("r:{num_norm}")),
+        }));
+    }
+
+    if let Some(caps) = RE_EN_ACT_STAGE.captures(&norm) {
+        let prefix = caps[1].to_ascii_lowercase();
+        let num_norm = normalize_decimal_str(&caps[2]);
+        return Some(ComicProgress::Installment(Installment {
+            kind: InstallmentKind::Episode,
+            value: InstallmentValue::Named(format!("{prefix}:{num_norm}")),
+        }));
+    }
+
+    if let Some(inst) = parse_bracket_installment(&norm, kind) {
+        return Some(ComicProgress::Installment(inst));
+    }
+
+    if RE_BARE_NUM.is_match(&norm)
+        && let Some(val) = parse_decimal(&norm)
+    {
+        let is_year = matches!(
+            val,
+            InstallmentValue::Single {
+                major: 1980..=2099,
+                minor: None
+            }
+        );
+        if !is_year {
+            return Some(ComicProgress::Installment(Installment {
+                kind: InstallmentKind::BareNumber,
+                value: val,
+            }));
+        }
+    }
+
+    let raw_marker = canonicalize_core(&norm);
+    if raw_marker.is_empty() {
+        None
+    } else {
+        Some(ComicProgress::RawMarker(raw_marker))
+    }
+}
+
+fn normalize_decimal_str(raw: &str) -> String {
+    if let Some((maj, min)) = raw.trim().split_once('.') {
+        let maj_num = parse_u32(maj).map(|n| n.to_string()).unwrap_or_else(|| maj.to_string());
+        format!("{maj_num}.{min}")
+    } else if let Some(n) = parse_u32(raw) {
+        n.to_string()
+    } else {
+        raw.trim().to_string()
+    }
+}
+
+fn is_plausible_secondary_bare_number(inst: &Installment) -> bool {
+    if inst.kind != InstallmentKind::BareNumber {
+        return false;
+    }
+    match &inst.value {
+        InstallmentValue::Single { major, minor } => {
+            if minor.is_none() && (1980..=2099).contains(major) {
+                return false;
+            }
+            *major < 10_000
+        }
+        InstallmentValue::Range { start, end } => {
+            !((1980..=2099).contains(start) || (1980..=2099).contains(end))
+                && *start < 10_000
+                && *end < 10_000
+        }
+        InstallmentValue::Named(_) => false,
+    }
+}
 
 pub(crate) fn parse_title(
     title: &str,
@@ -147,7 +306,15 @@ pub(crate) fn parse_title(
     edition_markers.sort();
     edition_markers.dedup();
 
-    let field_progress = progress_field.and_then(parse_progress);
+    let sanitized_progress = sanitize_progress_field(progress_field);
+    let (field_progress, comic_progress) = if kind == CategoryKind::Novel {
+        (sanitized_progress.and_then(parse_progress), None)
+    } else {
+        (
+            None,
+            sanitized_progress.and_then(|p| parse_comic_progress_field(p, kind)),
+        )
+    };
     let progress = field_progress.or(title_progress);
 
     ParsedTitle {
@@ -156,6 +323,7 @@ pub(crate) fn parse_title(
         installments,
         edition_markers,
         progress,
+        comic_progress,
         ambiguous_copy_suffix,
     }
 }
@@ -173,13 +341,21 @@ pub(crate) fn parse_filename_secondary(
         return SecondaryFilenameEvidence::default();
     }
     let parsed = parse_title(stem, kind, None);
-    let explicit_installments = parsed
-        .installments
-        .into_iter()
-        .filter(|inst| inst.kind != InstallmentKind::BareNumber)
-        .collect();
+    let mut explicit_installments = Vec::new();
+    let mut bare_numbers = Vec::new();
+    for inst in parsed.installments {
+        if inst.kind == InstallmentKind::BareNumber {
+            if is_plausible_secondary_bare_number(&inst) {
+                bare_numbers.push(inst);
+            }
+        } else {
+            explicit_installments.push(inst);
+        }
+    }
     SecondaryFilenameEvidence {
+        core: parsed.core,
         explicit_installments,
+        bare_numbers,
         edition_markers: parsed.edition_markers,
     }
 }
@@ -297,7 +473,13 @@ fn format_one_installment(inst: &Installment) -> String {
                 "append" => "Append".to_string(),
                 "omnibus" => "Omnibus".to_string(),
                 "extra" => "Extra".to_string(),
-                _ => s.clone(),
+                "special" => "Special".to_string(),
+                "side_story" => "Side Story".to_string(),
+                "another_story" => "Another Story".to_string(),
+                other => other
+                    .strip_prefix("omnibus:")
+                    .map(|n| format!("Omnibus ({n})"))
+                    .unwrap_or_else(|| s.clone()),
             },
             _ => val,
         },
@@ -701,10 +883,10 @@ fn parse_bracket_installment(inner: &str, kind: CategoryKind) -> Option<Installm
             value: InstallmentValue::Named(spinoff),
         });
     }
-    if match_omnibus(&lower) {
+    if let Some(omni) = match_omnibus_value(&lower) {
         return Some(Installment {
             kind: InstallmentKind::Omnibus,
-            value: InstallmentValue::Named("omnibus".into()),
+            value: InstallmentValue::Named(omni),
         });
     }
     if let Some(extra) = match_extra(&lower) {
@@ -829,7 +1011,7 @@ fn canonical_edition_marker(raw: &str, kind: CategoryKind) -> Option<String> {
 }
 
 fn is_scanlation_group_tag(trimmed: &str) -> bool {
-    const SUFFIXES: [&str; 17] = [
+    const SUFFIXES: [&str; 22] = [
         "个人汉化",
         "個人漢化",
         "汉化组",
@@ -840,6 +1022,11 @@ fn is_scanlation_group_tag(trimmed: &str) -> bool {
         "漢化",
         "翻译",
         "翻譯",
+        "翻訳",
+        "英訳",
+        "中訳",
+        "漢訳",
+        "和訳",
         "嵌字",
         "扫图",
         "掃圖",
@@ -1064,13 +1251,18 @@ fn strip_trailing_spinoff(s: &str) -> Option<(String, Installment)> {
     ))
 }
 
-fn match_omnibus(lower: &str) -> bool {
+fn match_omnibus_value(lower: &str) -> Option<String> {
     static RE: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"^全\s*(\d+|[零〇一二三四五六七八九十百千]+)\s*[卷巻冊册话話章回集]$")
             .expect("omnibus all-N regex")
     });
-    matches!(
-        lower.trim(),
+    let t = lower.trim();
+    if let Some(caps) = RE.captures(t) {
+        let count = parse_arabic_or_cjk(&caps[1])?;
+        return Some(format!("omnibus:{count}"));
+    }
+    if matches!(
+        t,
         "総集編"
             | "总集篇"
             | "総集篇"
@@ -1083,7 +1275,10 @@ fn match_omnibus(lower: &str) -> bool {
             | "omnibus"
             | "complete collection"
             | "box set"
-    ) || RE.is_match(lower.trim())
+    ) {
+        return Some("omnibus".to_string());
+    }
+    None
 }
 
 fn strip_trailing_omnibus(s: &str) -> Option<(String, Installment)> {
@@ -1101,11 +1296,12 @@ fn strip_trailing_omnibus(s: &str) -> Option<(String, Installment)> {
     if first.is_ascii_alphabetic() && !is_token_delimiter(prev) {
         return None;
     }
+    let val = match_omnibus_value(&tok.as_str().to_lowercase())?;
     Some((
         strip_prefix_and_trim_connector(s, tok.start()),
         Installment {
             kind: InstallmentKind::Omnibus,
-            value: InstallmentValue::Named("omnibus".into()),
+            value: InstallmentValue::Named(val),
         },
     ))
 }
@@ -1116,7 +1312,10 @@ fn match_extra(lower: &str) -> Option<String> {
         "外伝" | "外传" => Some("外传".into()),
         "おまけ" | "omake" => Some("omake".into()),
         "特典" | "小冊子" | "小册子" => Some("特典".into()),
-        "extra" | "special" | "side story" | "another story" => Some("extra".into()),
+        "extra" => Some("extra".into()),
+        "special" => Some("special".into()),
+        "side story" => Some("side_story".into()),
+        "another story" => Some("another_story".into()),
         _ => None,
     }
 }
@@ -1906,5 +2105,58 @@ mod tests {
 
         let sec_copy = parse_filename_secondary("storage/Comic/Bravo (1).cbz", CategoryKind::Comic);
         assert!(sec_copy.explicit_installments.is_empty());
+        assert!(sec_copy.bare_numbers.is_empty());
+    }
+
+    #[test]
+    fn parses_comic_progress_sanitizes_null_and_fixes_parser_collisions() {
+        assert_eq!(sanitize_progress_field(None), None);
+        assert_eq!(sanitize_progress_field(Some("")), None);
+        assert_eq!(sanitize_progress_field(Some("  NULL ")), None);
+        assert_eq!(sanitize_progress_field(Some("none")), None);
+        assert_eq!(sanitize_progress_field(Some("n/a")), None);
+        assert_eq!(sanitize_progress_field(Some("-")), None);
+        assert_eq!(sanitize_progress_field(Some("第4R")), Some("第4R"));
+
+        let r4 = parse_title("アドマイヤベガ", CategoryKind::Comic, Some("第4R"));
+        assert_eq!(
+            r4.comic_progress,
+            Some(ComicProgress::Installment(Installment {
+                kind: InstallmentKind::Episode,
+                value: InstallmentValue::Named("r:4".into()),
+            }))
+        );
+        let r4_en = parse_title("アドマイヤベガ", CategoryKind::Comic, Some("Round 4"));
+        assert_eq!(r4.comic_progress, r4_en.comic_progress);
+
+        let comp = parse_title("8月の灯", CategoryKind::Comic, Some("完結"));
+        assert_eq!(comp.comic_progress, Some(ComicProgress::Complete("完結".into())));
+
+        let null_prog = parse_title("8月の灯", CategoryKind::Comic, Some("null"));
+        assert_eq!(null_prog.comic_progress, None);
+
+        let sec_bare1 = parse_filename_secondary("Series 01.cbz", CategoryKind::Comic);
+        let sec_bare2 = parse_filename_secondary("Series 02.cbz", CategoryKind::Comic);
+        assert_eq!(sec_bare1.core, "series");
+        assert_ne!(sec_bare1.bare_numbers, sec_bare2.bare_numbers);
+        assert!(
+            parse_filename_secondary("Series 2023.cbz", CategoryKind::Comic)
+                .bare_numbers
+                .is_empty()
+        );
+
+        let extra = parse_title("Work Extra", CategoryKind::Comic, None);
+        let special = parse_title("Work Special", CategoryKind::Comic, None);
+        assert_ne!(extra.installments, special.installments);
+
+        let omni5 = parse_title("Saga 全5巻", CategoryKind::Comic, None);
+        let omni10 = parse_title("Saga 全10巻", CategoryKind::Comic, None);
+        assert_ne!(omni5.installments, omni10.installments);
+
+        let trans = parse_title("Title [中国翻訳]", CategoryKind::Comic, None);
+        assert_eq!(trans.core, "title");
+        assert_eq!(trans.edition_markers, vec!["中国翻訳"]);
+
+        assert_eq!(extract_digit_runs("Comiket 2024 Part 3"), vec!["2024", "3"]);
     }
 }

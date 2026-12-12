@@ -201,3 +201,64 @@ fn a_maintenance_action_reports_its_result() -> Result<(), String> {
     ))?;
     Ok(())
 }
+
+fn seed_with_omnibus() -> (tempfile::TempDir, tempfile::TempDir) {
+    let profile = tempfile::tempdir().unwrap();
+    let storage = tempfile::tempdir().unwrap();
+    let sources = tempfile::tempdir().unwrap();
+    let storage_path = storage.path().to_str().unwrap().to_owned();
+    let sources_path = sources.path().to_owned();
+    with_library(profile.path(), move |lib| async move {
+        settings_set(lib.clone(), "storage_path".into(), storage_path).await?;
+        let category = category_for_slug(lib.clone(), "comic".into()).await?;
+        let artist = author_create(lib.clone(), "Gamma Artist".into()).await?;
+
+        for (i, (name, bytes)) in [
+            ("Gamma 第01話", b"gamma-ch1-bytes".as_slice()),
+            ("Gamma 総集編", b"gamma-omni-bytes".as_slice()),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let source = sources_path.join(format!("omni_{i}.cbz"));
+            std::fs::write(&source, bytes).unwrap();
+            file_create(
+                lib.clone(),
+                source.to_str().unwrap().into(),
+                name.into(),
+                Some(category.id),
+                None,
+                Some(vec![artist.id]),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .await?;
+        }
+        Ok(())
+    });
+    (profile, storage)
+}
+
+#[test]
+fn omnibus_toggle_reveals_and_hides_single_vs_omnibus_groups() -> Result<(), String> {
+    let (profile, _storage) = seed_with_omnibus();
+    let mut app = open_cleanup(profile.path())?;
+    app.wait_for("text:/No potential duplicates found/")?;
+    assert!(!app.screen().matches("text:Gamma 第01話")?);
+
+    // Enable omnibus coverage -> reveals Gamma 第01話 + Gamma 総集編.
+    app.press("id:duplicate-include-omnibus")?;
+    app.wait_for_within("text:Gamma 第01話", Duration::from_secs(10))?;
+    app.wait_for("text:Gamma 総集編")?;
+    app.wait_for("text:/· 1 group$/")?;
+
+    // Toggle off again -> hides the omnibus comparison.
+    app.press("id:duplicate-include-omnibus")?;
+    app.wait_for_gone("text:Gamma 第01話", Duration::from_secs(5))?;
+    app.wait_for("text:/No potential duplicates found/")?;
+    Ok(())
+}

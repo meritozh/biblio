@@ -874,3 +874,774 @@ async fn detects_identical_bytes_remote_approximate_size_missing_disk_and_vndb_i
         BTreeSet::from([gal_jp, gal_cn])
     );
 }
+
+fn make_test_cover_jpeg(seed: u8, with_banner: bool) -> Vec<u8> {
+    use image::{Rgb, RgbImage};
+    let (w, h) = (120u32, 160u32);
+    let mut img = RgbImage::new(w, h);
+    for y in 0..h {
+        for x in 0..w {
+            let fx = x as f32 / w as f32;
+            let fy = y as f32 / h as f32;
+            let (mut r, mut g, mut b) = match seed % 4 {
+                0 => (
+                    (230.0 * (1.0 - fx) + 20.0) as u8,
+                    (210.0 * fy + 30.0) as u8,
+                    (180.0 * (fx * 3.14).sin().abs()) as u8,
+                ),
+                1 => (
+                    (40.0 + 190.0 * fx * fy) as u8,
+                    (235.0 * (1.0 - fy)) as u8,
+                    (220.0 * (1.0 - fx)) as u8,
+                ),
+                2 => (
+                    (220.0 * (fx * 6.0).cos().abs()) as u8,
+                    (40.0 + 180.0 * (1.0 - fx)) as u8,
+                    (240.0 * fy) as u8,
+                ),
+                _ => (
+                    (30.0 + 200.0 * (fy * 5.0).sin().abs()) as u8,
+                    (220.0 * fx) as u8,
+                    (230.0 * (1.0 - fy)) as u8,
+                ),
+            };
+            let cx = ((seed as f32 * 0.23) % 0.6) + 0.2;
+            let cy = ((seed as f32 * 0.37) % 0.6) + 0.2;
+            let dist = ((fx - cx).powi(2) + (fy - cy).powi(2)).sqrt();
+            if dist < 0.22 {
+                r = 250u8.saturating_sub(r / 3);
+                g = 240u8.saturating_sub(g / 2);
+                b = 30;
+            }
+            if ((x + u32::from(seed) * 13) / 24 + (y + u32::from(seed) * 7) / 24) % 2 == 0 {
+                r = r.saturating_add(18);
+            } else {
+                b = b.saturating_add(20);
+            }
+            if with_banner && y > (h * 4 / 5) && y < (h * 9 / 10) && x > (w / 5) && x < (w * 4 / 5) {
+                r = 250;
+                g = 250;
+                b = 250;
+            }
+            img.put_pixel(x, y, Rgb([r, g, b]));
+        }
+    }
+    let mut out = std::io::Cursor::new(Vec::new());
+    let enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 85);
+    img.write_with_encoder(enc).unwrap();
+    out.into_inner()
+}
+
+async fn insert_remote_comic(
+    lib: &Library,
+    cat_id: i64,
+    author_id: i64,
+    remote_key: &str,
+    display_name: &str,
+    progress: Option<&str>,
+    remote_size: i64,
+    cover_bytes: Option<Vec<u8>>,
+) -> i64 {
+    let id = sqlx::query(
+        "INSERT INTO files (
+             path, display_name, category_id, progress, storage_kind, remote_provider,
+             remote_container, remote_size, remote_md5, file_status
+         ) VALUES (?, ?, ?, ?, 'remote', 'baidu_netdisk', 'bbx1', ?, ?, 'available')",
+    )
+    .bind(remote_key)
+    .bind(display_name)
+    .bind(cat_id)
+    .bind(progress)
+    .bind(remote_size)
+    .bind(format!("md5-{remote_key}"))
+    .execute(&lib.pool)
+    .await
+    .unwrap()
+    .last_insert_rowid();
+
+    sqlx::query("INSERT INTO file_authors (file_id, author_id) VALUES (?, ?)")
+        .bind(id)
+        .bind(author_id)
+        .execute(&lib.pool)
+        .await
+        .unwrap();
+
+    if let Some(bytes) = cover_bytes {
+        crate::commands::cover::cover_set(lib.clone(), id, bytes, None)
+            .await
+            .unwrap();
+    }
+    id
+}
+
+#[tokio::test]
+async fn comic_same_title_different_covers_and_round_progress_do_not_false_positive() {
+    let (_p, _s, _sources, lib) = setup_library().await;
+    let comic = category_for_slug(lib.clone(), "comic".into()).await.unwrap();
+    let artist = author_create(lib.clone(), "干し雪茶 (雪星こころ、星茶)".into())
+        .await
+        .unwrap();
+
+    let mb = 1024 * 1024i64;
+    insert_remote_comic(
+        &lib,
+        comic.id,
+        artist.id,
+        "biblio/182ed9d9",
+        "アドマイヤベガ",
+        None,
+        88_700_000,
+        Some(make_test_cover_jpeg(0, false)),
+    )
+    .await;
+    insert_remote_comic(
+        &lib,
+        comic.id,
+        artist.id,
+        "biblio/38f39442",
+        "アドマイヤベガ",
+        None,
+        33 * mb,
+        Some(make_test_cover_jpeg(1, false)),
+    )
+    .await;
+    insert_remote_comic(
+        &lib,
+        comic.id,
+        artist.id,
+        "biblio/a8df7af5",
+        "アドマイヤベガ",
+        Some("第4R"),
+        46 * mb,
+        Some(make_test_cover_jpeg(2, false)),
+    )
+    .await;
+    insert_remote_comic(
+        &lib,
+        comic.id,
+        artist.id,
+        "biblio/e499e132",
+        "アドマイヤベガ",
+        Some("null"),
+        23 * mb,
+        Some(make_test_cover_jpeg(3, false)),
+    )
+    .await;
+
+    let scan = file_duplicate_groups(lib.clone(), Some(comic.id))
+        .await
+        .unwrap();
+    assert!(
+        scan.groups.is_empty(),
+        "distinct doujinshi with different covers/round progress must not group: {:?}",
+        scan.groups
+    );
+}
+
+#[tokio::test]
+async fn comic_complete_progress_distinguishes_different_covers_and_matches_same_cover() {
+    let (_p, _s, _sources, lib) = setup_library().await;
+    let comic = category_for_slug(lib.clone(), "comic".into()).await.unwrap();
+    let artist = author_create(lib.clone(), "BlueBrand (藤丸)".into())
+        .await
+        .unwrap();
+
+    // Case 1: without covers, "null" vs "完結" downgrades to NeedsReview with progress reason.
+    let f1 = insert_remote_comic(
+        &lib,
+        comic.id,
+        artist.id,
+        "biblio/11323329",
+        "8月の灯",
+        Some("null"),
+        21_600_000,
+        None,
+    )
+    .await;
+    let f2 = insert_remote_comic(
+        &lib,
+        comic.id,
+        artist.id,
+        "biblio/62752087",
+        "8月の灯",
+        Some("完結"),
+        26_300_000,
+        None,
+    )
+    .await;
+
+    let scan_no_covers = file_duplicate_groups(lib.clone(), Some(comic.id))
+        .await
+        .unwrap();
+    assert_eq!(scan_no_covers.groups.len(), 1);
+    assert_eq!(scan_no_covers.groups[0].tier, DuplicateTier::NeedsReview);
+    assert!(
+        scan_no_covers.groups[0]
+            .reasons
+            .iter()
+            .any(|r| r.contains("Different progress (完結)")),
+        "reasons: {:?}",
+        scan_no_covers.groups[0].reasons
+    );
+
+    // Case 2: with distinct covers, excluded (0 groups).
+    crate::commands::cover::cover_set(lib.clone(), f1, make_test_cover_jpeg(0, false), None)
+        .await
+        .unwrap();
+    crate::commands::cover::cover_set(lib.clone(), f2, make_test_cover_jpeg(2, false), None)
+        .await
+        .unwrap();
+    let scan_diff_covers = file_duplicate_groups(lib.clone(), Some(comic.id))
+        .await
+        .unwrap();
+    assert!(
+        scan_diff_covers.groups.is_empty(),
+        "different covers must exclude complete-vs-null pair: {:?}",
+        scan_diff_covers.groups
+    );
+
+    // Case 3: with matching covers -> DifferentEditions + Matching cover + progress.
+    crate::commands::cover::cover_set(lib.clone(), f2, make_test_cover_jpeg(0, true), None)
+        .await
+        .unwrap();
+    let scan_same_covers = file_duplicate_groups(lib.clone(), Some(comic.id))
+        .await
+        .unwrap();
+    assert_eq!(scan_same_covers.groups.len(), 1);
+    assert_eq!(
+        scan_same_covers.groups[0].tier,
+        DuplicateTier::DifferentEditions
+    );
+    assert!(
+        scan_same_covers.groups[0]
+            .reasons
+            .iter()
+            .any(|r| r == "Matching cover" || r == "Similar cover"),
+        "reasons: {:?}",
+        scan_same_covers.groups[0].reasons
+    );
+    assert!(
+        scan_same_covers.groups[0]
+            .reasons
+            .iter()
+            .any(|r| r.contains("Different progress (完結)"))
+    );
+}
+
+#[tokio::test]
+async fn cross_language_cover_matching_finds_translations_and_respects_installments() {
+    let (_p, _s, sources, lib) = setup_library().await;
+    let comic = category_for_slug(lib.clone(), "comic".into()).await.unwrap();
+    let gotouge = author_create(lib.clone(), "吾峠呼世晴".into()).await.unwrap();
+
+    // Cross-language title pair sharing cover & author -> DifferentEditions.
+    let jp = create_local_file(
+        &lib,
+        sources.path(),
+        "kny_jp.cbz",
+        b"kny-jp",
+        "鬼滅の刃",
+        Some(comic.id),
+        vec![gotouge.id],
+        None,
+    )
+    .await;
+    let cn = create_local_file(
+        &lib,
+        sources.path(),
+        "kny_cn.cbz",
+        b"kny-cn",
+        "鬼灭之刃",
+        Some(comic.id),
+        vec![gotouge.id],
+        None,
+    )
+    .await;
+    crate::commands::cover::cover_set(lib.clone(), jp, make_test_cover_jpeg(0, false), None)
+        .await
+        .unwrap();
+    crate::commands::cover::cover_set(lib.clone(), cn, make_test_cover_jpeg(0, true), None)
+        .await
+        .unwrap();
+
+    // Conflicting volumes sharing a cover must still be excluded.
+    let v1 = create_local_file(
+        &lib,
+        sources.path(),
+        "kny_v1.cbz",
+        b"kny-v1",
+        "鬼滅の刃 Vol.1",
+        Some(comic.id),
+        vec![gotouge.id],
+        None,
+    )
+    .await;
+    let v2 = create_local_file(
+        &lib,
+        sources.path(),
+        "kny_v2.cbz",
+        b"kny-v2",
+        "鬼滅の刃 Vol.2",
+        Some(comic.id),
+        vec![gotouge.id],
+        None,
+    )
+    .await;
+    let vol_cover = make_test_cover_jpeg(1, false);
+    crate::commands::cover::cover_set(lib.clone(), v1, vol_cover.clone(), None)
+        .await
+        .unwrap();
+    crate::commands::cover::cover_set(lib.clone(), v2, vol_cover, None)
+        .await
+        .unwrap();
+
+    // Boilerplate cover reused across 4 unrelated titles -> suppressed.
+    let boilerplate = make_test_cover_jpeg(3, false);
+    for (idx, name) in ["Unrelated A", "Unrelated B", "Unrelated C", "Unrelated D"]
+        .into_iter()
+        .enumerate()
+    {
+        let fid = create_local_file(
+            &lib,
+            sources.path(),
+            &format!("bp_{idx}.cbz"),
+            format!("bp-{idx}").as_bytes(),
+            name,
+            Some(comic.id),
+            vec![gotouge.id],
+            None,
+        )
+        .await;
+        crate::commands::cover::cover_set(lib.clone(), fid, boilerplate.clone(), None)
+            .await
+            .unwrap();
+    }
+
+    let scan = file_duplicate_groups(lib.clone(), Some(comic.id))
+        .await
+        .unwrap();
+    assert_eq!(scan.groups.len(), 1, "unexpected groups: {:?}", scan.groups);
+    assert_eq!(scan.groups[0].tier, DuplicateTier::DifferentEditions);
+    assert_eq!(
+        scan.groups[0]
+            .files
+            .iter()
+            .map(|f| f.file.id)
+            .collect::<BTreeSet<_>>(),
+        BTreeSet::from([jp, cn])
+    );
+    assert!(
+        scan.groups[0]
+            .reasons
+            .iter()
+            .any(|r| r == "Matching cover")
+    );
+}
+
+#[tokio::test]
+async fn fuzzy_title_matching_requires_corroboration_and_rejects_digit_differences() {
+    let (_p, _s, sources, lib) = setup_library().await;
+    let comic = category_for_slug(lib.clone(), "comic".into()).await.unwrap();
+    let author = author_create(lib.clone(), "Magica Circle".into()).await.unwrap();
+
+    // Fuzzy pair with same author -> matches.
+    let f1 = create_local_file(
+        &lib,
+        sources.path(),
+        "madoka1.cbz",
+        b"madoka-1",
+        "魔法少女まどか☆マギカ",
+        Some(comic.id),
+        vec![author.id],
+        None,
+    )
+    .await;
+    let f2 = create_local_file(
+        &lib,
+        sources.path(),
+        "madoka2.cbz",
+        b"madoka-2",
+        "魔法少女まどかマギカ",
+        Some(comic.id),
+        vec![author.id],
+        None,
+    )
+    .await;
+
+    // Fuzzy pair WITHOUT author or cover -> excluded.
+    create_local_file(
+        &lib,
+        sources.path(),
+        "uncorr1.cbz",
+        b"uncorr-1",
+        "Steins;Gate Zero",
+        Some(comic.id),
+        vec![],
+        None,
+    )
+    .await;
+    create_local_file(
+        &lib,
+        sources.path(),
+        "uncorr2.cbz",
+        b"uncorr-2",
+        "Steins Gate Zero",
+        Some(comic.id),
+        vec![],
+        None,
+    )
+    .await;
+
+    // Digit differences must be rejected even with same author.
+    create_local_file(
+        &lib,
+        sources.path(),
+        "c2023.cbz",
+        b"c2023",
+        "Comiket 2023 Anthology",
+        Some(comic.id),
+        vec![author.id],
+        None,
+    )
+    .await;
+    create_local_file(
+        &lib,
+        sources.path(),
+        "c2024.cbz",
+        b"c2024",
+        "Comiket 2024 Anthology",
+        Some(comic.id),
+        vec![author.id],
+        None,
+    )
+    .await;
+
+    // Fuzzy comic pair with same author but different covers -> excluded.
+    let dc1 = create_local_file(
+        &lib,
+        sources.path(),
+        "dc1.cbz",
+        b"dc-1",
+        "あずまんが大王★特装",
+        Some(comic.id),
+        vec![author.id],
+        None,
+    )
+    .await;
+    let dc2 = create_local_file(
+        &lib,
+        sources.path(),
+        "dc2.cbz",
+        b"dc-2",
+        "あずまんが大王特装",
+        Some(comic.id),
+        vec![author.id],
+        None,
+    )
+    .await;
+    crate::commands::cover::cover_set(lib.clone(), dc1, make_test_cover_jpeg(0, false), None)
+        .await
+        .unwrap();
+    crate::commands::cover::cover_set(lib.clone(), dc2, make_test_cover_jpeg(2, false), None)
+        .await
+        .unwrap();
+
+    let scan = file_duplicate_groups(lib.clone(), Some(comic.id))
+        .await
+        .unwrap();
+    assert_eq!(scan.groups.len(), 1, "unexpected groups: {:?}", scan.groups);
+    assert_eq!(
+        scan.groups[0]
+            .files
+            .iter()
+            .map(|f| f.file.id)
+            .collect::<BTreeSet<_>>(),
+        BTreeSet::from([f1, f2])
+    );
+    assert!(scan.groups[0].reasons.iter().any(|r| r == "Similar title"));
+}
+
+#[tokio::test]
+async fn novel_text_containment_detects_shorter_inside_longer_and_caches_fingerprints() {
+    let (_p, _s, sources, lib) = setup_library().await;
+    let novel = category_for_slug(lib.clone(), "novel".into()).await.unwrap();
+    let writer = author_create(lib.clone(), "Writer San".into()).await.unwrap();
+
+    let mut ch_short = String::from("书名：星辰传说\n作者：Writer San\n================\n\n");
+    let mut ch_long = String::new();
+    for ch in 1..=140 {
+        let line = format!(
+            "第{ch}章 天元大陆风云起少年踏剑破苍穹万古星辰照山河九天玄雷震四方\n"
+        );
+        ch_short.push_str(&line);
+        ch_long.push_str(&line);
+    }
+    for ch in 141..=450 {
+        ch_long.push_str(&format!(
+            "第{ch}章 续章星海无垠仙路漫漫风云再起大道争锋剑意纵横万里云霄之上\n"
+        ));
+    }
+    let mut unrelated = String::new();
+    for ch in 1..=200 {
+        unrelated.push_str(&format!(
+            "第{ch}章 银河舰队跃迁引擎轰鸣机甲战士穿梭陨石带守望遥远蓝星故土\n"
+        ));
+    }
+
+    let n_short = create_local_file(
+        &lib,
+        sources.path(),
+        "short_novel.txt",
+        ch_short.as_bytes(),
+        "星辰传说 1-140章",
+        Some(novel.id),
+        vec![writer.id],
+        None,
+    )
+    .await;
+    let n_long = create_local_file(
+        &lib,
+        sources.path(),
+        "long_novel.txt",
+        ch_long.as_bytes(),
+        "星海全本珍藏",
+        Some(novel.id),
+        vec![writer.id],
+        None,
+    )
+    .await;
+    let n_unrel = create_local_file(
+        &lib,
+        sources.path(),
+        "other_novel.txt",
+        unrelated.as_bytes(),
+        "完全无关的星际战舰",
+        Some(novel.id),
+        vec![writer.id],
+        None,
+    )
+    .await;
+
+    let scan = file_duplicate_groups(lib.clone(), Some(novel.id))
+        .await
+        .unwrap();
+    assert_eq!(scan.groups.len(), 1, "unexpected groups: {:?}", scan.groups);
+    assert_eq!(scan.groups[0].tier, DuplicateTier::DifferentEditions);
+    assert_eq!(
+        scan.groups[0]
+            .files
+            .iter()
+            .map(|f| f.file.id)
+            .collect::<BTreeSet<_>>(),
+        BTreeSet::from([n_short, n_long])
+    );
+    assert!(
+        scan.groups[0]
+            .reasons
+            .iter()
+            .any(|r| r.contains("Novel text overlap")),
+        "reasons: {:?}",
+        scan.groups[0].reasons
+    );
+    assert!(!scan.groups[0].files.iter().any(|f| f.file.id == n_unrel));
+
+    let cached_cnt: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM file_fingerprints WHERE text_norm_len IS NOT NULL AND text_shingles IS NOT NULL",
+    )
+    .fetch_one(&lib.pool)
+    .await
+    .unwrap();
+    assert_eq!(cached_cnt, 3);
+}
+
+#[tokio::test]
+async fn local_plaintext_sha256_cache_reuses_and_invalidates_on_change() {
+    let (_p, _s, sources, lib) = setup_library().await;
+    let comic = category_for_slug(lib.clone(), "comic".into()).await.unwrap();
+
+    let payload = b"IDENTICAL-PLAINTEXT-BYTES-V1";
+    let f1 = create_local_file(
+        &lib,
+        sources.path(),
+        "sha1.cbz",
+        payload,
+        "First Alpha",
+        Some(comic.id),
+        vec![],
+        None,
+    )
+    .await;
+    let f2 = create_local_file(
+        &lib,
+        sources.path(),
+        "sha2.cbz",
+        payload,
+        "Second Beta",
+        Some(comic.id),
+        vec![],
+        None,
+    )
+    .await;
+
+    let scan1 = file_duplicate_groups(lib.clone(), Some(comic.id))
+        .await
+        .unwrap();
+    assert_eq!(scan1.groups.len(), 1);
+    assert_eq!(scan1.groups[0].tier, DuplicateTier::IdenticalFiles);
+
+    let cached_rows: Vec<(i64, String)> = sqlx::query_as(
+        "SELECT file_id, plaintext_sha256 FROM file_fingerprints WHERE file_id IN (?, ?) AND plaintext_sha256 IS NOT NULL ORDER BY file_id",
+    )
+    .bind(f1)
+    .bind(f2)
+    .fetch_all(&lib.pool)
+    .await
+    .unwrap();
+    assert_eq!(cached_rows.len(), 2);
+    assert_eq!(cached_rows[0].1, cached_rows[1].1);
+
+    // Overwrite file 1 on disk with different bytes and bump mtime forward cleanly so
+    // the next scan invalidates the old cached digest.
+    let rel_path: String = sqlx::query_scalar("SELECT path FROM files WHERE id = ?")
+        .bind(f1)
+        .fetch_one(&lib.pool)
+        .await
+        .unwrap();
+    let roots = crate::commands::settings::load_path_roots(&lib.pool)
+        .await
+        .unwrap();
+    let abs_f1 = crate::path_resolve::to_absolute("local", &rel_path, &roots.storage_path, &roots.app_root);
+    let new_payload = b"DIFFERENT-PLAINTEXT-BYTES-V2";
+    assert_eq!(new_payload.len(), payload.len());
+    std::fs::write(&abs_f1, new_payload).unwrap();
+    let f_handle = std::fs::File::options().write(true).open(&abs_f1).unwrap();
+    f_handle
+        .set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(10))
+        .unwrap();
+
+    let scan2 = file_duplicate_groups(lib.clone(), Some(comic.id))
+        .await
+        .unwrap();
+    assert!(scan2.groups.is_empty(), "modified file must not stay IdenticalFiles: {:?}", scan2.groups);
+
+    let updated_sha: String = sqlx::query_scalar(
+        "SELECT plaintext_sha256 FROM file_fingerprints WHERE file_id = ?",
+    )
+    .bind(f1)
+    .fetch_one(&lib.pool)
+    .await
+    .unwrap();
+    assert_ne!(updated_sha, cached_rows[0].1);
+}
+
+#[tokio::test]
+async fn secondary_filename_bare_numbers_exclude_same_stem_volumes() {
+    let (_p, _s, sources, lib) = setup_library().await;
+    let comic = category_for_slug(lib.clone(), "comic".into()).await.unwrap();
+    let artist = author_create(lib.clone(), "Same Artist".into()).await.unwrap();
+
+    create_local_file(
+        &lib,
+        sources.path(),
+        "Series 01.cbz",
+        b"series-01-bytes",
+        "Series",
+        Some(comic.id),
+        vec![artist.id],
+        None,
+    )
+    .await;
+    create_local_file(
+        &lib,
+        sources.path(),
+        "Series 02.cbz",
+        b"series-02-bytes",
+        "Series",
+        Some(comic.id),
+        vec![artist.id],
+        None,
+    )
+    .await;
+
+    let scan = file_duplicate_groups(lib.clone(), Some(comic.id))
+        .await
+        .unwrap();
+    assert!(
+        scan.groups.is_empty(),
+        "conflicting bare numbers on same-stem filenames must exclude: {:?}",
+        scan.groups
+    );
+}
+
+#[tokio::test]
+async fn omnibus_coverage_is_off_by_default_and_anchored_star_when_enabled() {
+    let (_p, _s, sources, lib) = setup_library().await;
+    let comic = category_for_slug(lib.clone(), "comic".into()).await.unwrap();
+    let artist = author_create(lib.clone(), "Gamma Artist".into()).await.unwrap();
+
+    let ch1 = create_local_file(
+        &lib,
+        sources.path(),
+        "gamma1.cbz",
+        b"gamma-1",
+        "Gamma 第01話",
+        Some(comic.id),
+        vec![artist.id],
+        None,
+    )
+    .await;
+    let ch2 = create_local_file(
+        &lib,
+        sources.path(),
+        "gamma2.cbz",
+        b"gamma-2",
+        "Gamma 第02話",
+        Some(comic.id),
+        vec![artist.id],
+        None,
+    )
+    .await;
+    let omni = create_local_file(
+        &lib,
+        sources.path(),
+        "gamma_omni.cbz",
+        b"gamma-omni",
+        "Gamma 総集編",
+        Some(comic.id),
+        vec![artist.id],
+        None,
+    )
+    .await;
+
+    let scan_default = file_duplicate_groups_with_options(
+        lib.clone(),
+        DuplicateScanOptions {
+            category_id: Some(comic.id),
+            include_omnibus: false,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(scan_default.groups.is_empty());
+
+    let scan_omni = file_duplicate_groups_with_options(
+        lib.clone(),
+        DuplicateScanOptions {
+            category_id: Some(comic.id),
+            include_omnibus: true,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(scan_omni.groups.len(), 1);
+    assert_eq!(scan_omni.groups[0].tier, DuplicateTier::DifferentEditions);
+    assert_eq!(scan_omni.groups[0].anchor_file_id, Some(omni));
+    assert_eq!(
+        scan_omni.groups[0]
+            .files
+            .iter()
+            .map(|f| f.file.id)
+            .collect::<BTreeSet<_>>(),
+        BTreeSet::from([omni, ch1, ch2])
+    );
+}
