@@ -250,25 +250,35 @@ impl Controller {
         });
     }
 
+    /// Applies a user edit of the view, then tells the caller. The
+    /// callback is read first: the edit may unmount the list.
+    fn edit_view(self, apply: impl FnOnce()) {
+        let edited = self.prop(|p| p.on_view_edited.clone());
+        apply();
+        if let Some(edited) = edited {
+            edited();
+        }
+    }
+
     pub fn set_sort_by(self, key: SortKey) {
-        match self.prop(|p| p.on_sort_change.clone()) {
+        self.edit_view(|| match self.prop(|p| p.on_sort_change.clone()) {
             Some(change) => change(key, untracked(|| self.sort_desc())),
             None => self.internal_sort_by.set(key),
-        }
+        });
     }
 
     pub fn set_sort_desc(self, desc: bool) {
-        match self.prop(|p| p.on_sort_change.clone()) {
+        self.edit_view(|| match self.prop(|p| p.on_sort_change.clone()) {
             Some(change) => change(untracked(|| self.sort_by()), desc),
             None => self.internal_sort_desc.set(desc),
-        }
+        });
     }
 
     pub fn set_conditions(self, next: Vec<Condition>) {
-        match self.prop(|p| p.on_conditions_change.clone()) {
+        self.edit_view(|| match self.prop(|p| p.on_conditions_change.clone()) {
             Some(change) => change(next),
             None => self.internal_conditions.set(next),
-        }
+        });
     }
 
     pub fn remove_condition(self, id: &str) {
@@ -278,9 +288,11 @@ impl Controller {
     }
 
     pub fn set_view_mode(self, mode: ViewMode) {
-        if let Some(change) = self.prop(|p| p.on_view_mode_change.clone()) {
-            change(mode);
-        }
+        self.edit_view(|| {
+            if let Some(change) = self.prop(|p| p.on_view_mode_change.clone()) {
+                change(mode);
+            }
+        });
     }
 
     pub fn enter_selection_mode(self) {

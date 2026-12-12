@@ -29,7 +29,7 @@ use crate::{
             fetch_lucky_files, file_store, use_view,
         },
         filters::{Condition, conditions_key},
-        view_config::resolve_view_config,
+        view_config::{CategoryViewConfig, ViewSort, resolve_view_config, serialize_view_config},
     },
     runtime::{Backend, backend},
     store::{AppState, app},
@@ -78,6 +78,9 @@ struct Home {
     storage_accessible: Signal<bool>,
     remote_enabled: Signal<bool>,
     view_mode: Signal<ViewMode>,
+    /// The category whose remembered view the sort, conditions and view
+    /// mode hold; `None` while a category's view is being seeded.
+    seeded: Signal<Option<i64>>,
     /// `None` until the grouped view's first fetch answers.
     collections: Signal<Option<Vec<Collection>>>,
     expanded: Signal<Option<Collection>>,
@@ -103,6 +106,7 @@ impl Home {
             storage_accessible: signal(true),
             remote_enabled: signal(false),
             view_mode: signal(ViewMode::Flat),
+            seeded: signal(None),
             collections: signal(None),
             expanded: signal(None),
             lucky: Lucky::new(),
@@ -116,6 +120,32 @@ impl Home {
         self.owner.run(|| {
             spawn(future);
         });
+    }
+
+    /// Remembers the sort, conditions and view mode as the selected
+    /// category's view a turn later, once the list has reacted to the
+    /// edit (a new view mode clears the conditions). Nothing is remembered
+    /// while the category's own view is still being seeded.
+    fn view_edited(self) {
+        self.spawn(async move { self.remember_view() });
+    }
+
+    fn remember_view(self) {
+        let Some(id) = self.app.selected_category_id.get_untracked() else {
+            return;
+        };
+        if self.seeded.get_untracked() != Some(id) {
+            return;
+        }
+        let config = CategoryViewConfig {
+            view_mode: Some(self.view_mode.get_untracked()),
+            sort: Some(ViewSort {
+                by: self.sort_by.get_untracked(),
+                desc: self.sort_desc.get_untracked(),
+            }),
+            conditions: Some(self.conditions.get_untracked()),
+        };
+        self.app.remember_view(id, serialize_view_config(&config));
     }
 
     /// The view cache key: category, committed query, sort and filters.
@@ -375,7 +405,8 @@ pub fn page() -> AnyElement {
                                     }),
                                     conditions: reader(move || home.conditions.get()),
                                     on_conditions_change: Rc::new(move |next| {
-                                        home.conditions.set(next)
+                                        home.conditions.set(next);
+                                        home.view_edited();
                                     }),
                                     tags: reader(move || home.actions.tags.get()),
                                     authors: reader(move || home.actions.authors.get()),
@@ -595,6 +626,7 @@ fn list_props(home: Home, handle: ViewHandle) -> FileListProps {
         show_condition_chips: reader(|| false),
         view_mode: reader(move || home.view_mode.get()),
         on_view_mode_change: callback(move |mode| home.view_mode.set(mode)),
+        on_view_edited: Some(Rc::new(move || home.view_edited())),
         // Every schema's categories support the grouped views; an unknown
         // schema just finds no collections.
         view_mode_available: reader(|| true),
@@ -635,41 +667,34 @@ fn overlays(home: Home) -> View {
         }))
 }
 
-/// Re-seeds sort, conditions and view mode from the selected category's
-/// `view_config` when the category or that config changes (`seedKey`);
-/// within a category, the user's changes stay.
+/// Seeds sort, conditions and view mode from the selected category's
+/// remembered view when the category changes; within a category, the
+/// user's changes stay (and are remembered).
 ///
 /// The seed lands a turn later, after the list has reacted to the same
 /// change (a new filter key clears its conditions), as v0.10.0's parent
 /// effect ran after the list's layout effect.
 fn follow_view_config(home: Home) {
     let app = home.app;
-    let last_seed = stored(None::<String>);
+    let last_seed = stored(None::<Option<i64>>);
     effect(move || {
         if app.categories.with(Vec::is_empty) {
             return;
         }
-        let current = app.selected_category();
-        let seed_key = format!(
-            "{}::{}",
-            current
-                .as_ref()
-                .map_or_else(|| "none".to_owned(), |c| c.id.to_string()),
-            current
-                .as_ref()
-                .and_then(|c| c.view_config.clone())
-                .unwrap_or_default()
-        );
-        if last_seed.replace(Some(seed_key.clone())).as_deref() == Some(seed_key.as_str()) {
+        let id = app.selected_category_id.get();
+        if last_seed.replace(Some(id)) == Some(id) {
             return;
         }
-        let resolved = resolve_view_config(current.as_ref());
+        home.seeded.set(None);
         home.spawn(async move {
+            let current = untracked(|| app.selected_category());
+            let resolved = resolve_view_config(current.as_ref());
             batch(|| {
                 home.sort_by.set(resolved.sort_by);
                 home.sort_desc.set(resolved.sort_desc);
                 home.conditions.set(resolved.conditions);
                 home.view_mode.set(resolved.view_mode);
+                home.seeded.set(current.map(|c| c.id));
             });
         });
     });

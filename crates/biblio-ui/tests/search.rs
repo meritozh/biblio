@@ -243,6 +243,10 @@ fn a_saved_filter_outlives_a_restart_on_the_same_profile() -> Result<(), String>
     app.press("role:button[Apply]")?;
     wait_listed(&mut app, &["Foundation"])?;
     app.wait_for("label:Remove Favorites only")?;
+    // The category remembers its view: clear the filter so the next
+    // session opens unfiltered.
+    app.press("label:Remove Favorites only")?;
+    wait_listed(&mut app, &["Dune", "Foundation", "Emma"])?;
 
     // Deleting it empties the list of presets, and it stays deleted.
     app.press("text:Filter")?;

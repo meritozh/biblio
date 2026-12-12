@@ -193,6 +193,68 @@ fn lists_the_selected_categorys_files_with_their_count() -> Result<(), String> {
 }
 
 #[test]
+fn each_category_remembers_its_last_view() -> Result<(), String> {
+    let (mut app, profile) = opened(listed())?;
+    let comic_descending = |screen: &nsh_testing::Screen| {
+        let texts = screen.texts();
+        let at = |n: &str| texts.iter().position(|t| *t == n);
+        matches!((at("Charlie"), at("Alpha")), (Some(c), Some(a)) if c < a)
+    };
+    app.press("label:Sort ascending")?;
+    app.wait_until(
+        "descending order",
+        Duration::from_secs(10),
+        comic_descending,
+    )?;
+
+    // Another category keeps its own view; coming back restores this one.
+    app.press("text:Novel")?;
+    app.wait_for_within("label:Open Tolstoy (2 items)", Duration::from_secs(10))?;
+    app.press("text:Comic")?;
+    app.wait_for_within("label:View Alpha", Duration::from_secs(10))?;
+    app.wait_until(
+        "descending again",
+        Duration::from_secs(10),
+        comic_descending,
+    )?;
+    drop(app);
+
+    // The library remembers it: a new session opens it the same way.
+    let stored = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let lib = Library::open(profile.profile.path().to_owned(), |_, _| {})
+                .await
+                .unwrap();
+            let comic = category_for_slug(lib.clone(), "comic".into())
+                .await
+                .unwrap();
+            let novel = category_for_slug(lib, "novel".into()).await.unwrap();
+            (comic.view_config, novel.view_config)
+        });
+    assert_eq!(
+        stored.0.as_deref(),
+        Some(r#"{"sort":{"by":"name","desc":true}}"#)
+    );
+    // Visiting a category leaves its own view as it was.
+    let novel = stored.1.unwrap();
+    assert!(novel.contains(r#""view_mode":"author""#), "{novel}");
+    assert!(novel.contains(r#""field":"favorite""#), "{novel}");
+    let mut app = start(profile.profile.path());
+    app.wait_for_within("text:Comic", Duration::from_secs(30))?;
+    app.press("text:Comic")?;
+    app.wait_for_within("label:View Alpha", Duration::from_secs(30))?;
+    app.wait_until(
+        "descending after restart",
+        Duration::from_secs(10),
+        comic_descending,
+    )?;
+    Ok(())
+}
+
+#[test]
 fn a_search_narrows_the_list_and_clearing_it_restores_it() -> Result<(), String> {
     let (mut app, _profile) = opened(listed())?;
     app.type_text("label:Search files and filters", "Bravo")?;
@@ -372,6 +434,7 @@ fn files_picked_with_add_import_into_the_selected_category() -> Result<(), Strin
 
     let mut app = start(profile.profile.path());
     app.wait_for_within("text:— 0 volumes", Duration::from_secs(30))?;
+    app.wait_for("text:Novel")?;
     app.press("text:Novel")?;
     app.on_pick_paths(vec![source])?;
     app.press("label:Add to library")?;
