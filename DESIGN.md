@@ -168,11 +168,12 @@ Every top-level surface shares a unified **`52px`** (`ui::TITLE_BAR_HEIGHT`) top
 
 ## 6. Anti-Drift Guardrails & PR Checklist
 
-1. **Compose `crates/biblio-ui/src/ui/*`**: Reuse `btn`, `field_style`, `segmented`, `select_field`, `select_chip`, `badge`, `card`, `modal`, `page_header`, `mono_label`, and `serif_text` instead of building one-off button or card styles inside feature modules.
-2. **Preserve Window Drag Safety**: `nsh_base::ButtonElement` does not expose `.window_drag(...)`. When placing interactive buttons inside `.window_drag(true)` bars (such as the Reader toolbar or Library command bar), wrap them in `view().window_drag(false)`.
-3. **Respect Protected Test & Accessibility Selectors**: Keep these exact accessible labels/test IDs intact unless updating [crates/biblio-ui/tests/](crates/biblio-ui/tests/) together:
+1. **Compose `crates/biblio-ui/src/ui/*`**: Reuse `btn`, `field_style`, `segmented`, `select_field` / `select_field_sm`, `select_chip`, `badge`, `card`, `modal`, `page_header`, `mono_label`, and `serif_text` instead of building one-off button or card styles inside feature modules.
+2. **One Height per Row**: Controls that share a row (or a stacked card of rows) share a height. `36px` rows use `BtnSize::Default`, `field_style` and `select_field`; `32px` rows use `BtnSize::Sm`, `field_style(...).h_8()`, `select_field_sm`, `select_chip` and `size_8` icon buttons. Dialog footers (`modal_footer`) use `BtnSize::Default`; popover footers use `BtnSize::Sm`. Draw an absolutely positioned icon over an input *after* the input, with `PointerEvents::None`: earlier children paint beneath the input's card background.
+3. **Preserve Window Drag Safety**: `nsh_base::ButtonElement` does not expose `.window_drag(...)`. When placing interactive buttons inside `.window_drag(true)` bars (such as the Reader toolbar or Library command bar), wrap them in `view().window_drag(false)`.
+4. **Respect Protected Test & Accessibility Selectors**: Keep these exact accessible labels/test IDs intact unless updating [crates/biblio-ui/tests/](crates/biblio-ui/tests/) together:
    - Library command bar: `accessibility_label("Toggle privacy mode")`, button text `"Privacy: On"` / `"Privacy: Off"` (never `"Privacy Mode"`, which collides with Settings modal waits), literal `"Library"` heading, `"— {N} volume"` / `"— {N} volumes"`, `role:button[Select]`, `role:button[Lucky]`, `label:Add to library`.
    - Grid placeholders: `.test_id("file-card-placeholder")` and `.test_id("collection-card-placeholder")`.
    - Navigation & Modals: `label:Settings`, `label:Close`.
    - Reader: `.test_id("reader-toolbar")`, `accessibility_label("Back to library")`, `"Contents"`, `"Find in book"`, `"Reading settings"`.
-4. **Pre-Commit Verification**: Verify new UI changes visually in both **Light (`Day Mode`)** and **Dark (`Obsidian Archive`)** themes, ensure zero compiler warnings in `biblio-ui`, and confirm `cargo test --offline -p biblio-ui --lib` plus relevant integration tests pass.
+5. **Pre-Commit Verification**: Verify new UI changes visually in both **Light (`Day Mode`)** and **Dark (`Obsidian Archive`)** themes, ensure zero compiler warnings in `biblio-ui`, and confirm `cargo test --offline -p biblio-ui --lib` plus relevant integration tests pass.
