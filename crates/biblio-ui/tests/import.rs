@@ -389,7 +389,7 @@ fn unsupported_files_are_skipped_with_an_alert() -> Result<(), String> {
     assert_eq!(
         alerts.lock().unwrap().as_slice(),
         [
-            "Skipped 1 unsupported file. Only .txt and comic archives (.cbz / .zip / .cbr / .rar) are supported."
+            "Skipped 1 unsupported file. Only .txt / .cbz / .zip / .cbr / .rar / .cb7 / .cbt / .tar / .7z files and folders are supported."
         ]
     );
     assert!(app.shows("- 1 file"));

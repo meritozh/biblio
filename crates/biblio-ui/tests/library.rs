@@ -236,7 +236,7 @@ fn each_category_remembers_its_last_view() -> Result<(), String> {
         });
     assert_eq!(
         stored.0.as_deref(),
-        Some(r#"{"sort":{"by":"name","desc":true}}"#)
+        Some(r#"{"view_mode":"flat","sort":{"by":"name","desc":true},"conditions":[]}"#)
     );
     // Visiting a category leaves its own view as it was.
     let novel = stored.1.unwrap();

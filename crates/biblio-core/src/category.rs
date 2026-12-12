@@ -35,6 +35,8 @@ pub struct Spec {
     pub steps: &'static [Step],
     /// Which built-in reader opens its archives.
     pub reader: Reader,
+    /// The view it opens in until the user picks another.
+    pub view: View,
     pub(crate) pipeline: fn() -> PipelineBuilder,
 }
 
@@ -98,6 +100,23 @@ pub enum Reader {
     Manga,
 }
 
+/// A file list view, in the strings `categories.view_config` stores.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct View {
+    /// `name`, `created`, `updated` or `field:<key>`.
+    pub sort_by: &'static str,
+    pub sort_desc: bool,
+    /// `flat`, `author` or `name_prefix`.
+    pub mode: &'static str,
+}
+
+/// All files by name, A to Z.
+pub const BY_NAME: View = View {
+    sort_by: "name",
+    sort_desc: false,
+    mode: "flat",
+};
+
 /// An LLM prompt slot or another review step of a category.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Step {
@@ -106,6 +125,8 @@ pub struct Step {
     pub label: &'static str,
     /// Whether the step takes an LLM prompt.
     pub prompt: bool,
+    /// What runs with its prompt, for the Prompts page.
+    pub help: &'static str,
 }
 
 /// A field of a category's files.
@@ -191,27 +212,57 @@ pub mod field {
 pub mod step {
     use super::Step;
 
-    const fn prompt(key: &'static str, label: &'static str) -> Step {
+    const fn prompt(key: &'static str, label: &'static str, help: &'static str) -> Step {
         Step {
             key,
             label,
             prompt: true,
+            help,
         }
     }
 
-    /// Display name, authors and progress from the file name.
-    pub const FILENAME: Step = prompt("filename", "Filename extraction");
+    /// Display name, authors and progress from a file's name.
+    pub const FILENAME: Step = prompt(
+        "filename",
+        "Filename extraction",
+        "Filename extraction has no runtime context — this prompt is used verbatim.",
+    );
+    /// [`FILENAME`] for comic archives.
+    pub const ARCHIVE_FILENAME: Step = prompt(
+        "filename",
+        "Filename extraction",
+        "Used for comic archive filenames (.zip / .cbz / .rar / .cbr). No runtime context appended.",
+    );
+    /// [`FILENAME`] for game archives and folders: the title for the VNDB search.
+    pub const GAME_FILENAME: Step = prompt(
+        "filename",
+        "Filename extraction",
+        "Used for game archive and folder names; the title seeds the VNDB search. No runtime context appended.",
+    );
     /// Tags from samples of a novel's text.
-    pub const CONTENT: Step = prompt("content", "Content analysis");
+    pub const CONTENT: Step = prompt(
+        "content",
+        "Content analysis",
+        "The tags of your library are automatically appended at runtime.",
+    );
     /// Ranks an archive's images as cover candidates.
-    pub const COVER_PICK: Step = prompt("cover_pick", "Cover detection");
+    pub const COVER_PICK: Step = prompt(
+        "cover_pick",
+        "Cover detection",
+        "Used to rank candidate cover filenames inside a comic archive. No runtime context appended.",
+    );
     /// The work's title from an image folder's name.
-    pub const FILENAME_FOLDER: Step = prompt("filename_folder", "Folder filename extraction");
+    pub const FILENAME_FOLDER: Step = prompt(
+        "filename_folder",
+        "Folder filename extraction",
+        "Used for comic folder names. Author is taken from the parent folder separately, so this prompt does not extract authors. No runtime context appended.",
+    );
     /// The import review's VNDB match panel (no prompt).
     pub const VNDB: Step = Step {
         key: "vndb",
         label: "VNDB metadata lookup",
         prompt: false,
+        help: "",
     };
 }
 
@@ -231,6 +282,7 @@ pub const NOVEL: Spec = Spec {
     ],
     steps: &[step::FILENAME, step::CONTENT],
     reader: Reader::External,
+    view: BY_NAME,
     pipeline: nodes::novel_pipeline,
 };
 
@@ -247,8 +299,13 @@ pub const COMIC: Spec = Spec {
         field::AUTHORS,
         field::COVER,
     ],
-    steps: &[step::FILENAME, step::COVER_PICK, step::FILENAME_FOLDER],
+    steps: &[
+        step::ARCHIVE_FILENAME,
+        step::COVER_PICK,
+        step::FILENAME_FOLDER,
+    ],
     reader: Reader::Manga,
+    view: BY_NAME,
     pipeline: nodes::comic_pipeline,
 };
 
@@ -265,8 +322,9 @@ pub const GALGAME: Spec = Spec {
         field::AUTHORS,
         field::COVER,
     ],
-    steps: &[step::FILENAME, step::VNDB],
+    steps: &[step::GAME_FILENAME, step::VNDB],
     reader: Reader::External,
+    view: BY_NAME,
     pipeline: nodes::galgame_pipeline,
 };
 

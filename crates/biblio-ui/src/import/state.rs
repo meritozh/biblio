@@ -419,9 +419,14 @@ pub fn filter_importable(
 
 /// The alert for unsupported files, v0.10.0's text.
 pub fn skipped_alert(skipped: usize) -> String {
+    let supported: Vec<String> = crate::model::category_schema::importable_extensions()
+        .into_iter()
+        .map(|e| format!(".{e}"))
+        .collect();
     format!(
-        "Skipped {skipped} unsupported file{}. Only .txt and comic archives (.cbz / .zip / .cbr / .rar) are supported.",
-        plural(skipped)
+        "Skipped {skipped} unsupported file{}. Only {} files and folders are supported.",
+        plural(skipped),
+        supported.join(" / ")
     )
 }
 
@@ -639,7 +644,7 @@ mod tests {
         assert_eq!(skipped, 1);
         assert_eq!(
             skipped_alert(1),
-            "Skipped 1 unsupported file. Only .txt and comic archives (.cbz / .zip / .cbr / .rar) are supported."
+            "Skipped 1 unsupported file. Only .txt / .cbz / .zip / .cbr / .rar / .cb7 / .cbt / .tar / .7z files and folders are supported."
         );
         assert!(skipped_alert(2).starts_with("Skipped 2 unsupported files. "));
     }

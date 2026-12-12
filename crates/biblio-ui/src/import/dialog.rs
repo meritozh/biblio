@@ -14,7 +14,7 @@ use super::{
 };
 use crate::components::{MetadataFormProps, metadata_form, suggested_tag_chip};
 use crate::model::category_schema::{
-    CategorySchema, default_schema, schema_by_slug, schema_for_category_id, schema_for_path,
+    CategorySchema, default_schema, folder_schema, schema_for_category_id, schema_for_path,
     schema_has_step,
 };
 use crate::ui::{self, BadgeVariant, BtnSize, Icon, Variant};
@@ -34,7 +34,7 @@ impl ImportController {
                 .with(|c| schema_for_category_id(Some(id), c)),
             None => schema_for_path(Some(&item.path)).unwrap_or_else(|| {
                 if item.source_is_directory() {
-                    schema_by_slug(Some("comic"))
+                    folder_schema()
                 } else {
                     default_schema()
                 }

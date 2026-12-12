@@ -72,28 +72,32 @@ pub fn parse_view_config(raw: Option<&str>) -> CategoryViewConfig {
     }
 }
 
-/// `serializeViewConfig`: the minimal blob, or `None` when everything is
-/// at its default so the column stays NULL.
-pub fn serialize_view_config(config: &CategoryViewConfig) -> Option<String> {
-    let trimmed = CategoryViewConfig {
-        view_mode: config.view_mode.filter(|m| *m != ViewMode::Flat),
-        sort: config
-            .sort
-            .clone()
-            .filter(|s| s.by != SortKey::Name || s.desc),
-        conditions: config.conditions.clone().filter(|c| !c.is_empty()),
-    };
-    if trimmed == CategoryViewConfig::default() {
-        return None;
-    }
-    serde_json::to_string(&trimmed).ok()
+/// The blob that remembers `config`, every field written out so a later
+/// change of the category's code-defined view leaves it as it is.
+pub fn remembered_view_config(config: &CategoryViewConfig) -> String {
+    serde_json::to_string(config).unwrap_or_default()
 }
 
-/// `resolveViewConfig`: the category's overrides over the defaults; `None`
-/// gives the defaults.
+/// The code-defined view of a category (`Spec::view`); the hard-coded
+/// defaults for a part it gets wrong.
+fn spec_view(category: Option<&Category>) -> ResolvedViewConfig {
+    let defaults = ResolvedViewConfig::default();
+    let Some(spec) = category.map(|c| biblio_core::category::for_slug(&c.schema_slug)) else {
+        return defaults;
+    };
+    ResolvedViewConfig {
+        view_mode: ViewMode::deserialize(Value::from(spec.view.mode)).unwrap_or(defaults.view_mode),
+        sort_by: SortKey::parse(spec.view.sort_by).unwrap_or(defaults.sort_by),
+        sort_desc: spec.view.sort_desc,
+        conditions: defaults.conditions,
+    }
+}
+
+/// `resolveViewConfig`: the category's remembered view over its
+/// code-defined one; `None` gives the defaults.
 pub fn resolve_view_config(category: Option<&Category>) -> ResolvedViewConfig {
     let overrides = parse_view_config(category.and_then(|c| c.view_config.as_deref()));
-    let defaults = ResolvedViewConfig::default();
+    let defaults = spec_view(category);
     ResolvedViewConfig {
         view_mode: overrides.view_mode.unwrap_or(defaults.view_mode),
         sort_by: overrides
@@ -187,8 +191,7 @@ mod tests {
     }
 
     #[test]
-    fn serializes_only_non_default_fields() {
-        assert_eq!(serialize_view_config(&CategoryViewConfig::default()), None);
+    fn remembers_every_field_and_reads_it_back() {
         let all_default = CategoryViewConfig {
             view_mode: Some(ViewMode::Flat),
             sort: Some(ViewSort {
@@ -197,7 +200,10 @@ mod tests {
             }),
             conditions: Some(vec![]),
         };
-        assert_eq!(serialize_view_config(&all_default), None);
+        assert_eq!(
+            remembered_view_config(&all_default),
+            r#"{"view_mode":"flat","sort":{"by":"name","desc":false},"conditions":[]}"#
+        );
 
         let config = CategoryViewConfig {
             view_mode: Some(ViewMode::NamePrefix),
@@ -207,12 +213,21 @@ mod tests {
             }),
             conditions: Some(vec![Condition::bare("c1", Field::LocalCache, Op::Empty)]),
         };
-        let json = serialize_view_config(&config).unwrap();
+        let json = remembered_view_config(&config);
         assert_eq!(
             json,
             r#"{"view_mode":"name_prefix","sort":{"by":"updated","desc":false},"conditions":[{"id":"c1","field":"local_cache","op":"empty"}]}"#
         );
         let back = parse_view_config(Some(&json));
         assert_eq!(back.conditions.unwrap()[0].id, "c1");
+    }
+
+    #[test]
+    fn falls_back_to_the_categorys_code_defined_view() {
+        let r = resolve_view_config(Some(&category(None)));
+        assert_eq!(r, ResolvedViewConfig::default());
+        let r = resolve_view_config(Some(&category(Some(r#"{"view_mode":"author"}"#))));
+        assert_eq!(r.view_mode, ViewMode::Author);
+        assert_eq!(r.sort_by, SortKey::Name);
     }
 }

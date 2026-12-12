@@ -164,6 +164,27 @@ pub fn schema_for_path(path: Option<&str>) -> Option<CategorySchema> {
         .map(|c| to_category_schema(c))
 }
 
+/// The category a picked or dropped folder imports into on its own: the
+/// first that imports folders.
+pub fn folder_schema() -> CategorySchema {
+    let spec = category::ALL
+        .iter()
+        .find(|c| c.folders != category::Folders::Walk)
+        .unwrap_or(&category::ALL[0]);
+    to_category_schema(spec)
+}
+
+/// Every extension some category routes to, in category order, each once.
+pub fn importable_extensions() -> Vec<&'static str> {
+    let mut out: Vec<&'static str> = Vec::new();
+    for ext in category::ALL.iter().flat_map(|c| c.extensions.iter()) {
+        if !out.contains(ext) {
+            out.push(ext);
+        }
+    }
+    out
+}
+
 /// `isImportable`: whether any category accepts the path's extension.
 pub fn is_importable(path: Option<&str>) -> bool {
     schema_for_path(path).is_some()
@@ -303,6 +324,11 @@ mod tests {
         assert!(!is_importable(Some("x.pdf")));
         assert!(!is_importable(None));
         assert!(is_importable(Some("txt")));
+        assert_eq!(folder_schema().slug, "comic");
+        assert_eq!(
+            importable_extensions(),
+            ["txt", "cbz", "zip", "cbr", "rar", "cb7", "cbt", "tar", "7z"]
+        );
     }
 
     #[test]

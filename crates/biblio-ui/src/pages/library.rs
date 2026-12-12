@@ -29,7 +29,7 @@ use crate::{
             fetch_lucky_files, file_store, use_view,
         },
         filters::{Condition, conditions_key},
-        view_config::{CategoryViewConfig, ViewSort, resolve_view_config, serialize_view_config},
+        view_config::{CategoryViewConfig, ViewSort, remembered_view_config, resolve_view_config},
     },
     runtime::{Backend, backend},
     store::{AppState, app},
@@ -145,7 +145,8 @@ impl Home {
             }),
             conditions: Some(self.conditions.get_untracked()),
         };
-        self.app.remember_view(id, serialize_view_config(&config));
+        self.app
+            .remember_view(id, Some(remembered_view_config(&config)));
     }
 
     /// The view cache key: category, committed query, sort and filters.

@@ -8,7 +8,9 @@ use super::state::{
     normalize_catalog_name, settled_tab, skipped_alert, status, to_process,
 };
 use crate::components::{FileActions, Handler, MetadataFormValues, reader};
-use crate::model::category_schema::{default_category_id_for_schema, schema_for_path};
+use crate::model::category_schema::{
+    default_category_id_for_schema, folder_schema, schema_for_path,
+};
 use crate::runtime::{Backend, backend, listen, run_service};
 use crate::store::{AppState, app};
 use crate::ui;
@@ -340,7 +342,7 @@ impl ImportController {
             .or_else(|| self.category_id.get_untracked())
             .or_else(|| {
                 let slug = if result.source_is_directory {
-                    Some("comic".to_owned())
+                    Some(folder_schema().slug)
                 } else {
                     schema_for_path(Some(&item_path)).map(|s| s.slug)
                 }?;

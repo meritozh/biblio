@@ -28,23 +28,11 @@ pub fn step_badge_label(step: &str) -> &str {
 
 /// `promptHelpText`: what runs with a prompt of `slug` and `step`.
 pub fn prompt_help_text(slug: &str, step: &str) -> &'static str {
-    match (slug, step) {
-        ("novel", "content") => {
-            "Categories, tags, and authors from your library are automatically appended at runtime."
-        }
-        ("novel", "filename") => {
-            "Filename extraction has no runtime context — this prompt is used verbatim."
-        }
-        ("comic", "filename") => {
-            "Used for comic archive filenames (.zip / .cbz / .rar / .cbr). No runtime context appended."
-        }
-        ("comic", "filename_folder") => {
-            "Used for comic folder names. Author is taken from the parent folder separately, so this prompt does not extract authors. No runtime context appended."
-        }
-        _ => {
-            "Used to rank candidate cover filenames inside a comic archive. No runtime context appended."
-        }
-    }
+    biblio_core::category::for_slug(slug)
+        .steps
+        .iter()
+        .find(|s| s.key == step)
+        .map_or("", |s| s.help)
 }
 
 /// `truncateText`: the first `max` characters and `...` when longer.
@@ -90,7 +78,7 @@ impl Page {
             edit_open: signal(false),
             new_name: signal(String::new()),
             new_content: signal(String::new()),
-            new_slug: signal("novel".to_owned()),
+            new_slug: signal(biblio_core::category::ALL[0].slug.to_owned()),
             new_step: signal("content".to_owned()),
             saving: signal(false),
             editing: signal(None),
@@ -758,7 +746,8 @@ mod tests {
 
     #[test]
     fn help_text_and_step_labels_follow_v0_10_0() {
-        assert!(prompt_help_text("novel", "content").starts_with("Categories, tags"));
+        assert!(prompt_help_text("novel", "content").starts_with("The tags of your library"));
+        assert!(prompt_help_text("galgame", "filename").contains("VNDB"));
         assert!(prompt_help_text("comic", "filename_folder").starts_with("Used for comic folder"));
         assert!(prompt_help_text("comic", "cover_pick").starts_with("Used to rank"));
         assert_eq!(step_badge_label("cover_pick"), "cover");
