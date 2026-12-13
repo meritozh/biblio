@@ -63,13 +63,13 @@
 //! without its terminator (`ending`), `continues_from_previous()` /
 //! `continues_to_next` join fragments of one paragraph. In a refined
 //! window (`collapse_blanks = true`, the "Refine paragraphs" preference)
-//! runs of blank or whitespace-only lines become one empty row, fragments
-//! that hold only leading indentation are skipped, and `body_start` is the
-//! UTF-8 offset in `text` of the paragraph's first visible character.
-//! `text` itself is unchanged: render `&text[body_start..]` after the
-//! reader's own first-line indent (skip the indent for lines the outline
-//! marks as headings). `body_start` is `None` on continuation fragments,
-//! empty rows and unrefined windows.
+//! blank or whitespace-only lines and fragments that hold only leading
+//! indentation are skipped, and `body_start` is the UTF-8 offset in
+//! `text` of the paragraph's first visible character. `text` itself is
+//! unchanged: render `&text[body_start..]` after the reader's own
+//! first-line indent (skip the indent for lines the outline marks as
+//! headings). `body_start` is `None` on continuation fragments and
+//! unrefined windows.
 //! `row.point_at(utf8_offset)` and `row.offset_of(point)` map between
 //! display offsets and source points, for highlighting and for finding the
 //! row under the viewport top.

@@ -576,7 +576,9 @@ fn settings_and_the_reader_share_the_reading_preferences() -> Result<(), String>
             .is_ok_and(|style| style.font_size == px(20.))
     })?;
     click(&mut w, "Refine paragraphs")?;
-    w.wait_until("blank lines merge", WAIT, |s| !s.texts().contains(&"\t"))?;
+    w.wait_until("blank lines removed", WAIT, |s| {
+        !s.texts().contains(&"\t") && !s.texts().contains(&" ")
+    })?;
     back(&mut w)?;
     settings_reader(&mut w)?;
     w.wait_for("text:20 pt")?;
@@ -1501,5 +1503,58 @@ fn reading_settings_and_chapter_rules_layout_alignment() -> Result<(), String> {
         cl_title.bounds.origin.x.0,
         cl_example.bounds.origin.x.0
     );
+    Ok(())
+}
+
+#[test]
+fn refine_paragraphs_removes_standalone_and_trailing_blank_lines() -> Result<(), String> {
+    let source = "第一段\n\n第二段\n\n第三段\n\n\n";
+    let books = Books::new(&[("BlankTest", source.as_bytes())]);
+    let mut w = books.window();
+    open(&mut w, "BlankTest")?;
+    w.wait_for("id:reader-viewport >> text:/第一段/")?;
+    w.wait_for("id:reader-viewport >> text:/第二段/")?;
+    w.wait_for("id:reader-viewport >> text:/第三段/")?;
+
+    let screen = w.screen();
+    assert!(
+        !screen.matches("id:reader-viewport >> text:/^ $/")?,
+        "refined view should remove standalone and trailing blank lines"
+    );
+    let first = screen
+        .layout("id:reader-viewport >> text:/第一段/")?
+        .ok_or("missing first paragraph")?;
+    let second = screen
+        .layout("id:reader-viewport >> text:/第二段/")?
+        .ok_or("missing second paragraph")?;
+    let refined_gap = second.bounds.origin.y.0 - (first.bounds.origin.y.0 + first.bounds.size.height.0);
+    assert!(
+        refined_gap < 18.0,
+        "expected tight paragraph gap without blank row, got {refined_gap}"
+    );
+
+    click(&mut w, "Reading settings")?;
+    click(&mut w, "Refine paragraphs")?;
+    w.wait_until("unrefined view restores blank rows", WAIT, |s| {
+        s.matches("id:reader-viewport >> text:/^ $/").unwrap_or(false)
+    })?;
+    w.wait_until("unrefined gap expands with blank line", WAIT, |s| {
+        let Ok(Some(p1)) = s.layout("id:reader-viewport >> text:/第一段/") else {
+            return false;
+        };
+        let Ok(Some(p2)) = s.layout("id:reader-viewport >> text:/第二段/") else {
+            return false;
+        };
+        let gap = p2.bounds.origin.y.0 - (p1.bounds.origin.y.0 + p1.bounds.size.height.0);
+        gap > refined_gap + 20.0
+    })?;
+
+    click(&mut w, "Refine paragraphs")?;
+    w.wait_until("re-enabling Refine paragraphs removes blank rows again", WAIT, |s| {
+        !s.matches("id:reader-viewport >> text:/^ $/").unwrap_or(true)
+            && s.matches("id:reader-viewport >> text:/第一段/").unwrap_or(false)
+            && s.matches("id:reader-viewport >> text:/第二段/").unwrap_or(false)
+            && s.matches("id:reader-viewport >> text:/第三段/").unwrap_or(false)
+    })?;
     Ok(())
 }

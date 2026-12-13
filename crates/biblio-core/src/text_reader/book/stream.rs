@@ -39,7 +39,6 @@ pub struct TextRow {
     pub body_start: Option<usize>,
     pub ending: LineEnding,
     pub continues_to_next: bool,
-    collapsed: bool,
     content_end: ReadingPosition,
     stride: u8,
     runs: Vec<Run>,
@@ -47,14 +46,11 @@ pub struct TextRow {
 
 impl TextRow {
     pub fn continues_from_previous(&self) -> bool {
-        !self.collapsed && self.start.paragraph != self.start.restart
+        self.start.paragraph != self.start.restart
     }
 
     /// Offsets include the original line ending after the display text.
     pub fn point_at(&self, offset: usize) -> Option<TextPoint> {
-        if self.collapsed && offset == 0 {
-            return Some(self.start.into());
-        }
         let n = self.text.len();
         if offset == n + self.ending.as_str().len() {
             return Some(self.end.into());
@@ -91,9 +87,6 @@ impl TextRow {
         if at < self.start.restart || at > self.end.restart {
             return None;
         }
-        if self.collapsed && at <= self.content_end.restart {
-            return Some(0);
-        }
         let offset = if at >= self.content_end.restart {
             let delta = at - self.content_end.restart;
             self.text.len() + usize::try_from(delta / self.stride as u64).ok()?
@@ -115,24 +108,6 @@ impl TextRow {
                 restart,
             },
             utf8_skip,
-        }
-    }
-
-    pub(super) fn collapse(&mut self) {
-        self.collapsed = true;
-        self.continues_to_next = false;
-        self.text.clear();
-        self.runs.clear();
-    }
-
-    pub(super) fn include_blank(&mut self, adjacent: &Self, prepend: bool) {
-        debug_assert!(self.collapsed);
-        if prepend {
-            self.start = adjacent.start;
-        } else {
-            self.content_end = adjacent.content_end;
-            self.end = adjacent.end;
-            self.ending = adjacent.ending;
         }
     }
 
@@ -195,7 +170,6 @@ impl<'a> Chunks<'a> {
             body_start: None,
             ending: LineEnding::None,
             continues_to_next: false,
-            collapsed: false,
             content_end: self.at,
             stride: enc.stride() as u8,
             runs: Vec::new(),
