@@ -170,20 +170,18 @@ impl Manager {
                             .into_iter()
                             .map(|r| (r.id.clone(), r.draft.name.clone(), Some(r))),
                     );
-                    let rows = items
-                        .chunks(3)
-                        .map(|chunk| {
-                            let mut row = view().flex_row().gap_3().w_full();
-                            for (id, name, rule) in chunk {
-                                row = row.child(self.card(id, name, rule.as_ref(), active_id));
-                            }
-                            for _ in chunk.len()..3 {
-                                row = row.child(view().flex_1().min_w(px(0.0)));
-                            }
-                            row
-                        })
+                    let row_count = items.len().div_ceil(3) as u16;
+                    let cards = items
+                        .iter()
+                        .map(|(id, name, rule)| self.card(id, name, rule.as_ref(), active_id))
                         .collect::<Vec<_>>();
-                    view().gap_3().children(rows)
+                    view()
+                        .grid()
+                        .grid_cols(3)
+                        .grid_rows(row_count)
+                        .gap_3()
+                        .w_full()
+                        .children(cards)
                 })
             }))
             .into_element()
@@ -233,7 +231,6 @@ impl Manager {
                     .flex_shrink_0()
             }));
         let mut card = button()
-            .flex_1()
             .min_w(px(0.0))
             .min_h(px(if self.controls.session.is_some() {
                 96.0
