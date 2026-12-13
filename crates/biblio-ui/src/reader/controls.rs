@@ -420,7 +420,7 @@ impl Controls {
                     .child(
                         view().flex_1().min_w(px(0.0)).child(section_heading(
                             "Refine paragraphs",
-                            "Merge blank lines and indent each paragraph by two characters.",
+                            "Remove blank lines and indent each paragraph by two characters.",
                         )),
                     )
                     .child(

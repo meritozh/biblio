@@ -84,7 +84,8 @@ fn projects_blank_runs_across_windows_without_changing_source() {
     );
     let (file, book, stop) = fixture(text.as_bytes(), None);
     let first = book.window(ReadFrom::Resume(None), true, &stop).unwrap();
-    assert_eq!(first.rows.last().unwrap().text, "");
+    assert_eq!(first.rows.len(), MAX_ROWS - 1);
+    assert_eq!(first.rows.last().unwrap().text, "entry");
     let next = book
         .window(ReadFrom::After(first.after.unwrap()), true, &stop)
         .unwrap();
@@ -373,13 +374,13 @@ fn refined_prefixes_keep_search_and_resume_in_source_coordinates() {
     let bytes: Vec<u8> = source.encode_utf16().flat_map(u16::to_le_bytes).collect();
     let (_, book, stop) = fixture(&bytes, Some(Encoding::Utf16Le));
     let view = book.window(ReadFrom::Resume(None), true, &stop).unwrap();
-    assert_eq!(view.rows.len(), 4);
+    assert_eq!(view.rows.len(), 3);
     assert_eq!(view.rows[0].body_start, Some(0));
     let row = &view.rows[1];
     let body = row.body_start.unwrap();
     assert_eq!(&row.text[body..], "乙🌿  丙");
-    assert!(view.rows[2].text.is_empty());
-    assert_eq!(view.rows[2].body_start, None);
+    assert_eq!(view.rows[2].text, "丁");
+    assert_eq!(view.rows[2].body_start, Some(0));
     let hit = book
         .find("乙🌿", &TextPoint::default(), Direction::Next, &stop)
         .unwrap()
@@ -413,7 +414,7 @@ fn long_indentation_and_blank_runs_are_projected_in_bounded_requests() {
             display.push_str(&row.text[row.body_start.unwrap_or(0)..]);
         }
     }
-    assert_eq!(blank_rows, 1);
+    assert_eq!(blank_rows, 0);
     assert_eq!(display, "whole lineend");
 }
 
@@ -431,23 +432,54 @@ fn automatically_decodes_a_legacy_chinese_sample() {
 }
 
 #[test]
-fn a_hidden_source_match_maps_to_its_visible_blank_row() {
+fn a_hidden_source_match_skips_omitted_blank_lines() {
     let (_, book, stop) = fixture(b"a\n \r\n\t\n \t\r\nb", None);
     let hit = book
         .find("\t\r\n", &TextPoint::default(), Direction::Next, &stop)
         .unwrap()
         .unwrap();
     let view = book.window(ReadFrom::Resume(None), true, &stop).unwrap();
-    assert_eq!(view.rows.len(), 3);
-    assert_eq!(view.rows[1].offset_of(hit.start), Some(0));
+    assert_eq!(
+        view.rows.iter().map(|r| r.text.as_str()).collect::<Vec<_>>(),
+        ["a", "b"]
+    );
     let anchored = book
         .window(ReadFrom::Around(hit.start), true, &stop)
         .unwrap();
-    assert_eq!(anchored.rows[0].offset_of(hit.start), Some(0));
+    assert_eq!(anchored.rows.len(), 1);
+    assert_eq!(anchored.rows[0].text, "b");
     let before = book
         .window(ReadFrom::Before(anchored.before.unwrap()), true, &stop)
         .unwrap();
     assert_eq!(raw(&before), "a\n");
+}
+
+#[test]
+fn removes_standalone_and_whitespace_only_blank_lines_when_refined() {
+    let source = "\n \t\u{3000}\n第一段\n\n第二段\n \t\u{3000}\r\n第三段\n\n \t\n";
+    let (_, book, stop) = fixture(source.as_bytes(), Some(Encoding::Utf8));
+    let refined = book.window(ReadFrom::Resume(None), true, &stop).unwrap();
+    assert_eq!(
+        refined
+            .rows
+            .iter()
+            .map(|r| r.text.as_str())
+            .collect::<Vec<_>>(),
+        ["第一段", "第二段", "第三段"]
+    );
+    assert!(refined.before.is_none());
+    assert!(refined.after.is_none());
+
+    let unrefined = book.window(ReadFrom::Resume(None), false, &stop).unwrap();
+    assert_eq!(raw(&unrefined), source);
+
+    let (_, blank_only, stop) = fixture(" \n\t\r\n\u{3000}\n".as_bytes(), Some(Encoding::Utf8));
+    let empty = blank_only
+        .window(ReadFrom::Resume(None), true, &stop)
+        .unwrap();
+    assert!(empty.rows.is_empty());
+    assert!(empty.before.is_none());
+    assert!(empty.after.is_none());
 }
 
 #[test]

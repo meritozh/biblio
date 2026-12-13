@@ -30,6 +30,7 @@ fn visible_window(
     collapse: bool,
     stop: &CancellationToken,
 ) -> Result<Window, String> {
+    let jump = matches!(from, ReadFrom::Resume(_) | ReadFrom::Around(_));
     let backwards = matches!(from, ReadFrom::Before(_));
     let mut first = None;
     loop {
@@ -54,6 +55,14 @@ fn visible_window(
             continue;
         }
         *leading = original;
+        if window.rows.is_empty()
+            && jump
+            && let Some(before) = window.before
+        {
+            let mut fallback = visible_window(book, ReadFrom::Before(before), collapse, stop)?;
+            fallback.after = None;
+            return Ok(fallback);
+        }
         return Ok(window);
     }
 }
@@ -663,5 +672,106 @@ impl Default for Scanner {
         Self(Arc::new(|book, rules, stop| {
             rules::survey(book, rules, stop).map_err(|e| e.to_string())
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::visible_window;
+    use biblio_core::text_reader::{
+        CancellationToken,
+        book::{Encoding, ReadFrom, ReadingPosition, TextBook, TextPoint},
+    };
+    use std::{fs::File, io::Write};
+    use tempfile::NamedTempFile;
+
+    fn open_text(text: &[u8]) -> (NamedTempFile, TextBook, CancellationToken) {
+        let mut file = NamedTempFile::new().unwrap();
+        file.write_all(text).unwrap();
+        let stop = CancellationToken::new();
+        let book =
+            TextBook::open(File::open(file.path()).unwrap(), Some(Encoding::Utf8), &stop).unwrap();
+        (file, book, stop)
+    }
+
+    #[test]
+    fn visible_window_falls_back_when_jumping_into_trailing_blanks() {
+        let head = "head\nbody\n";
+        let text = format!("{head}{}", " \t\n".repeat(2500));
+        let (_file, book, stop) = open_text(text.as_bytes());
+        let pos = ReadingPosition {
+            paragraph: head.len() as u64,
+            restart: head.len() as u64,
+        };
+
+        let around = visible_window(&book, ReadFrom::Around(TextPoint::from(pos)), true, &stop)
+            .unwrap();
+        assert_eq!(
+            around.rows.iter().map(|r| r.text.as_str()).collect::<Vec<_>>(),
+            ["head", "body"]
+        );
+        assert!(around.after.is_none());
+
+        let resumed = visible_window(
+            &book,
+            ReadFrom::Resume(Some(book.checkpoint(pos))),
+            true,
+            &stop,
+        )
+        .unwrap();
+        assert_eq!(
+            resumed
+                .rows
+                .iter()
+                .map(|r| r.text.as_str())
+                .collect::<Vec<_>>(),
+            ["head", "body"]
+        );
+        assert!(resumed.after.is_none());
+    }
+
+    #[test]
+    fn visible_window_returns_empty_for_all_blank_book() {
+        let (_file, book, stop) = open_text(b"\n  \t\r\n");
+        let w = visible_window(&book, ReadFrom::Resume(None), true, &stop).unwrap();
+        assert!(w.rows.is_empty());
+        assert!(w.before.is_none());
+        assert!(w.after.is_none());
+
+        let at = ReadingPosition {
+            paragraph: 1,
+            restart: 1,
+        };
+        let around =
+            visible_window(&book, ReadFrom::Around(TextPoint::from(at)), true, &stop).unwrap();
+        assert!(around.rows.is_empty());
+        assert!(around.before.is_none());
+        assert!(around.after.is_none());
+    }
+
+    #[test]
+    fn visible_window_does_not_walk_backward_on_after_into_trailing_blanks() {
+        let text = format!("{}{}", "line\n".repeat(2048), "\n \t\n\n");
+        let (_file, book, stop) = open_text(text.as_bytes());
+        let first = visible_window(&book, ReadFrom::Resume(None), true, &stop).unwrap();
+        assert_eq!(first.rows.len(), 2048);
+        let after = first.after.unwrap();
+
+        let tail = visible_window(&book, ReadFrom::After(after), true, &stop).unwrap();
+        assert!(tail.rows.is_empty());
+        assert!(tail.after.is_none());
+    }
+
+    #[test]
+    fn visible_window_skips_leading_blank_windows_with_no_before_cursor() {
+        let text = format!("{}body", "\n".repeat(2500));
+        let (_file, book, stop) = open_text(text.as_bytes());
+        let first = visible_window(&book, ReadFrom::Resume(None), true, &stop).unwrap();
+        assert_eq!(
+            first.rows.iter().map(|r| r.text.as_str()).collect::<Vec<_>>(),
+            ["body"]
+        );
+        assert!(first.before.is_none());
+        assert!(first.after.is_none());
     }
 }

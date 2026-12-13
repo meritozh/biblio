@@ -123,8 +123,6 @@ pub struct Checkpoint {
 pub struct Cursor {
     book: u64,
     at: ReadingPosition,
-    left_blank: bool,
-    right_blank: bool,
     blanks: BlankContext,
 }
 
@@ -348,18 +346,10 @@ impl TextBook {
         )
     }
 
-    fn cursor(
-        &self,
-        at: ReadingPosition,
-        left_blank: bool,
-        right_blank: bool,
-        blanks: BlankContext,
-    ) -> Cursor {
+    fn cursor(&self, at: ReadingPosition, blanks: BlankContext) -> Cursor {
         Cursor {
             book: self.id,
             at,
-            left_blank,
-            right_blank,
             blanks,
         }
     }
@@ -541,7 +531,6 @@ impl TextBook {
     ) -> Result<Window, ReadError> {
         self.verify(stop)?;
         let mut until = self.source.len;
-        let mut neighbor = false;
         let mut blanks = BlankContext::default();
         let backward = matches!(from, ReadFrom::Before(_));
         let start = match from {
@@ -550,12 +539,10 @@ impl TextBook {
             }
             ReadFrom::After(c) => {
                 blanks = c.blanks;
-                neighbor = c.left_blank;
                 c.at
             }
             ReadFrom::Before(c) => {
                 blanks = c.blanks;
-                neighbor = c.right_blank;
                 until = c.at.restart;
                 self.position_near(until.saturating_sub(WINDOW), Some(c.at.paragraph), stop)?
             }
@@ -585,8 +572,6 @@ impl TextBook {
         let mut last = end;
         let mut rows: Vec<TextRow> = Vec::with_capacity(raw.len());
         let mut budget = WINDOW as usize;
-        let mut previous_blank = collapse_blanks && neighbor;
-        let mut near_edge = None;
         while let Some(mut row) = if backward {
             raw.pop_back()
         } else {
@@ -601,30 +586,19 @@ impl TextBook {
                     }
                     break;
                 };
-                // At the near edge the adjacent window may already display
-                // this blank run. Only one of the two windows claims it.
-                let blank = matches!(prefix, blanks::Prefix::Blank);
-                near_edge.get_or_insert(blank && !previous_blank);
-                if blank {
-                    row.collapse();
-                    if previous_blank {
-                        if let Some(representative) = rows.last_mut() {
-                            representative.include_blank(&row, backward);
+                match prefix {
+                    blanks::Prefix::Blank => continue,
+                    blanks::Prefix::Body(at) => {
+                        if row.end.restart <= at {
+                            continue;
                         }
-                        continue;
-                    }
-                }
-                previous_blank = blank;
-                if let blanks::Prefix::Body(at) = prefix {
-                    if row.end.restart <= at {
-                        continue;
-                    }
-                    if row.start.restart <= at {
-                        let point = ReadingPosition {
-                            paragraph: row.start.paragraph,
-                            restart: at,
-                        };
-                        row.body_start = row.offset_of(point.into());
+                        if row.start.restart <= at {
+                            let point = ReadingPosition {
+                                paragraph: row.start.paragraph,
+                                restart: at,
+                            };
+                            row.body_start = row.offset_of(point.into());
+                        }
                     }
                 }
             }
@@ -634,20 +608,8 @@ impl TextBook {
             rows.reverse();
         }
         self.verify(stop)?;
-        let near_edge = near_edge.unwrap_or(false);
-        let (before, after) = if backward {
-            (
-                self.cursor(first, false, previous_blank, blanks),
-                self.cursor(last, near_edge, neighbor, blanks),
-            )
-        } else {
-            (
-                self.cursor(first, neighbor, near_edge, blanks),
-                self.cursor(last, previous_blank, false, blanks),
-            )
-        };
-        let before = (first.restart > self.body).then_some(before);
-        let after = (last.restart < self.source.len).then_some(after);
+        let before = (first.restart > self.body).then(|| self.cursor(first, blanks));
+        let after = (last.restart < self.source.len).then(|| self.cursor(last, blanks));
         Ok(Window {
             rows,
             before,
