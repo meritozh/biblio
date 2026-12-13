@@ -1440,8 +1440,11 @@ fn reading_settings_and_chapter_rules_layout_alignment() -> Result<(), String> {
     w.press("role:button[Chapter rules]")?;
     w.wait_for("label:New rule")?;
     w.wait_for("label:Auto-detect")?;
+    w.wait_for("label:Auto-detect >> text:/Detected/")?;
     w.wait_for("label:Chinese chapters")?;
     w.wait_for("label:Classic chapters")?;
+    w.wait_for("label:English chapters")?;
+    w.wait_for("label:Symbols & brackets")?;
 
     let screen = w.screen();
     let new_rule = screen
@@ -1456,6 +1459,12 @@ fn reading_settings_and_chapter_rules_layout_alignment() -> Result<(), String> {
     let classic_card = screen
         .layout("label:Classic chapters")?
         .ok_or("missing Classic chapters card")?;
+    let english_card = screen
+        .layout("label:English chapters")?
+        .ok_or("missing English chapters card")?;
+    let symbols_card = screen
+        .layout("label:Symbols & brackets")?
+        .ok_or("missing Symbols & brackets card")?;
 
     // No dead vertical gaps above the card grid.
     let top_gap = auto_card.bounds.origin.y.0 - (new_rule.bounds.origin.y.0 + new_rule.bounds.size.height.0);
@@ -1464,7 +1473,7 @@ fn reading_settings_and_chapter_rules_layout_alignment() -> Result<(), String> {
         "expected tight vertical gap above grid, got {top_gap}"
     );
 
-    // 3 equal-width cards spanning flush to the New rule right edge.
+    // Equal-width, equal-height cards across all 3 rows spanning flush to the New rule right edge.
     let new_rule_right = new_rule.bounds.origin.x.0 + new_rule.bounds.size.width.0;
     let classic_right = classic_card.bounds.origin.x.0 + classic_card.bounds.size.width.0;
     assert!(
@@ -1472,9 +1481,35 @@ fn reading_settings_and_chapter_rules_layout_alignment() -> Result<(), String> {
         "expected right edge alignment: new_rule={new_rule_right}, classic={classic_right}"
     );
     assert!(
-        (auto_card.bounds.size.width.0 - chinese_card.bounds.size.width.0).abs() < 2.0
-            && (chinese_card.bounds.size.width.0 - classic_card.bounds.size.width.0).abs() < 2.0,
-        "expected equal card widths"
+        auto_card.bounds.size.height.0 > 96.0,
+        "expected Auto-detect Detected line to expand row height past min_h=96, got {}",
+        auto_card.bounds.size.height.0
+    );
+    for (name, card) in [
+        ("Auto-detect", &auto_card),
+        ("Chinese chapters", &chinese_card),
+        ("Classic chapters", &classic_card),
+        ("English chapters", &english_card),
+        ("Symbols & brackets", &symbols_card),
+    ] {
+        assert!(
+            (card.bounds.size.width.0 - auto_card.bounds.size.width.0).abs() < 2.0,
+            "expected equal card widths: {name}={}, Auto-detect={}",
+            card.bounds.size.width.0,
+            auto_card.bounds.size.width.0
+        );
+        assert!(
+            (card.bounds.size.height.0 - auto_card.bounds.size.height.0).abs() < 2.0,
+            "expected equal card heights: {name}={}, Auto-detect={}",
+            card.bounds.size.height.0,
+            auto_card.bounds.size.height.0
+        );
+    }
+    assert!(
+        (symbols_card.bounds.origin.x.0 - auto_card.bounds.origin.x.0).abs() < 1.0,
+        "expected column-1 left alignment: symbols_x={}, auto_x={}",
+        symbols_card.bounds.origin.x.0,
+        auto_card.bounds.origin.x.0
     );
 
     // Truncated example lines remain flush-left with card titles.
