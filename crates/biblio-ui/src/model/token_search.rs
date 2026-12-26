@@ -61,68 +61,106 @@ pub struct SearchInputs<'a> {
     pub authors: &'a [Author],
 }
 
-/// The bar's own state.
-#[derive(Clone, PartialEq, Debug, Default)]
-pub struct TokenSearch {
-    /// The suggestion list is open.
-    pub open: bool,
-    /// The highlighted row; `None` makes Enter search the typed text.
-    pub highlight: Option<usize>,
-    /// An arrow key or the pointer put the highlight where it is, so Tab
-    /// may accept it.
-    pub highlight_chosen: bool,
-    /// The field whose values the list shows.
-    pub pending_field: Option<Field>,
-    /// The box's text when the pending field opened: only what is typed
-    /// after it narrows the values, until the user deletes into it.
-    field_prefix: Option<String>,
-    prefix_released: bool,
-    /// Additional pages revealed beyond the initial [`SUGGESTION_PAGE_SIZE`].
-    extra_pages: usize,
+/// The search mode survives an outside press, so the pending chip and
+/// its query are still there when the user returns.
+#[derive(Clone, PartialEq, Debug)]
+enum SearchMode {
+    General,
+    FieldValue {
+        field: Field,
+        /// None once the user has deleted into the original keyword.
+        prefix: Option<String>,
+    },
 }
 
-/// `valueQueryAfterField`: the text that narrows a field's values. While
-/// the user is still extending the original keyword (`tag` → `tags`), only
-/// the suffix counts; once they delete into it, the whole text does.
-fn value_query_after_field(prefix: &str, text: &str, released: bool) -> String {
-    if released {
-        return text.trim().to_owned();
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum SearchPanel {
+    Hidden {
+        resume_at: Option<usize>,
+    },
+    Open {
+        /// Only an arrow or the pointer can choose a row.
+        highlight: Option<usize>,
+        extra_pages: usize,
+    },
+}
+
+impl SearchPanel {
+    fn first_page(highlight: Option<usize>) -> Self {
+        Self::Open {
+            highlight,
+            extra_pages: 0,
+        }
     }
-    if text == prefix || text.trim() == prefix.trim() {
-        return String::new();
+
+    fn choice_mut(&mut self) -> &mut Option<usize> {
+        match self {
+            Self::Open { highlight, .. } => highlight,
+            Self::Hidden { resume_at } => resume_at,
+        }
+    }
+}
+
+/// The bar's own state.
+#[derive(Clone, PartialEq, Debug)]
+pub struct TokenSearch {
+    mode: SearchMode,
+    panel: SearchPanel,
+}
+
+impl Default for TokenSearch {
+    fn default() -> Self {
+        Self {
+            mode: SearchMode::General,
+            panel: SearchPanel::Hidden { resume_at: None },
+        }
+    }
+}
+
+/// While the user is still extending the original keyword (`tag` → `tags`),
+/// only the suffix counts. Once they delete into it, the whole text does.
+fn value_query_after_field<'a>(prefix: Option<&str>, text: &'a str) -> &'a str {
+    let Some(prefix) = prefix else {
+        return text.trim();
+    };
+    if text.trim() == prefix.trim() {
+        return "";
     }
     match text.strip_prefix(prefix) {
-        Some(rest) => rest.trim_start().to_owned(),
-        None => text.trim().to_owned(),
+        Some(rest) => rest.trim_start(),
+        None => text.trim(),
     }
 }
 
 impl TokenSearch {
-    fn visible_limit(&self) -> usize {
-        self.extra_pages
-            .saturating_add(1)
-            .saturating_mul(SUGGESTION_PAGE_SIZE)
+    pub fn is_open(&self) -> bool {
+        matches!(self.panel, SearchPanel::Open { .. })
     }
 
-    fn reset_paging(&mut self) {
-        self.extra_pages = 0;
+    pub fn pending_field(&self) -> Option<Field> {
+        match self.mode {
+            SearchMode::General => None,
+            SearchMode::FieldValue { field, .. } => Some(field),
+        }
     }
 
     /// The current page of rows (none while closed) and whether more exist.
     pub fn suggestion_page(&self, i: SearchInputs) -> SuggestionPage {
-        if !self.open {
+        let SearchPanel::Open { extra_pages, .. } = self.panel else {
             return SuggestionPage::default();
-        }
-        let limit = self.visible_limit();
-        match self.pending_field {
-            Some(field) => suggest_field_values_page(
-                field,
-                &self.value_query(i.text),
+        };
+        let limit = extra_pages
+            .saturating_add(1)
+            .saturating_mul(SUGGESTION_PAGE_SIZE);
+        match &self.mode {
+            SearchMode::General => suggest_search_list_page(i.text, i.tags, i.authors, limit),
+            SearchMode::FieldValue { field, prefix } => suggest_field_values_page(
+                *field,
+                value_query_after_field(prefix.as_deref(), i.text),
                 i.tags,
                 i.authors,
                 limit,
             ),
-            None => suggest_search_list_page(i.text, i.tags, i.authors, limit),
         }
     }
 
@@ -133,87 +171,73 @@ impl TokenSearch {
 
     /// Appends the next page of suggestions when more remain.
     pub fn load_more(&mut self, i: SearchInputs) -> bool {
-        if self.suggestion_page(i).has_more {
-            self.extra_pages = self.extra_pages.saturating_add(1);
-            true
-        } else {
-            false
+        if !self.suggestion_page(i).has_more {
+            return false;
+        }
+        self.advance_page();
+        true
+    }
+
+    fn advance_page(&mut self) {
+        if let SearchPanel::Open { extra_pages, .. } = &mut self.panel {
+            *extra_pages = extra_pages.saturating_add(1);
         }
     }
 
-    fn value_query(&self, text: &str) -> String {
-        value_query_after_field(
-            self.field_prefix.as_deref().unwrap_or(""),
-            text,
-            self.prefix_released,
-        )
-    }
-
-    /// Keeps the highlight on a row when the list shrank under it.
-    pub fn clamp(&mut self, len: usize) {
-        if self.highlight.is_some_and(|h| h >= len) {
-            self.highlight = len.checked_sub(1);
+    /// The visible choice before clamping to a possibly shorter list.
+    pub fn highlight(&self) -> Option<usize> {
+        match self.panel {
+            SearchPanel::Open { highlight, .. } => highlight,
+            SearchPanel::Hidden { .. } => None,
         }
     }
 
     /// The highlighted row, clamped to `len` rows.
     pub fn highlighted(&self, len: usize) -> Option<usize> {
-        let mut s = self.clone();
-        s.clamp(len);
-        s.highlight
+        Some(self.highlight()?.min(len.checked_sub(1)?))
+    }
+
+    /// Keeps the highlight on a row when the list shrank under it.
+    pub fn clamp(&mut self, len: usize) {
+        let choice = self.panel.choice_mut();
+        if choice.is_some_and(|h| h >= len) {
+            *choice = len.checked_sub(1);
+        }
     }
 
     /// The input took the focus.
     pub fn focus(&mut self) {
-        if !self.open {
-            self.reset_paging();
+        if let SearchPanel::Hidden { resume_at } = self.panel {
+            self.panel = SearchPanel::first_page(resume_at);
         }
-        self.open = true;
     }
 
-    /// A press outside the bar and its list.
+    /// An outside press hides the rows, keeping the choice for refocus.
     pub fn press_outside(&mut self) {
-        self.open = false;
-        self.reset_paging();
+        if let SearchPanel::Open { highlight, .. } = self.panel {
+            self.panel = SearchPanel::Hidden {
+                resume_at: highlight,
+            };
+        }
     }
 
-    /// The user edited the text: typing abandons the highlighted row, so
-    /// Enter searches the phrase.
+    /// Typing abandons the highlighted row, so Enter searches the phrase.
     pub fn text_changed(&mut self, text: &str) {
-        self.highlight = None;
-        self.highlight_chosen = false;
-        self.open = true;
-        self.reset_paging();
-        if let Some(prefix) = &self.field_prefix
-            && !self.prefix_released
-            && !text.starts_with(prefix.as_str())
+        self.panel = SearchPanel::first_page(None);
+        if let SearchMode::FieldValue { prefix, .. } = &mut self.mode
+            && prefix.as_ref().is_some_and(|p| !text.starts_with(p))
         {
-            self.prefix_released = true;
+            *prefix = None;
         }
     }
 
     /// The pointer is over row `index`.
     pub fn hover(&mut self, index: usize) {
-        self.highlight = Some(index);
-        self.highlight_chosen = true;
-    }
-
-    fn reset_highlight(&mut self) {
-        self.highlight = None;
-        self.highlight_chosen = false;
-    }
-
-    fn leave_field(&mut self) {
-        self.pending_field = None;
-        self.field_prefix = None;
-        self.prefix_released = false;
-        self.reset_paging();
+        *self.panel.choice_mut() = Some(index);
     }
 
     fn close(&mut self) {
-        self.open = false;
-        self.reset_highlight();
-        self.reset_paging();
+        *self = Self::default();
     }
 
     fn add_condition(&mut self, condition: &Condition, i: SearchInputs) -> Vec<SearchEffect> {
@@ -222,7 +246,6 @@ impl TokenSearch {
             id: make_id(),
             ..condition.clone()
         });
-        self.leave_field();
         self.close();
         // The typed text stays; it is committed with the chip so the list
         // refreshes with both.
@@ -238,28 +261,21 @@ impl TokenSearch {
             SearchSuggestion::Field(f) => {
                 // Opens the values without clearing the box; the bare
                 // keyword does not filter them.
-                self.pending_field = Some(f.field);
-                self.field_prefix = Some(i.text.to_owned());
-                self.prefix_released = false;
-                self.open = true;
-                self.reset_highlight();
-                self.reset_paging();
+                self.mode = SearchMode::FieldValue {
+                    field: f.field,
+                    prefix: Some(i.text.to_owned()),
+                };
+                self.panel = SearchPanel::first_page(None);
                 Vec::new()
             }
             SearchSuggestion::Value(v) => self.add_condition(&v.condition, i),
         }
     }
 
-    fn accept_highlight(&mut self, i: SearchInputs) -> Option<Vec<SearchEffect>> {
-        let rows = self.suggestion_page(i).rows;
-        let row = rows.get(self.highlighted(rows.len())?)?.clone();
-        Some(self.choose(&row, i))
-    }
-
     /// Whether Tab accepts a row now (else it moves the focus on).
     pub fn takes_tab(&self, i: SearchInputs) -> bool {
-        let len = self.suggestion_page(i).rows.len();
-        self.open && self.highlight_chosen && self.highlighted(len).is_some()
+        self.highlighted(self.suggestion_page(i).rows.len())
+            .is_some()
     }
 
     /// A key in the input: `None` leaves it to the platform (Tab moves the
@@ -270,8 +286,7 @@ impl TokenSearch {
         self.clamp(len);
         match key {
             SearchKey::Backspace if i.text.is_empty() => {
-                if self.pending_field.is_some() {
-                    self.leave_field();
+                if self.pending_field().is_some() {
                     self.close();
                     return Some(Vec::new());
                 }
@@ -280,60 +295,55 @@ impl TokenSearch {
             }
             SearchKey::Backspace => None,
             SearchKey::Escape => {
-                self.leave_field();
                 self.close();
                 Some(Vec::new())
             }
             SearchKey::ArrowDown | SearchKey::ArrowUp if len > 0 => {
-                self.open = true;
-                self.highlight_chosen = true;
-                self.highlight = Some(match (key, self.highlight) {
+                let next = match (key, self.highlight()) {
                     (SearchKey::ArrowDown, None) => 0,
-                    (SearchKey::ArrowDown, Some(h)) if h + 1 == len => {
-                        if page.has_more {
-                            self.extra_pages = self.extra_pages.saturating_add(1);
-                            h + 1
-                        } else {
-                            0
-                        }
-                    }
+                    (SearchKey::ArrowDown, Some(h)) if h + 1 == len && !page.has_more => 0,
                     (SearchKey::ArrowDown, Some(h)) => h + 1,
-                    (_, None) => len - 1,
-                    (_, Some(h)) => (h + len - 1) % len,
-                });
+                    (_, None | Some(0)) => len - 1,
+                    (_, Some(h)) => h - 1,
+                };
+                if next == len {
+                    self.advance_page();
+                }
+                *self.panel.choice_mut() = Some(next);
                 Some(Vec::new())
             }
             SearchKey::ArrowDown | SearchKey::ArrowUp => None,
-            SearchKey::Tab if self.takes_tab(i) => self.accept_highlight(i),
-            SearchKey::Tab => None,
-            SearchKey::Enter => Some(self.enter(i)),
+            SearchKey::Tab | SearchKey::Enter => {
+                if let Some(row) = self.highlight().and_then(|index| page.rows.get(index)) {
+                    return Some(self.choose(row, i));
+                }
+                (key == SearchKey::Enter).then(|| self.enter_without_selection(i))
+            }
         }
     }
 
-    fn enter(&mut self, i: SearchInputs) -> Vec<SearchEffect> {
-        if let Some(field) = self.pending_field {
-            // Only a row the user arrowed to or hovered; never the first
-            // one just because the values opened.
-            if let Some(effects) = self.accept_highlight(i) {
-                return effects;
+    fn enter_without_selection(&mut self, i: SearchInputs) -> Vec<SearchEffect> {
+        match &self.mode {
+            SearchMode::General => {
+                self.close();
+                vec![SearchEffect::Commit(i.text.to_owned())]
             }
-            if field == Field::Progress
-                && let Some(condition) = progress_contains_condition(&self.value_query(i.text))
-            {
-                return self.add_condition(&condition, i);
+            SearchMode::FieldValue {
+                field: Field::Progress,
+                prefix,
+            } => {
+                let query = value_query_after_field(prefix.as_deref(), i.text);
+                if let Some(condition) = progress_contains_condition(query) {
+                    return self.add_condition(&condition, i);
+                }
+                Vec::new()
             }
-            return Vec::new();
+            SearchMode::FieldValue { .. } => Vec::new(),
         }
-        if let Some(effects) = self.accept_highlight(i) {
-            return effects;
-        }
-        self.close();
-        vec![SearchEffect::Commit(i.text.to_owned())]
     }
 
     /// The clear button: text, chips and the pending field all go.
     pub fn clear(&mut self) -> Vec<SearchEffect> {
-        self.leave_field();
         self.close();
         vec![
             SearchEffect::SetText(String::new()),
@@ -350,7 +360,7 @@ impl TokenSearch {
 
     /// What the empty input shows.
     pub fn placeholder(&self, has_conditions: bool, default: &str) -> String {
-        match self.pending_field {
+        match self.pending_field() {
             Some(Field::Progress) => "Type progress text…".into(),
             Some(field) => format!("Choose {}…", field.as_str().replacen('_', " ", 1)),
             None if has_conditions => "Add filter or search…".into(),
@@ -360,7 +370,7 @@ impl TokenSearch {
 
     /// The pending field's chip.
     pub fn pending_label(&self) -> Option<&'static str> {
-        self.pending_field.map(|field| match field {
+        self.pending_field().map(|field| match field {
             Field::LocalCache => "Cached",
             Field::FileStatus => "Status",
             Field::StorageKind => "Storage",
@@ -370,7 +380,7 @@ impl TokenSearch {
 
     /// Whether the clear button shows.
     pub fn shows_clear(&self, i: SearchInputs) -> bool {
-        !i.text.is_empty() || !i.conditions.is_empty() || self.pending_field.is_some()
+        !i.text.is_empty() || !i.conditions.is_empty() || self.pending_field().is_some()
     }
 }
 
@@ -584,7 +594,7 @@ mod tests {
         assert!(is_tag(&h.last()[0], 1));
         assert_eq!(h.text, "tag");
         assert_eq!(h.commits, ["tag"]);
-        assert_eq!(h.bar.pending_field, None);
+        assert_eq!(h.bar.pending_field(), None);
     }
 
     #[test]
@@ -700,7 +710,7 @@ mod tests {
         assert!(h.shows("sci-fi"));
         h.key(SearchKey::Escape);
         assert!(!h.shows("sci-fi"));
-        assert_eq!(h.bar.pending_field, None);
+        assert_eq!(h.bar.pending_field(), None);
         assert_eq!(h.text, "tag");
     }
 
@@ -733,7 +743,7 @@ mod tests {
         h.key(SearchKey::Enter);
         h.change("");
         assert!(h.key(SearchKey::Backspace));
-        assert_eq!(h.bar.pending_field, None);
+        assert_eq!(h.bar.pending_field(), None);
         assert_eq!(h.conditions.len(), 1);
         assert!(h.key(SearchKey::Backspace));
         assert!(h.conditions.is_empty());
@@ -747,9 +757,9 @@ mod tests {
         let len = h.rows().len();
         assert_eq!(len, 7);
         h.key(SearchKey::ArrowUp);
-        assert_eq!(h.bar.highlight, Some(len - 1));
+        assert_eq!(h.bar.highlight(), Some(len - 1));
         h.key(SearchKey::ArrowDown);
-        assert_eq!(h.bar.highlight, Some(0));
+        assert_eq!(h.bar.highlight(), Some(0));
         assert_eq!(h.bar.placeholder(false, "Search"), "Search");
         assert_eq!(h.bar.placeholder(true, "Search"), "Add filter or search…");
         h.click("Status");
@@ -776,6 +786,45 @@ mod tests {
                 created_at: "2026-01-01T00:00:00Z".into(),
             })
             .collect()
+    }
+
+    #[test]
+    fn outside_press_keeps_field_and_choice_but_reopens_on_the_first_page() {
+        let mut h = Harness {
+            tags: many_tags(SUGGESTION_PAGE_SIZE + 1),
+            ..Harness::default()
+        };
+        h.focus();
+        h.click("Tags");
+        assert!(h.load_more());
+        assert!(h.key(SearchKey::ArrowUp));
+        assert_eq!(h.bar.highlight(), Some(SUGGESTION_PAGE_SIZE));
+        h.bar.press_outside();
+        assert!(h.rows().is_empty());
+        assert_eq!(h.bar.pending_label(), Some("Tags"));
+        assert!(!h.bar.takes_tab(h.inputs()));
+
+        h.focus();
+        assert_eq!(h.rows().len(), SUGGESTION_PAGE_SIZE);
+        assert!(h.bar.takes_tab(h.inputs()));
+        assert!(h.key(SearchKey::Tab));
+        assert!(is_tag(&h.last()[0], SUGGESTION_PAGE_SIZE as i64));
+    }
+
+    #[test]
+    fn editing_a_dismissed_field_reopens_it_and_resets_the_choice() {
+        let mut h = Harness::new();
+        h.open_tags();
+        h.hover("sci-fi");
+        h.bar.press_outside();
+        h.change("tags");
+        assert!(h.shows("sci-fi"));
+        assert!(!h.key(SearchKey::Tab));
+        h.bar.press_outside();
+        assert!(h.key(SearchKey::Escape));
+        h.focus();
+        assert_eq!(h.bar.pending_label(), None);
+        assert!(!h.key(SearchKey::Tab));
     }
 
     #[test]
@@ -838,11 +887,11 @@ mod tests {
         for _ in 0..SUGGESTION_PAGE_SIZE {
             assert!(h.key(SearchKey::ArrowDown));
         }
-        assert_eq!(h.bar.highlight, Some(SUGGESTION_PAGE_SIZE - 1));
+        assert_eq!(h.bar.highlight(), Some(SUGGESTION_PAGE_SIZE - 1));
 
         // One more ArrowDown crosses into page 2.
         assert!(h.key(SearchKey::ArrowDown));
-        assert_eq!(h.bar.highlight, Some(SUGGESTION_PAGE_SIZE));
+        assert_eq!(h.bar.highlight(), Some(SUGGESTION_PAGE_SIZE));
         let page2 = h.bar.suggestion_page(h.inputs());
         assert_eq!(page2.rows.len(), total);
         assert!(!page2.has_more);

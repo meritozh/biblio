@@ -1003,43 +1003,6 @@ fn exact_same_non_approx_size(a: &FileContext, b: &FileContext) -> bool {
         && matches!((a.file_size, b.file_size), (Some(sa), Some(sb)) if sa == sb && sa > 0)
 }
 
-fn have_copy_suffix_corroboration(
-    a: &FileContext,
-    b: &FileContext,
-    author_rel: AuthorRelation,
-    cover_rel: CoverRelation,
-    kind: CategoryKind,
-) -> bool {
-    if matches!(
-        cover_rel,
-        CoverRelation::MatchStrong | CoverRelation::MatchModerate
-    ) {
-        return true;
-    }
-    if exact_same_non_approx_size(a, b) {
-        return true;
-    }
-    if kind == CategoryKind::Novel
-        && a.parsed.progress.is_some()
-        && b.parsed.progress.is_some()
-        && compare_progress(a.parsed.progress.as_ref(), b.parsed.progress.as_ref())
-            != ProgressRelation::Disjoint
-    {
-        return true;
-    }
-    if author_rel == AuthorRelation::Shared
-        && let (Some(sa), Some(sb)) = (a.file_size, b.file_size)
-        && sa > 0
-        && sb > 0
-    {
-        let ratio = sa.max(sb) as f64 / sa.min(sb) as f64;
-        if ratio <= 1.05 {
-            return true;
-        }
-    }
-    false
-}
-
 fn have_strong_copy_corroboration(
     a: &FileContext,
     b: &FileContext,
@@ -1687,6 +1650,11 @@ struct NovelOverlapInfo {
     target_tier: DuplicateTier,
 }
 
+fn file_size_ratio(a: &FileContext, b: &FileContext) -> Option<f64> {
+    let (sa, sb) = (a.file_size?, b.file_size?);
+    (sa > 0 && sb > 0).then(|| sa.max(sb) as f64 / sa.min(sb) as f64)
+}
+
 fn build_novel_overlap_info(
     a: &FileContext,
     b: &FileContext,
@@ -1694,10 +1662,7 @@ fn build_novel_overlap_info(
     has_cumulative_progress: bool,
 ) -> NovelOverlapInfo {
     let pct = (ratio * 100.0).round() as u32;
-    let size_disparity = match (a.file_size, b.file_size) {
-        (Some(sa), Some(sb)) if sa > 0 && sb > 0 => (sa.max(sb) as f64 / sa.min(sb) as f64) > 1.15,
-        _ => false,
-    };
+    let size_disparity = file_size_ratio(a, b).is_some_and(|ratio| ratio > 1.15);
     let is_partial = size_disparity || has_cumulative_progress;
     let reason = if is_partial {
         format!("Novel text overlap ({pct}%) — shorter version contained in longer")
@@ -1740,6 +1705,47 @@ fn apply_novel_overlap(
     }
 }
 
+enum PairProgress<'a> {
+    Compatible,
+    Cumulative(&'a str, &'a str),
+    ComicEdition(String),
+    ComicReview(String),
+}
+
+fn pair_progress<'a>(
+    a: &'a FileContext,
+    b: &'a FileContext,
+    kind: CategoryKind,
+    cover_rel: CoverRelation,
+) -> Option<PairProgress<'a>> {
+    if kind != CategoryKind::Novel {
+        return match evaluate_comic_progress(a, b, cover_rel) {
+            ComicProgressDecision::Exclude => None,
+            ComicProgressDecision::Compatible => Some(PairProgress::Compatible),
+            ComicProgressDecision::EditionDiff(r) => Some(PairProgress::ComicEdition(r)),
+            ComicProgressDecision::NeedsReviewDiff(r) => Some(PairProgress::ComicReview(r)),
+        };
+    }
+
+    let (pa, pb) = (a.parsed.progress.as_ref(), b.parsed.progress.as_ref());
+    match compare_progress(pa, pb) {
+        ProgressRelation::Disjoint => None,
+        ProgressRelation::EqualOrCompatible => Some(PairProgress::Compatible),
+        ProgressRelation::Cumulative => Some(PairProgress::Cumulative(&pa?.raw, &pb?.raw)),
+    }
+}
+
+struct PairEvidence<'a> {
+    a: &'a FileContext,
+    b: &'a FileContext,
+    kind: CategoryKind,
+    copy_suffix: Option<u32>,
+    author_rel: AuthorRelation,
+    cover_rel: CoverRelation,
+    progress: PairProgress<'a>,
+    novel_info: Option<&'a NovelOverlapInfo>,
+}
+
 fn classify_candidate_pair(
     a: &FileContext,
     b: &FileContext,
@@ -1749,8 +1755,6 @@ fn classify_candidate_pair(
 ) -> Option<PairMatch> {
     let copy_suffix = incompatible_copy_suffix(a, b).ok()?;
     let author_rel = compare_authors(a, b);
-    let kind = CategoryKind::from_slug(a.row.schema_slug.as_deref());
-
     if source.omnibus
         && !source.exact_title
         && !source.fuzzy_title
@@ -1760,506 +1764,297 @@ fn classify_candidate_pair(
         return classify_omnibus_match(author_rel, cover_rel);
     }
 
-    if a.parsed.installments != b.parsed.installments {
-        return None;
-    }
-    if has_secondary_installment_conflict(a, b, cover_rel) {
-        return None;
-    }
-
-    let mut cumulative_progress: Option<(&str, &str)> = None;
-    let mut comic_edition_reason: Option<String> = None;
-    let mut comic_needs_review_reason: Option<String> = None;
-    if kind == CategoryKind::Novel {
-        match compare_progress(a.parsed.progress.as_ref(), b.parsed.progress.as_ref()) {
-            ProgressRelation::Disjoint => return None,
-            ProgressRelation::Cumulative => {
-                if let (Some(pa), Some(pb)) = (&a.parsed.progress, &b.parsed.progress) {
-                    cumulative_progress = Some((pa.raw.as_str(), pb.raw.as_str()));
-                }
-            }
-            ProgressRelation::EqualOrCompatible => {}
-        }
-    } else {
-        match evaluate_comic_progress(a, b, cover_rel) {
-            ComicProgressDecision::Exclude => return None,
-            ComicProgressDecision::EditionDiff(r) => comic_edition_reason = Some(r),
-            ComicProgressDecision::NeedsReviewDiff(r) => comic_needs_review_reason = Some(r),
-            ComicProgressDecision::Compatible => {}
-        }
-    }
-
-    let novel_info = novel_overlap
-        .map(|ratio| build_novel_overlap_info(a, b, ratio, cumulative_progress.is_some()));
-
-    if source.vndb {
-        return classify_vndb_match(
-            a,
-            b,
-            kind,
-            copy_suffix,
-            author_rel,
-            cover_rel,
-            novel_info.as_ref(),
-        );
-    }
-
-    if source.exact_title {
-        return classify_exact_title_match(
-            a,
-            b,
-            kind,
-            copy_suffix,
-            author_rel,
-            cover_rel,
-            cumulative_progress,
-            comic_edition_reason,
-            comic_needs_review_reason,
-            novel_info.as_ref(),
-        );
-    }
-
-    if source.fuzzy_title {
-        return classify_fuzzy_title_match(
-            a,
-            b,
-            kind,
-            author_rel,
-            cover_rel,
-            cumulative_progress,
-            comic_edition_reason,
-            comic_needs_review_reason,
-            novel_info.as_ref(),
-        );
-    }
-
-    if source.same_author {
-        return classify_same_author_discovery(
-            a,
-            b,
-            kind,
-            author_rel,
-            cover_rel,
-            cumulative_progress,
-            comic_edition_reason.or(comic_needs_review_reason),
-            novel_info.as_ref(),
-        );
-    }
-
-    None
-}
-
-fn classify_vndb_match(
-    a: &FileContext,
-    b: &FileContext,
-    kind: CategoryKind,
-    copy_suffix: Option<u32>,
-    author_rel: AuthorRelation,
-    cover_rel: CoverRelation,
-    novel_info: Option<&NovelOverlapInfo>,
-) -> Option<PairMatch> {
-    if let Some(n) = copy_suffix
-        && n >= 2
-        && !have_copy_suffix_corroboration(a, b, author_rel, cover_rel, kind)
+    if a.parsed.installments != b.parsed.installments
+        || has_secondary_installment_conflict(a, b, cover_rel)
     {
         return None;
     }
 
-    let vid = a.vndb_id.as_deref().unwrap_or("vndb");
-    let mut reasons = vec![format!("Same VNDB ID ({vid})")];
-    if a.parsed.core == b.parsed.core && !a.parsed.core.is_empty() {
-        reasons.push("Same title".to_string());
-    }
-    if let Some(cr) = cover_reason_label(cover_rel) {
-        reasons.push(cr.to_string());
-    }
-    if let Some(r) = diff_edition_label(&a.merged_editions, &b.merged_editions) {
-        reasons.push(r);
-    }
-
-    let mut tier = if a.parsed.core == b.parsed.core
-        && a.parsed.installments == b.parsed.installments
-        && a.merged_editions == b.merged_editions
-        && author_rel != AuthorRelation::Disjoint
-        && copy_suffix.is_none()
-    {
-        DuplicateTier::LikelySameWork
-    } else {
-        DuplicateTier::DifferentEditions
-    };
-    apply_novel_overlap(&mut tier, &mut reasons, novel_info);
-    Some(PairMatch { tier, reasons })
-}
-
-#[allow(clippy::too_many_arguments)]
-fn classify_exact_title_match(
-    a: &FileContext,
-    b: &FileContext,
-    kind: CategoryKind,
-    copy_suffix: Option<u32>,
-    author_rel: AuthorRelation,
-    cover_rel: CoverRelation,
-    cumulative_progress: Option<(&str, &str)>,
-    comic_edition_reason: Option<String>,
-    comic_needs_review_reason: Option<String>,
-    novel_info: Option<&NovelOverlapInfo>,
-) -> Option<PairMatch> {
-    let editions_differ = a.merged_editions != b.merged_editions;
-    let edition_reason = diff_edition_label(&a.merged_editions, &b.merged_editions);
-    let year_only_edition_diff =
-        kind == CategoryKind::Comic && is_year_only_edition_diff(&a.merged_editions, &b.merged_editions);
-    if year_only_edition_diff && cover_rel == CoverRelation::Different {
-        return None;
-    }
-
-    let mut result = if let Some(n) = copy_suffix {
-        if author_rel == AuthorRelation::Disjoint || cover_rel == CoverRelation::Different {
-            return None;
-        }
-        let corroborated = have_copy_suffix_corroboration(a, b, author_rel, cover_rel, kind);
-        if n == 1 && corroborated {
-            let force_needs_review = comic_needs_review_reason.is_some()
-                || (year_only_edition_diff && cover_rel == CoverRelation::UnavailableOrInconclusive);
-            let tier = if force_needs_review {
-                DuplicateTier::NeedsReview
-            } else if editions_differ
-                || cumulative_progress.is_some()
-                || comic_edition_reason.is_some()
-            {
-                DuplicateTier::DifferentEditions
-            } else {
-                DuplicateTier::LikelySameWork
-            };
-            let mut reasons = vec![if author_rel == AuthorRelation::Shared {
-                "Same title & author".to_string()
-            } else {
-                "Same title".to_string()
-            }];
-            reasons.push(format!("Copy-like suffix ({n})"));
-            if let Some(cr) = cover_reason_label(cover_rel) {
-                reasons.push(cr.to_string());
-            }
-            if let Some(r) = edition_reason {
-                reasons.push(r);
-            }
-            if let Some((pa, pb)) = cumulative_progress {
-                reasons.push(format!("Different progress ({pa} vs {pb})"));
-            }
-            if let Some(r) = comic_edition_reason.or(comic_needs_review_reason) {
-                reasons.push(r);
-            }
-            PairMatch { tier, reasons }
-        } else if n == 1 {
-            let mut reasons = vec![
-                "Same title".to_string(),
-                "Copy-like suffix (1) — review carefully".to_string(),
-            ];
-            if let Some(r) = edition_reason {
-                reasons.push(r);
-            }
-            if let Some(r) = comic_edition_reason.or(comic_needs_review_reason) {
-                reasons.push(r);
-            }
-            PairMatch {
-                tier: DuplicateTier::NeedsReview,
-                reasons,
-            }
-        } else {
-            if !have_strong_copy_corroboration(a, b, cover_rel) {
-                return None;
-            }
-            let mut reasons = vec![
-                "Same title".to_string(),
-                format!("Copy-like suffix ({n}) — review carefully"),
-            ];
-            if let Some(cr) = cover_reason_label(cover_rel) {
-                reasons.push(cr.to_string());
-            }
-            if let Some(r) = edition_reason {
-                reasons.push(r);
-            }
-            if let Some(r) = comic_edition_reason.or(comic_needs_review_reason) {
-                reasons.push(r);
-            }
-            PairMatch {
-                tier: DuplicateTier::NeedsReview,
-                reasons,
-            }
-        }
-    } else if author_rel == AuthorRelation::Disjoint {
-        if kind == CategoryKind::Comic && cover_rel == CoverRelation::Different {
-            if !editions_differ {
-                return None;
-            }
-            let mut reasons = vec![
-                "Same title".to_string(),
-                "Different authors".to_string(),
-                "Different covers".to_string(),
-            ];
-            if let Some(r) = edition_reason {
-                reasons.push(r);
-            }
-            PairMatch {
-                tier: DuplicateTier::NeedsReview,
-                reasons,
-            }
-        } else {
-            let mut reasons = vec!["Same title".to_string(), "Different authors".to_string()];
-            if let Some(cr) = cover_reason_label(cover_rel) {
-                reasons.push(cr.to_string());
-            }
-            if let Some(r) = edition_reason {
-                reasons.push(r);
-            }
-            if let Some((pa, pb)) = cumulative_progress {
-                reasons.push(format!("Different progress ({pa} vs {pb})"));
-            }
-            if let Some(r) = comic_edition_reason.or_else(|| comic_needs_review_reason.clone()) {
-                reasons.push(r);
-            }
-            let tier = if cover_rel == CoverRelation::MatchStrong
-                && comic_needs_review_reason.is_none()
-                && !year_only_edition_diff
-            {
-                DuplicateTier::DifferentEditions
-            } else {
-                DuplicateTier::NeedsReview
-            };
-            PairMatch { tier, reasons }
-        }
-    } else if kind == CategoryKind::Comic && cover_rel == CoverRelation::Different {
-        if !editions_differ {
-            return None;
-        }
-        let mut reasons = vec!["Same title".to_string()];
-        if author_rel == AuthorRelation::Shared {
-            reasons.push("Same author".to_string());
-        }
-        reasons.push("Different covers".to_string());
-        if let Some(r) = edition_reason {
-            reasons.push(r);
-        }
-        if let Some(r) = comic_edition_reason.or(comic_needs_review_reason) {
-            reasons.push(r);
-        }
-        PairMatch {
-            tier: DuplicateTier::NeedsReview,
-            reasons,
-        }
-    } else if let Some(nr_reason) = comic_needs_review_reason {
-        let mut reasons = vec!["Same title".to_string()];
-        if author_rel == AuthorRelation::Shared {
-            reasons.push("Same author".to_string());
-        }
-        if let Some(cr) = cover_reason_label(cover_rel) {
-            reasons.push(cr.to_string());
-        }
-        if let Some(r) = edition_reason {
-            reasons.push(r);
-        }
-        reasons.push(nr_reason);
-        PairMatch {
-            tier: DuplicateTier::NeedsReview,
-            reasons,
-        }
-    } else if kind == CategoryKind::Comic
-        && cover_rel == CoverRelation::UnavailableOrInconclusive
-        && !editions_differ
-        && comic_edition_reason.is_none()
-        && matches!((a.file_size, b.file_size), (Some(sa), Some(sb)) if sa > 0 && sb > 0 && (sa.max(sb) as f64 / sa.min(sb) as f64) >= 2.5)
-    {
-        let mut reasons = vec!["Same title".to_string()];
-        if author_rel == AuthorRelation::Shared {
-            reasons.push("Same author".to_string());
-        }
-        reasons.push("Large file size difference".to_string());
-        PairMatch {
-            tier: DuplicateTier::NeedsReview,
-            reasons,
-        }
-    } else if year_only_edition_diff && cover_rel == CoverRelation::UnavailableOrInconclusive {
-        let mut reasons = vec!["Same title".to_string()];
-        if author_rel == AuthorRelation::Shared {
-            reasons.push("Same author".to_string());
-        }
-        if let Some(r) = edition_reason {
-            reasons.push(r);
-        }
-        if let Some(r) = comic_edition_reason {
-            reasons.push(r);
-        }
-        PairMatch {
-            tier: DuplicateTier::NeedsReview,
-            reasons,
-        }
-    } else if editions_differ || cumulative_progress.is_some() || comic_edition_reason.is_some() {
-        let mut reasons = vec!["Same title".to_string()];
-        if author_rel == AuthorRelation::Shared {
-            reasons.push("Same author".to_string());
-        }
-        if let Some(cr) = cover_reason_label(cover_rel) {
-            reasons.push(cr.to_string());
-        }
-        if let Some(r) = edition_reason {
-            reasons.push(r);
-        }
-        if let Some((pa, pb)) = cumulative_progress {
-            reasons.push(format!("Different progress ({pa} vs {pb})"));
-        }
-        if let Some(r) = comic_edition_reason {
-            reasons.push(r);
-        }
-        PairMatch {
-            tier: DuplicateTier::DifferentEditions,
-            reasons,
-        }
-    } else {
-        let mut reasons = vec![if author_rel == AuthorRelation::Shared {
-            "Same title & author".to_string()
-        } else {
-            "Same title".to_string()
-        }];
-        if let Some(cr) = cover_reason_label(cover_rel) {
-            reasons.push(cr.to_string());
-        }
-        if !a.parsed.installments.is_empty() {
-            reasons.push("Same installment".to_string());
-        }
-        PairMatch {
-            tier: DuplicateTier::LikelySameWork,
-            reasons,
-        }
+    let kind = CategoryKind::from_slug(a.row.schema_slug.as_deref());
+    let progress = pair_progress(a, b, kind, cover_rel)?;
+    let cumulative = matches!(progress, PairProgress::Cumulative(..));
+    let novel_info = novel_overlap.map(|ratio| build_novel_overlap_info(a, b, ratio, cumulative));
+    let pair = PairEvidence {
+        a,
+        b,
+        kind,
+        copy_suffix,
+        author_rel,
+        cover_rel,
+        progress,
+        novel_info: novel_info.as_ref(),
     };
 
-    apply_novel_overlap(&mut result.tier, &mut result.reasons, novel_info);
+    let mut result = if source.vndb {
+        pair.classify_vndb_match()
+    } else if source.exact_title {
+        pair.classify_exact_title_match()
+    } else if source.fuzzy_title {
+        pair.classify_fuzzy_title_match()
+    } else if source.same_author {
+        return pair.classify_same_author_discovery();
+    } else {
+        return None;
+    }?;
+    apply_novel_overlap(&mut result.tier, &mut result.reasons, novel_info.as_ref());
     Some(result)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn classify_fuzzy_title_match(
-    a: &FileContext,
-    b: &FileContext,
-    kind: CategoryKind,
-    author_rel: AuthorRelation,
-    cover_rel: CoverRelation,
-    cumulative_progress: Option<(&str, &str)>,
-    comic_edition_reason: Option<String>,
-    comic_needs_review_reason: Option<String>,
-    novel_info: Option<&NovelOverlapInfo>,
-) -> Option<PairMatch> {
-    if kind == CategoryKind::Comic && cover_rel == CoverRelation::Different {
-        return None;
-    }
-    if author_rel == AuthorRelation::Disjoint
-        && cover_rel != CoverRelation::MatchStrong
-        && novel_info.is_none()
-    {
-        return None;
-    }
-    let covers_match = matches!(
-        cover_rel,
-        CoverRelation::MatchStrong | CoverRelation::MatchModerate
-    );
-    if !covers_match && author_rel != AuthorRelation::Shared && novel_info.is_none() {
-        return None;
+impl PairEvidence<'_> {
+    fn editions_differ(&self) -> bool {
+        self.a.merged_editions != self.b.merged_editions
     }
 
-    let editions_differ = a.merged_editions != b.merged_editions;
-    let mut reasons = vec!["Similar title".to_string()];
-    if let Some(cr) = cover_reason_label(cover_rel) {
-        reasons.push(cr.to_string());
-    }
-    match author_rel {
-        AuthorRelation::Shared => reasons.push("Same author".to_string()),
-        AuthorRelation::Disjoint => reasons.push("Different authors".to_string()),
-        AuthorRelation::Unknown => {}
-    }
-    if let Some(r) = diff_edition_label(&a.merged_editions, &b.merged_editions) {
-        reasons.push(r);
-    }
-    if let Some((pa, pb)) = cumulative_progress {
-        reasons.push(format!("Different progress ({pa} vs {pb})"));
-    }
-    if let Some(r) = comic_edition_reason
-        .clone()
-        .or_else(|| comic_needs_review_reason.clone())
-    {
-        reasons.push(r);
-    }
-
-    let mut tier = if comic_needs_review_reason.is_some() {
-        DuplicateTier::NeedsReview
-    } else if cover_rel == CoverRelation::MatchStrong {
-        if editions_differ || cumulative_progress.is_some() || comic_edition_reason.is_some() {
-            DuplicateTier::DifferentEditions
-        } else {
-            DuplicateTier::LikelySameWork
+    fn edition_reason(&self) -> Option<String> {
+        if !self.editions_differ() {
+            return None;
         }
-    } else if editions_differ || cumulative_progress.is_some() || comic_edition_reason.is_some() {
-        DuplicateTier::DifferentEditions
-    } else {
-        DuplicateTier::NeedsReview
-    };
-
-    apply_novel_overlap(&mut tier, &mut reasons, novel_info);
-    Some(PairMatch { tier, reasons })
-}
-
-#[allow(clippy::too_many_arguments)]
-fn classify_same_author_discovery(
-    a: &FileContext,
-    b: &FileContext,
-    kind: CategoryKind,
-    author_rel: AuthorRelation,
-    cover_rel: CoverRelation,
-    cumulative_progress: Option<(&str, &str)>,
-    comic_prog_reason: Option<String>,
-    novel_info: Option<&NovelOverlapInfo>,
-) -> Option<PairMatch> {
-    if author_rel != AuthorRelation::Shared {
-        return None;
+        diff_edition_label(&self.a.merged_editions, &self.b.merged_editions)
     }
 
-    if kind == CategoryKind::Novel {
-        let novel = novel_info?;
-        let mut reasons = vec!["Same author".to_string(), novel.reason.clone()];
-        if let Some(r) = diff_edition_label(&a.merged_editions, &b.merged_editions) {
+    fn cover_reason(&self) -> Option<String> {
+        cover_reason_label(self.cover_rel).map(str::to_owned)
+    }
+
+    fn author_reason(&self) -> Option<String> {
+        match self.author_rel {
+            AuthorRelation::Shared => Some("Same author".into()),
+            AuthorRelation::Disjoint => Some("Different authors".into()),
+            AuthorRelation::Unknown => None,
+        }
+    }
+
+    fn same_title_reason(&self) -> String {
+        if self.author_rel == AuthorRelation::Shared {
+            "Same title & author".into()
+        } else {
+            "Same title".into()
+        }
+    }
+
+    fn with_edition_reasons(self, tier: DuplicateTier, mut reasons: Vec<String>) -> PairMatch {
+        reasons.extend(self.edition_reason());
+        match self.progress {
+            PairProgress::Compatible => {}
+            PairProgress::Cumulative(pa, pb) => {
+                reasons.push(format!("Different progress ({pa} vs {pb})"));
+            }
+            PairProgress::ComicEdition(r) | PairProgress::ComicReview(r) => reasons.push(r),
+        }
+        PairMatch { tier, reasons }
+    }
+
+    fn copy_corroborated(&self) -> bool {
+        if have_strong_copy_corroboration(self.a, self.b, self.cover_rel) {
+            return true;
+        }
+        // Disjoint ranges were already excluded by pair_progress.
+        if self.kind == CategoryKind::Novel
+            && self.a.parsed.progress.is_some()
+            && self.b.parsed.progress.is_some()
+        {
+            return true;
+        }
+        self.author_rel == AuthorRelation::Shared
+            && file_size_ratio(self.a, self.b).is_some_and(|ratio| ratio <= 1.05)
+    }
+
+    fn classify_vndb_match(self) -> Option<PairMatch> {
+        if self.copy_suffix.is_some_and(|n| n >= 2) && !self.copy_corroborated() {
+            return None;
+        }
+
+        let vid = self.a.vndb_id.as_deref().unwrap_or("vndb");
+        let mut reasons = vec![format!("Same VNDB ID ({vid})")];
+        let same_core = self.a.parsed.core == self.b.parsed.core;
+        if same_core && !self.a.parsed.core.is_empty() {
+            reasons.push("Same title".into());
+        }
+        reasons.extend(self.cover_reason());
+        reasons.extend(self.edition_reason());
+
+        let tier = if same_core
+            && !self.editions_differ()
+            && self.author_rel != AuthorRelation::Disjoint
+            && self.copy_suffix.is_none()
+        {
+            DuplicateTier::LikelySameWork
+        } else {
+            DuplicateTier::DifferentEditions
+        };
+        Some(PairMatch { tier, reasons })
+    }
+
+    fn classify_exact_title_match(self) -> Option<PairMatch> {
+        let year_only = self.kind == CategoryKind::Comic
+            && self.editions_differ()
+            && is_year_only_edition_diff(&self.a.merged_editions, &self.b.merged_editions);
+        if year_only && self.cover_rel == CoverRelation::Different {
+            return None;
+        }
+        if let Some(n) = self.copy_suffix {
+            return self.classify_copy_suffix(n, year_only);
+        }
+        if self.kind == CategoryKind::Comic && self.cover_rel == CoverRelation::Different {
+            return self.classify_different_comic_covers();
+        }
+
+        if self.large_comic_size_difference() {
+            let mut reasons = vec!["Same title".into()];
+            reasons.extend(self.author_reason());
+            reasons.push("Large file size difference".into());
+            return Some(PairMatch {
+                tier: DuplicateTier::NeedsReview,
+                reasons,
+            });
+        }
+
+        let tier = self.exact_title_tier(year_only);
+        if tier == DuplicateTier::LikelySameWork {
+            let mut reasons = vec![self.same_title_reason()];
+            reasons.extend(self.cover_reason());
+            if !self.a.parsed.installments.is_empty() {
+                reasons.push("Same installment".into());
+            }
+            return Some(PairMatch { tier, reasons });
+        }
+
+        let mut reasons = vec!["Same title".into()];
+        reasons.extend(self.author_reason());
+        reasons.extend(self.cover_reason());
+        Some(self.with_edition_reasons(tier, reasons))
+    }
+
+    fn classify_copy_suffix(self, n: u32, year_only: bool) -> Option<PairMatch> {
+        if self.author_rel == AuthorRelation::Disjoint || self.cover_rel == CoverRelation::Different
+        {
+            return None;
+        }
+        if n == 1 && self.copy_corroborated() {
+            let tier = self.exact_title_tier(year_only);
+            let mut reasons = vec![self.same_title_reason(), format!("Copy-like suffix ({n})")];
+            reasons.extend(self.cover_reason());
+            return Some(self.with_edition_reasons(tier, reasons));
+        }
+
+        if n != 1 && !have_strong_copy_corroboration(self.a, self.b, self.cover_rel) {
+            return None;
+        }
+        let mut reasons = vec![
+            "Same title".into(),
+            format!("Copy-like suffix ({n}) — review carefully"),
+        ];
+        reasons.extend(self.cover_reason());
+        // Copy suffixes left for review report comic progress only.
+        reasons.extend(self.edition_reason());
+        if let PairProgress::ComicEdition(r) | PairProgress::ComicReview(r) = self.progress {
             reasons.push(r);
         }
-        if let Some((pa, pb)) = cumulative_progress {
-            reasons.push(format!("Different progress ({pa} vs {pb})"));
-        }
-        return Some(PairMatch {
-            tier: novel.target_tier,
+        Some(PairMatch {
+            tier: DuplicateTier::NeedsReview,
             reasons,
+        })
+    }
+
+    fn classify_different_comic_covers(self) -> Option<PairMatch> {
+        if !self.editions_differ() {
+            return None;
+        }
+        let mut reasons = vec!["Same title".into()];
+        reasons.extend(self.author_reason());
+        reasons.push("Different covers".into());
+        Some(self.with_edition_reasons(DuplicateTier::NeedsReview, reasons))
+    }
+
+    fn large_comic_size_difference(&self) -> bool {
+        self.kind == CategoryKind::Comic
+            && self.author_rel != AuthorRelation::Disjoint
+            && self.cover_rel == CoverRelation::UnavailableOrInconclusive
+            && !self.editions_differ()
+            && matches!(self.progress, PairProgress::Compatible)
+            && file_size_ratio(self.a, self.b).is_some_and(|ratio| ratio >= 2.5)
+    }
+
+    fn exact_title_tier(&self, year_only: bool) -> DuplicateTier {
+        if self.author_rel == AuthorRelation::Disjoint {
+            return if self.cover_rel == CoverRelation::MatchStrong
+                && !matches!(self.progress, PairProgress::ComicReview(_))
+                && !year_only
+            {
+                DuplicateTier::DifferentEditions
+            } else {
+                DuplicateTier::NeedsReview
+            };
+        }
+        if year_only && self.cover_rel == CoverRelation::UnavailableOrInconclusive {
+            return DuplicateTier::NeedsReview;
+        }
+        self.edition_tier(DuplicateTier::LikelySameWork)
+    }
+
+    fn edition_tier(&self, if_same_edition: DuplicateTier) -> DuplicateTier {
+        match self.progress {
+            PairProgress::ComicReview(_) => DuplicateTier::NeedsReview,
+            PairProgress::Compatible if !self.editions_differ() => if_same_edition,
+            _ => DuplicateTier::DifferentEditions,
+        }
+    }
+
+    fn classify_fuzzy_title_match(self) -> Option<PairMatch> {
+        if self.kind == CategoryKind::Comic && self.cover_rel == CoverRelation::Different {
+            return None;
+        }
+        let corroborated = match self.author_rel {
+            AuthorRelation::Shared => true,
+            AuthorRelation::Disjoint => self.cover_rel == CoverRelation::MatchStrong,
+            AuthorRelation::Unknown => matches!(
+                self.cover_rel,
+                CoverRelation::MatchStrong | CoverRelation::MatchModerate
+            ),
+        };
+        if !corroborated && self.novel_info.is_none() {
+            return None;
+        }
+
+        let mut reasons = vec!["Similar title".into()];
+        reasons.extend(self.cover_reason());
+        reasons.extend(self.author_reason());
+        let tier = self.edition_tier(if self.cover_rel == CoverRelation::MatchStrong {
+            DuplicateTier::LikelySameWork
+        } else {
+            DuplicateTier::NeedsReview
         });
+        Some(self.with_edition_reasons(tier, reasons))
     }
 
-    if cover_rel != CoverRelation::MatchStrong {
-        return None;
-    }
+    fn classify_same_author_discovery(self) -> Option<PairMatch> {
+        if self.author_rel != AuthorRelation::Shared {
+            return None;
+        }
+        if self.kind == CategoryKind::Novel {
+            let novel = self.novel_info?;
+            let reasons = vec!["Same author".into(), novel.reason.clone()];
+            return Some(self.with_edition_reasons(novel.target_tier, reasons));
+        }
+        if self.cover_rel != CoverRelation::MatchStrong {
+            return None;
+        }
 
-    let same_core = a.parsed.core == b.parsed.core && !a.parsed.core.is_empty();
-    let editions_differ = a.merged_editions != b.merged_editions;
-    let mut reasons = vec!["Matching cover".to_string(), "Same author".to_string()];
-    if !same_core {
-        reasons.push("Different titles".to_string());
+        let same_core = self.a.parsed.core == self.b.parsed.core && !self.a.parsed.core.is_empty();
+        let mut reasons = vec!["Matching cover".into(), "Same author".into()];
+        if !same_core {
+            reasons.push("Different titles".into());
+        }
+        let tier = if same_core
+            && !self.editions_differ()
+            && matches!(self.progress, PairProgress::Compatible)
+        {
+            DuplicateTier::LikelySameWork
+        } else {
+            DuplicateTier::DifferentEditions
+        };
+        Some(self.with_edition_reasons(tier, reasons))
     }
-    if let Some(r) = diff_edition_label(&a.merged_editions, &b.merged_editions) {
-        reasons.push(r);
-    }
-    if let Some(r) = comic_prog_reason {
-        reasons.push(r);
-    }
-    let tier = if same_core
-        && !editions_differ
-        && reasons.iter().all(|r| !r.starts_with("Different progress"))
-    {
-        DuplicateTier::LikelySameWork
-    } else {
-        DuplicateTier::DifferentEditions
-    };
-    Some(PairMatch { tier, reasons })
 }
 
 fn classify_omnibus_match(

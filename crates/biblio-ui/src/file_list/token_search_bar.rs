@@ -80,7 +80,7 @@ impl Bar {
             },
         );
         batch(|| {
-            if !state.open || state.highlight.is_none() {
+            if state.highlight().is_none() {
                 self.reveal.set(None);
             }
             self.state.set(state);
@@ -105,7 +105,7 @@ impl Bar {
             let effects = state.key(key, inputs);
             taken = effects.is_some();
             if taken && matches!(key, SearchKey::ArrowDown | SearchKey::ArrowUp) {
-                reveal = state.highlight;
+                reveal = state.highlight();
             }
             effects.unwrap_or_default()
         });
@@ -222,7 +222,7 @@ pub fn token_search_bar(props: TokenSearchBarProps) -> View {
         move || {
             bar.text.with(|t| !t.is_empty())
                 || has_conditions()
-                || bar.state.with(|s| s.pending_field.is_some())
+                || bar.state.with(|s| s.pending_field().is_some())
         }
     };
 
@@ -265,7 +265,7 @@ pub fn token_search_bar(props: TokenSearchBarProps) -> View {
                     move |c, _| chip(bar, c, describe.clone()),
                 ))
                 .child(when(
-                    move || bar.state.with(|s| s.pending_field.is_some()),
+                    move || bar.state.with(|s| s.pending_field().is_some()),
                     move || pending_chip(bar),
                 ))
                 .child(
@@ -403,10 +403,10 @@ fn bind_keys(bar: Bar, focused: Signal<bool>, page: Memo<SuggestionPage>) {
         }
         let len = page.with(|p| p.rows.len());
         let has_rows = len > 0;
-        let (open, pending) = bar.state.with(|s| (s.open, s.pending_field.is_some()));
-        let tab = bar
+        let escape = bar
             .state
-            .with(|s| s.open && s.highlight_chosen && s.highlighted(len).is_some());
+            .with(|s| s.is_open() || s.pending_field().is_some());
+        let tab = bar.state.with(|s| s.highlighted(len).is_some());
         let options = || KeyOptions {
             when: When::Always,
             repeat: true,
@@ -420,7 +420,7 @@ fn bind_keys(bar: Bar, focused: Signal<bool>, page: Memo<SuggestionPage>) {
                 bar.key(SearchKey::ArrowUp);
             });
         }
-        if open || pending {
+        if escape {
             on_key_with("escape", options(), move |_| {
                 bar.key(SearchKey::Escape);
             });
@@ -524,7 +524,7 @@ fn list(
     width: Signal<Option<Points>>,
 ) -> View {
     let list_ref = element_ref();
-    let pending_field = computed(move || bar.state.with(|s| s.pending_field));
+    let pending_field = computed(move || bar.state.with(TokenSearch::pending_field));
     let first_scroll_reset = stored(true);
     effect(move || {
         bar.text.with(|_| ());
@@ -541,9 +541,7 @@ fn list(
         spawn(async move {
             next_frame().await;
             if bar.reveal.get_untracked() == Some((seq, index))
-                && bar
-                    .state
-                    .with_untracked(|s| s.open && s.highlight == Some(index))
+                && bar.state.with_untracked(|s| s.highlight() == Some(index))
             {
                 list_ref.scroll_to_index(index as u32, Percentage(0.5), px(0.0), false);
             }
