@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
 use crate::commands::remote::{delete_on_remote, ensure_access_token_for_service, load_config};
-use crate::providers::baidu_netdisk::{CancelToken, download_file_to};
+use crate::providers::baidu_netdisk::{CancelToken, DownloadRequest, download_file_to};
 use crate::services::container;
 use crate::services::upload_worker::{WrapUploadOutcome, persist_remote_parts, wrap_and_upload};
 
@@ -110,10 +110,7 @@ async fn download_one(
     download_file_to(
         &access_token,
         &fs_id,
-        &raw_temp,
-        expected,
-        CancelToken::never(),
-        |_, _| {},
+        DownloadRequest::quiet(&raw_temp, expected, CancelToken::never()),
     )
     .await
     .map_err(|e| (display_name.clone(), e.to_command_error()))?;

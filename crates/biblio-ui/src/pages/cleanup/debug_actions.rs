@@ -113,9 +113,19 @@ fn reanalyze_card(owner: Owner, backend: Backend, on_after_run: AfterRun) -> imp
     refresh();
     let after = stored(on_after_run);
 
+    let run_seq = stored(0_u64);
     let run = move || {
-        running.set(true);
-        result.set(None);
+        if running.get_untracked() {
+            return;
+        }
+        let seq = run_seq.with(|n| {
+            *n += 1;
+            *n
+        });
+        batch(|| {
+            running.set(true);
+            result.set(None);
+        });
         let call = backend.call(file_reanalyze_missing_tags);
         owner.run(|| {
             spawn(async move {
@@ -138,6 +148,9 @@ fn reanalyze_card(owner: Owner, backend: Backend, on_after_run: AfterRun) -> imp
                         }],
                     },
                 };
+                if !run_seq.with(|n| *n == seq) {
+                    return;
+                }
                 batch(|| {
                     result.set(Some(next));
                     running.set(false);
@@ -218,9 +231,19 @@ fn regenerate_covers_card(
     refresh();
     let after = stored(on_after_run);
 
+    let run_seq = stored(0_u64);
     let run = move || {
-        running.set(true);
-        result.set(None);
+        if running.get_untracked() {
+            return;
+        }
+        let seq = run_seq.with(|n| {
+            *n += 1;
+            *n
+        });
+        batch(|| {
+            running.set(true);
+            result.set(None);
+        });
         let call = backend.call(file_regenerate_missing_covers);
         owner.run(|| {
             spawn(async move {
@@ -244,6 +267,9 @@ fn regenerate_covers_card(
                         }],
                     },
                 };
+                if !run_seq.with(|n| *n == seq) {
+                    return;
+                }
                 batch(|| {
                     result.set(Some(next));
                     running.set(false);

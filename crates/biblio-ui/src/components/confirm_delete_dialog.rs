@@ -20,27 +20,40 @@ pub struct ConfirmDeleteDialogProps {
 
 /// The "Delete file?" alert.
 pub fn confirm_delete_dialog(props: ConfirmDeleteDialogProps) -> impl IntoElement {
+    let owner = Owner::current();
     let open = reader(props.open.clone());
     let file_name = reader(props.file_name.clone());
     let set_open = Handler::new(props.on_open_change.clone());
     let on_confirm = stored(props.on_confirm.clone());
     let deleting = signal(false);
+    let open_seq = stored(0_u64);
+    effect(move || {
+        let _ = open.get();
+        open_seq.with(|n| *n += 1);
+    });
 
     let confirm = move || {
         if deleting.get_untracked() {
             return;
         }
+        let seq = open_seq.with(|n| *n);
         deleting.set(true);
         let deleted = on_confirm.with(|f| f());
-        spawn(async move {
-            match deleted.await {
-                Ok(()) => set_open.call(false),
-                Err(error) => {
-                    log::error!("Failed to delete: {error}");
-                    ui::alert(format!("Failed to delete: {error}"));
+        owner.run(|| {
+            spawn(async move {
+                match deleted.await {
+                    Ok(()) => {
+                        if open_seq.with(|n| *n == seq) {
+                            set_open.call(false);
+                        }
+                    }
+                    Err(error) => {
+                        log::error!("Failed to delete: {error}");
+                        ui::alert(format!("Failed to delete: {error}"));
+                    }
                 }
-            }
-            deleting.set(false);
+                deleting.set(false);
+            })
         });
     };
     let cancel = move || {

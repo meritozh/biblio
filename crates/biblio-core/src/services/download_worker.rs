@@ -8,7 +8,7 @@ use super::transfer_events::Transfer::Download;
 use crate::{
     Services,
     commands::{remote::ensure_access_token_for_service, settings::load_path_roots},
-    providers::baidu_netdisk::{CancelSender, CancelToken, download_file_to},
+    providers::baidu_netdisk::{CancelSender, CancelToken, DownloadRequest, download_file_to},
     services::container,
 };
 use std::{
@@ -154,43 +154,20 @@ type ProgressSink = Arc<dyn Fn(u64, u64) + Send + Sync>;
 
 #[async_trait::async_trait]
 trait DownloadObject: Send + Sync {
-    async fn fetch(
-        &self,
-        fs_id: &str,
-        dest: &Path,
-        expected_size: Option<u64>,
-        cancel: CancelToken,
-        on_progress: ProgressSink,
-    ) -> Result<(), FetchError>;
+    async fn fetch(&self, fs_id: &str, request: DownloadRequest<'_>) -> Result<(), FetchError>;
 }
 
 struct BaiduDownload(Services);
 
 #[async_trait::async_trait]
 impl DownloadObject for BaiduDownload {
-    async fn fetch(
-        &self,
-        fs_id: &str,
-        dest: &Path,
-        expected_size: Option<u64>,
-        cancel: CancelToken,
-        on_progress: ProgressSink,
-    ) -> Result<(), FetchError> {
-        let mut tok_cancel = cancel.clone();
+    async fn fetch(&self, fs_id: &str, request: DownloadRequest<'_>) -> Result<(), FetchError> {
+        let mut tok_cancel = request.cancel.clone();
         let token = tokio::select! {
             _ = tok_cancel.cancelled() => return Err(FetchError::Cancelled),
             res = ensure_access_token_for_service(&self.0) => res.map_err(FetchError::Failed)?,
         };
-        match download_file_to(
-            &token,
-            fs_id,
-            dest,
-            expected_size,
-            cancel,
-            move |done, total| on_progress(done, total),
-        )
-        .await
-        {
+        match download_file_to(&token, fs_id, request).await {
             Ok(_) => Ok(()),
             Err(e) if e.is_cancelled() => Err(FetchError::Cancelled),
             Err(e) => Err(FetchError::Failed(e.to_command_error())),
@@ -383,10 +360,7 @@ async fn download(
             objects
                 .fetch(
                     id,
-                    &object,
-                    expected_wire_size,
-                    job.cancel.clone(),
-                    on_progress,
+                    DownloadRequest::new(&object, expected_wire_size, job.cancel.clone(), on_progress),
                 )
                 .await?;
             check_size(&object, file.remote_size).map_err(FetchError::Failed)?;
@@ -482,7 +456,10 @@ async fn download_split(
         });
 
         objects
-            .fetch(&id, object, part_expected, cancel.clone(), on_progress)
+            .fetch(
+                &id,
+                DownloadRequest::new(object, part_expected, cancel.clone(), on_progress),
+            )
             .await?;
         if let Some(sz) = part_expected {
             completed_wire += sz;

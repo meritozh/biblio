@@ -191,6 +191,134 @@ fn classify_author_delete_response(
     }
 }
 
+/// Selection-mode state: keeps `active` and picked `ids` in sync.
+#[derive(Clone, Copy)]
+struct SelectionState {
+    active: Signal<bool>,
+    /// The picked ids, in the order they were picked.
+    ids: Signal<Vec<i64>>,
+}
+
+impl SelectionState {
+    fn new() -> Self {
+        Self {
+            active: signal(false),
+            ids: signal(Vec::new()),
+        }
+    }
+
+    fn exit(self) {
+        batch(|| {
+            self.active.set(false);
+            self.ids.set(Vec::new());
+        });
+    }
+
+    fn toggle_mode(self) {
+        batch(|| {
+            if self.active.get_untracked() {
+                self.ids.set(Vec::new());
+            }
+            self.active.update(|on| *on = !*on);
+        });
+    }
+
+    fn toggle_row(self, id: i64) {
+        self.ids.update(|s| {
+            if let Some(at) = s.iter().position(|other| *other == id) {
+                s.remove(at);
+            } else {
+                s.push(id);
+            }
+        });
+    }
+
+    fn remove_ids(self, removed: &[i64]) {
+        self.ids.update(|s| s.retain(|id| !removed.contains(id)));
+    }
+}
+
+/// Delete dialog state: coordinates `busy`, pending `rows`, and author-choice metadata.
+#[derive(Clone, Copy)]
+struct DeleteState {
+    rows: Signal<Vec<Row>>,
+    busy: Signal<bool>,
+    mode: Signal<AuthorDeleteMode>,
+    affected: Signal<Option<i64>>,
+    affected_seq: Stored<u64>,
+    target: Signal<AuthorDeleteTarget>,
+}
+
+impl DeleteState {
+    fn new() -> Self {
+        Self {
+            rows: signal(Vec::new()),
+            busy: signal(false),
+            mode: signal(AuthorDeleteMode::Merge),
+            affected: signal(None),
+            affected_seq: stored(0),
+            target: signal(AuthorDeleteTarget::Fallback),
+        }
+    }
+
+    fn open_simple(self, rows: Vec<Row>) {
+        self.affected_seq.with(|n| *n += 1);
+        self.rows.set(rows);
+    }
+
+    fn open_author_choice(self, rows: Vec<Row>, deleting_fallback: bool) -> u64 {
+        let seq = self.affected_seq.with(|n| {
+            *n += 1;
+            *n
+        });
+        batch(|| {
+            self.mode.set(AuthorDeleteMode::Merge);
+            self.target.set(if deleting_fallback {
+                AuthorDeleteTarget::None
+            } else {
+                AuthorDeleteTarget::Fallback
+            });
+            self.affected.set(None);
+            self.rows.set(rows);
+        });
+        seq
+    }
+
+    fn set_affected(self, seq: u64, count: i64) {
+        if self.affected_seq.with(|n| *n == seq) {
+            self.affected.set(Some(count));
+        }
+    }
+
+    fn close(self) {
+        if !self.busy.get_untracked() {
+            self.affected_seq.with(|n| *n += 1);
+            self.rows.set(Vec::new());
+        }
+    }
+
+    fn begin(self) -> Option<Vec<Row>> {
+        if self.busy.get_untracked() {
+            return None;
+        }
+        let rows = self.rows.get_untracked();
+        if rows.is_empty() {
+            return None;
+        }
+        self.busy.set(true);
+        Some(rows)
+    }
+
+    fn clear_rows(self) {
+        self.affected_seq.with(|n| *n += 1);
+        self.rows.set(Vec::new());
+    }
+
+    fn finish(self) {
+        self.busy.set(false);
+    }
+}
+
 /// The management page's state (its `useState`s).
 #[derive(Clone, Copy)]
 struct Table {
@@ -216,14 +344,8 @@ struct Table {
     merge_sources: Signal<Vec<Row>>,
     merge_target: Signal<Option<PickerItem>>,
     merge_busy: Signal<bool>,
-    deleting_rows: Signal<Vec<Row>>,
-    delete_busy: Signal<bool>,
-    author_delete_mode: Signal<AuthorDeleteMode>,
-    author_delete_affected: Signal<Option<i64>>,
-    author_delete_target: Signal<AuthorDeleteTarget>,
-    selection_mode: Signal<bool>,
-    /// The picked ids, in the order they were picked.
-    selected: Signal<Vec<i64>>,
+    delete: DeleteState,
+    selection: SelectionState,
     /// The search field's live text.
     search_input: Signal<String>,
     /// The committed, trimmed name search (`""` for none).
@@ -254,13 +376,8 @@ impl Table {
             merge_sources: signal(Vec::new()),
             merge_target: signal(None),
             merge_busy: signal(false),
-            deleting_rows: signal(Vec::new()),
-            delete_busy: signal(false),
-            author_delete_mode: signal(AuthorDeleteMode::Merge),
-            author_delete_affected: signal(None),
-            author_delete_target: signal(AuthorDeleteTarget::Fallback),
-            selection_mode: signal(false),
-            selected: signal(Vec::new()),
+            delete: DeleteState::new(),
+            selection: SelectionState::new(),
             search_input: signal(String::new()),
             name_query: signal(String::new()),
         }
@@ -472,7 +589,7 @@ impl Table {
     }
 
     fn selected_rows(self) -> Vec<Row> {
-        let selected_ids = self.selected.get_untracked();
+        let selected_ids = self.selection.ids.get_untracked();
         self.rows.with_untracked(|rows| {
             rows.iter()
                 .filter(|r| selected_ids.contains(&r.id))
@@ -545,8 +662,7 @@ impl Table {
                     batch(|| {
                         self.merge_sources.set(Vec::new());
                         self.merge_target.set(None);
-                        self.selection_mode.set(false);
-                        self.selected.set(Vec::new());
+                        self.selection.exit();
                     });
                     self.refresh_after_mutation();
                 }
@@ -593,27 +709,18 @@ impl Table {
                 .iter()
                 .any(|r| normalize_catalog_name(&r.name) == fallback_key);
             let ids: Vec<i64> = rows.iter().map(|r| r.id).collect();
-            batch(|| {
-                self.author_delete_mode.set(AuthorDeleteMode::Merge);
-                self.author_delete_target.set(if deleting_fallback {
-                    AuthorDeleteTarget::None
-                } else {
-                    AuthorDeleteTarget::Fallback
-                });
-                self.author_delete_affected.set(None);
-                self.deleting_rows.set(rows);
-            });
+            let seq = self.delete.open_author_choice(rows, deleting_fallback);
             let count = self
                 .backend
                 .call(move |lib| author_affected_file_count(lib, ids));
             self.spawn(async move {
                 match count.await {
-                    Ok(n) => self.author_delete_affected.set(Some(n)),
+                    Ok(n) => self.delete.set_affected(seq, n),
                     Err(e) => log::error!("Failed to count affected files: {e}"),
                 }
             });
         } else {
-            self.deleting_rows.set(rows);
+            self.delete.open_simple(rows);
         }
     }
 
@@ -623,21 +730,14 @@ impl Table {
     }
 
     fn close_delete(self) {
-        if !self.delete_busy.get_untracked() {
-            self.deleting_rows.set(Vec::new());
-        }
+        self.delete.close();
     }
 
     /// Confirms simple deletion (Tags single/batch, or unused Authors).
     fn confirm_simple_delete(self) {
-        if self.delete_busy.get_untracked() {
+        let Some(rows) = self.delete.begin() else {
             return;
-        }
-        let rows = self.deleting_rows.get_untracked();
-        if rows.is_empty() {
-            return;
-        }
-        self.delete_busy.set(true);
+        };
         let kind = self.kind;
         let ids: Vec<i64> = rows.iter().map(|r| r.id).collect();
         let ids_copy = ids.clone();
@@ -673,14 +773,13 @@ impl Table {
                         for fid in deleted_files {
                             self.files.remove_file(fid);
                         }
-                        self.deleting_rows.set(Vec::new());
-                        self.selected.update(|s| s.retain(|id| !ids_copy.contains(id)));
+                        self.delete.clear_rows();
+                        self.selection.remove_ids(&ids_copy);
                         self.rows.update(|all| all.retain(|r| !ids_copy.contains(&r.id)));
                         self.total
                             .update(|t| *t = (*t - ids_copy.len() as i64).max(0));
                         if was_multi {
-                            self.selection_mode.set(false);
-                            self.selected.set(Vec::new());
+                            self.selection.exit();
                         }
                     });
                     self.refresh_unused_count();
@@ -696,7 +795,7 @@ impl Table {
                     ui::alert(format!("Failed to delete {}: {e}", kind.one));
                 }
             }
-            self.delete_busy.set(false);
+            self.delete.finish();
         });
     }
 
@@ -706,7 +805,7 @@ impl Table {
             for fid in deleted_files {
                 self.files.remove_file(fid);
             }
-            self.deleting_rows.set(Vec::new());
+            self.delete.clear_rows();
         });
         self.refresh_after_mutation();
         ui::alert(format!(
@@ -718,16 +817,13 @@ impl Table {
     /// Confirms used-author deletion: either merge into target (default `佚名`)
     /// or delete the author(s) together with their credited files.
     fn confirm_author_choice_delete(self) {
-        if self.delete_busy.get_untracked() {
-            return;
-        }
-        let rows = self.deleting_rows.get_untracked();
+        let rows = self.delete.rows.get_untracked();
         if rows.is_empty() {
             return;
         }
         let source_ids: Vec<i64> = rows.iter().map(|r| r.id).collect();
-        let mode = self.author_delete_mode.get_untracked();
-        let target = self.author_delete_target.get_untracked();
+        let mode = self.delete.mode.get_untracked();
+        let target = self.delete.target.get_untracked();
         if mode == AuthorDeleteMode::Merge {
             match &target {
                 AuthorDeleteTarget::None => return,
@@ -735,7 +831,9 @@ impl Table {
                 _ => {}
             }
         }
-        self.delete_busy.set(true);
+        if self.delete.begin().is_none() {
+            return;
+        }
         self.spawn(async move {
             let res: Result<DeleteWithFilesOutcome, String> = match mode {
                 AuthorDeleteMode::Merge => {
@@ -775,9 +873,8 @@ impl Table {
                         for fid in deleted_file_ids {
                             self.files.remove_file(fid);
                         }
-                        self.deleting_rows.set(Vec::new());
-                        self.selection_mode.set(false);
-                        self.selected.set(Vec::new());
+                        self.delete.clear_rows();
+                        self.selection.exit();
                     });
                     self.refresh_after_mutation();
                 }
@@ -792,20 +889,14 @@ impl Table {
                     ui::alert(format!("Failed to delete authors: {e}"));
                 }
             }
-            self.delete_busy.set(false);
+            self.delete.finish();
         });
     }
 
     /// `handleRowClick`: toggles the row in selection mode, else opens it.
     fn row_click(self, id: i64) {
-        if self.selection_mode.get_untracked() {
-            self.selected.update(|s| {
-                if let Some(at) = s.iter().position(|other| *other == id) {
-                    s.remove(at);
-                } else {
-                    s.push(id);
-                }
-            });
+        if self.selection.active.get_untracked() {
+            self.selection.toggle_row(id);
             return;
         }
         self.open.set(Some(Open::One(id)));
@@ -813,7 +904,7 @@ impl Table {
 
     /// `handleApplySelection`.
     fn apply_selection(self) {
-        let ids = self.selected.get_untracked();
+        let ids = self.selection.ids.get_untracked();
         if ids.is_empty() {
             return;
         }
@@ -822,12 +913,7 @@ impl Table {
 
     /// `toggleSelectionMode`: leaving it clears the selection.
     fn toggle_selection_mode(self) {
-        batch(|| {
-            if self.selection_mode.get_untracked() {
-                self.selected.set(Vec::new());
-            }
-            self.selection_mode.update(|on| *on = !*on);
-        });
+        self.selection.toggle_mode();
     }
 }
 
@@ -916,8 +1002,8 @@ pub(super) fn management(kind: Kind, open: Signal<Option<Open>>) -> AnyElement {
 /// Done / Filter Library / Merge / Delete (selection mode).
 fn header_actions(table: Table) -> AnyElement {
     let kind = table.kind;
-    let selection_mode = table.selection_mode;
-    let selected = table.selected;
+    let selection_mode = table.selection.active;
+    let selected = table.selection.ids;
     view()
         .flex_row()
         .items_center()
@@ -1014,7 +1100,7 @@ fn header_actions(table: Table) -> AnyElement {
 fn rows_table(table: Table) -> View {
     let rows = table.rows;
     let loading_more = table.loading_more;
-    let selection_mode = table.selection_mode;
+    let selection_mode = table.selection.active;
     view()
         .h_full()
         .rounded_md()
@@ -1076,7 +1162,7 @@ fn row_cell(table: Table, at: Position) -> impl IntoElement {
     let name = move || row.with(|r| r.as_ref().map(|r| r.name.clone()).unwrap_or_default());
     let usage = move || row.with(|r| r.as_ref().map_or(0, |r| r.usage_count));
     let editing = move || table.editing_id.get() == Some(id());
-    let checked = move || table.selected.with(|s| s.contains(&id()));
+    let checked = move || table.selection.ids.with(|s| s.contains(&id()));
 
     view()
         .flex_row()
@@ -1094,7 +1180,7 @@ fn row_cell(table: Table, at: Position) -> impl IntoElement {
             }
         })
         .hover(|s| s.bg(move || theme().muted.opacity(0.3)))
-        .child(when(table.selection_mode, move || {
+        .child(when(table.selection.active, move || {
             ui::check_box(checked)
                 .accessibility_label(move || Some(SharedString::from(format!("Select {}", name()))))
                 .on_change(move |_: &bool| table.row_click(id()))
@@ -1497,8 +1583,9 @@ fn merge_dialog(table: Table) -> impl IntoElement {
 /// Simple delete confirmation for Tags (single or batch) and unused Authors.
 fn simple_delete_dialog(table: Table) -> impl IntoElement {
     let kind = table.kind;
+    let delete = table.delete;
     let is_open = move || {
-        table.deleting_rows.with(|rows| {
+        delete.rows.with(|rows| {
             !rows.is_empty()
                 && (matches!(kind.delete_mode, DeleteMode::Unlink { .. })
                     || rows.iter().all(|r| r.usage_count == 0))
@@ -1507,7 +1594,7 @@ fn simple_delete_dialog(table: Table) -> impl IntoElement {
     ui::action_dialog(
         is_open,
         move || {
-            let rows = table.deleting_rows.get_untracked();
+            let rows = delete.rows.get_untracked();
             let (title, description) = if rows.len() == 1 {
                 (
                     kind.delete_title.to_owned(),
@@ -1529,14 +1616,14 @@ fn simple_delete_dialog(table: Table) -> impl IntoElement {
                 description: ui::modal_description(description),
                 cancel_label: "Cancel".into(),
                 action_label: Box::new(move || {
-                    if table.delete_busy.get() {
+                    if delete.busy.get() {
                         "Deleting..."
                     } else {
                         "Delete"
                     }
                     .into()
                 }),
-                action_disabled: Box::new(move || table.delete_busy.get()),
+                action_disabled: Box::new(move || delete.busy.get()),
                 destructive: true,
             }
         },
@@ -1550,8 +1637,9 @@ fn simple_delete_dialog(table: Table) -> impl IntoElement {
 /// the author(s) together with their credited files.
 fn author_choice_delete_dialog(table: Table) -> impl IntoElement {
     let kind = table.kind;
+    let delete = table.delete;
     let is_open = move || {
-        table.deleting_rows.with(|rows| {
+        delete.rows.with(|rows| {
             !rows.is_empty()
                 && matches!(kind.delete_mode, DeleteMode::AuthorChoice)
                 && rows.iter().any(|r| r.usage_count > 0)
@@ -1559,7 +1647,7 @@ fn author_choice_delete_dialog(table: Table) -> impl IntoElement {
     };
     let close = move || table.close_delete();
     ui::modal(is_open, 512.0, close, move || {
-        let rows = table.deleting_rows.get_untracked();
+        let rows = delete.rows.get_untracked();
         let fallback_key = normalize_catalog_name(FALLBACK_AUTHOR_NAME);
         let deleting_fallback = rows
             .iter()
@@ -1578,21 +1666,19 @@ fn author_choice_delete_dialog(table: Table) -> impl IntoElement {
         let who_copy = who.clone();
 
         let target_in_deleting = move || {
-            table.author_delete_target.with(|t| match t {
-                AuthorDeleteTarget::Picked(id, _) => table
-                    .deleting_rows
+            delete.target.with(|t| match t {
+                AuthorDeleteTarget::Picked(id, _) => delete
+                    .rows
                     .with(|rows| rows.iter().any(|r| r.id == *id)),
                 _ => false,
             })
         };
         let missing_merge_target = move || {
-            table
-                .author_delete_target
-                .with(|t| *t == AuthorDeleteTarget::None)
+            delete.target.with(|t| *t == AuthorDeleteTarget::None)
         };
-        let is_merge = move || table.author_delete_mode.get() == AuthorDeleteMode::Merge;
+        let is_merge = move || delete.mode.get() == AuthorDeleteMode::Merge;
         let can_confirm = move || {
-            if table.delete_busy.get() {
+            if delete.busy.get() {
                 return false;
             }
             if is_merge() {
@@ -1602,29 +1688,27 @@ fn author_choice_delete_dialog(table: Table) -> impl IntoElement {
             }
         };
         let shown_target = move || {
-            table.author_delete_target.with(|t| match t {
+            delete.target.with(|t| match t {
                 AuthorDeleteTarget::Fallback => Some(format!("{FALLBACK_AUTHOR_NAME} (Default)")),
                 AuthorDeleteTarget::Picked(_, name) => Some(name.clone()),
                 AuthorDeleteTarget::None => None,
             })
         };
         let selected_target_ids: Rc<dyn Fn() -> Vec<i64>> = Rc::new(move || {
-            table
-                .author_delete_target
-                .with(|t| match t {
-                    AuthorDeleteTarget::Picked(id, _) => vec![*id],
-                    _ => Vec::new(),
-                })
+            delete.target.with(|t| match t {
+                AuthorDeleteTarget::Picked(id, _) => vec![*id],
+                _ => Vec::new(),
+            })
         });
 
         let choice_row = |mode_value: AuthorDeleteMode, label: &'static str, desc: String| {
-            let checked = move || table.author_delete_mode.get() == mode_value;
+            let checked = move || delete.mode.get() == mode_value;
             let ring = checked;
             let dot = checked;
             radio()
                 .checked(checked)
                 .accessibility_label(label)
-                .on_change(move |_: &bool| table.author_delete_mode.set(mode_value))
+                .on_change(move |_: &bool| delete.mode.set(mode_value))
                 .flex_row()
                 .items_start()
                 .gap_2()
@@ -1679,7 +1763,7 @@ fn author_choice_delete_dialog(table: Table) -> impl IntoElement {
                 view()
                     .gap_2()
                     .child(ui::modal_title(title))
-                    .child(ui::modal_description(move || match table.author_delete_affected.get() {
+                    .child(ui::modal_description(move || match delete.affected.get() {
                         Some(n) => format!(
                             "{n} {} {who_copy}. Choose what to do with them:",
                             if n == 1 {
@@ -1705,8 +1789,8 @@ fn author_choice_delete_dialog(table: Table) -> impl IntoElement {
                         let fetcher = (kind.picker_fetcher)(table.backend);
                         let show_reset = move || {
                             !deleting_fallback
-                                && table
-                                    .author_delete_target
+                                && delete
+                                    .target
                                     .with(|t| matches!(t, AuthorDeleteTarget::Picked(..)))
                         };
                         view()
@@ -1728,17 +1812,15 @@ fn author_choice_delete_dialog(table: Table) -> impl IntoElement {
                                         "No authors defined".to_owned(),
                                         "No matching authors".to_owned(),
                                         move |item| {
-                                            table.author_delete_target.set(
-                                                AuthorDeleteTarget::Picked(item.id, item.name),
-                                            )
+                                            delete.target.set(AuthorDeleteTarget::Picked(
+                                                item.id, item.name,
+                                            ))
                                         },
                                     ))
                                     .child(when(show_reset, move || {
                                         ui::btn(Variant::Ghost, BtnSize::Sm)
                                             .on_press(move || {
-                                                table
-                                                    .author_delete_target
-                                                    .set(AuthorDeleteTarget::Fallback)
+                                                delete.target.set(AuthorDeleteTarget::Fallback)
                                             })
                                             .child(ui::btn_label(
                                                 format!("Reset to {FALLBACK_AUTHOR_NAME}"),
@@ -1772,7 +1854,7 @@ fn author_choice_delete_dialog(table: Table) -> impl IntoElement {
                 ui::modal_footer()
                     .child(
                         ui::btn(Variant::Outline, BtnSize::Default)
-                            .disabled(table.delete_busy)
+                            .disabled(delete.busy)
                             .on_press(close)
                             .child(ui::btn_label("Cancel", BtnSize::Default)),
                     )
@@ -1783,7 +1865,7 @@ fn author_choice_delete_dialog(table: Table) -> impl IntoElement {
                                 .on_press(move || table.confirm_author_choice_delete())
                                 .child(ui::btn_label(
                                     move || {
-                                        if table.delete_busy.get() {
+                                        if delete.busy.get() {
                                             "Merging..."
                                         } else {
                                             "Merge & Delete"
@@ -1798,7 +1880,7 @@ fn author_choice_delete_dialog(table: Table) -> impl IntoElement {
                                 .on_press(move || table.confirm_author_choice_delete())
                                 .child(ui::btn_label(
                                     move || {
-                                        if table.delete_busy.get() {
+                                        if delete.busy.get() {
                                             "Deleting..."
                                         } else {
                                             "Delete with files"

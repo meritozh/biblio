@@ -18,6 +18,8 @@ pub fn section() -> AnyElement {
     let storage_path = signal(None::<String>);
     let is_loading = signal(true);
     let saving = signal(false);
+    let selecting = stored(false);
+    let save_seq = stored(0_u64);
     let error = signal(None::<String>);
     let success = signal(false);
 
@@ -33,6 +35,10 @@ pub fn section() -> AnyElement {
     );
 
     let select_folder = move || {
+        if saving.get_untracked() || selecting.with(|busy| *busy) {
+            return;
+        }
+        selecting.replace(true);
         let picked = pick_paths(OpenDialog::folders().title("Select Storage Folder"));
         spawn(async move {
             let selected = match picked.await {
@@ -43,8 +49,13 @@ pub fn section() -> AnyElement {
                     None
                 }
             };
+            selecting.replace(false);
             let Some(selected) = selected else { return };
             let selected = selected.to_string_lossy().into_owned();
+            let seq = save_seq.with(|n| {
+                *n += 1;
+                *n
+            });
             batch(|| {
                 saving.set(true);
                 error.set(None);
@@ -54,17 +65,28 @@ pub fn section() -> AnyElement {
             let result = backend
                 .call(move |lib| settings_set(lib, "storage_path".into(), value))
                 .await;
+            if !save_seq.with(|n| *n == seq) {
+                saving.set(false);
+                return;
+            }
             match result {
                 Ok(()) => {
                     batch(|| {
                         storage_path.set(Some(selected));
                         success.set(true);
+                        saving.set(false);
                     });
-                    set_timeout(Duration::from_secs(3), move || success.set(false));
+                    set_timeout(Duration::from_secs(3), move || {
+                        if save_seq.with(|n| *n == seq) {
+                            success.set(false);
+                        }
+                    });
                 }
-                Err(e) => error.set(Some(translate_error(&e))),
+                Err(e) => batch(|| {
+                    error.set(Some(translate_error(&e)));
+                    saving.set(false);
+                }),
             }
-            saving.set(false);
         });
     };
 

@@ -33,7 +33,7 @@ pub fn section() -> AnyElement {
     let test_result = signal(None::<(bool, String)>);
     let saving = signal(false);
     let saved = signal(false);
-    let request_id = signal(0_u64);
+    let request_id = stored(0_u64);
     let show_api_key = signal(false);
 
     backend.run(
@@ -54,8 +54,8 @@ pub fn section() -> AnyElement {
     );
 
     let update = move |change: &dyn Fn(&mut LlmConfig)| {
+        request_id.with(|id| *id += 1);
         batch(|| {
-            request_id.update(|id| *id += 1);
             saved.set(false);
             config.update(|c| change(c));
             test_result.set(None);
@@ -65,20 +65,24 @@ pub fn section() -> AnyElement {
 
     // Both actions persist the form. Keep one in flight even when edits
     // invalidate its feedback, so an older write cannot finish last.
-    let begin = move || {
+    let begin = move |busy: Signal<bool>| {
         if testing.get_untracked() || saving.get_untracked() {
             return None;
         }
-        let id = request_id.get_untracked() + 1;
-        request_id.set(id);
-        saved.set(false);
-        test_result.set(None);
+        let id = request_id.with(|cur| {
+            *cur += 1;
+            *cur
+        });
+        batch(|| {
+            busy.set(true);
+            saved.set(false);
+            test_result.set(None);
+        });
         Some(id)
     };
 
     let handle_test = move || {
-        let Some(id) = begin() else { return };
-        testing.set(true);
+        let Some(id) = begin(testing) else { return };
         // Test the config currently on screen, not the last-saved one.
         let current = config.get_untracked();
         let result = backend.call(move |lib| async move {
@@ -91,7 +95,7 @@ pub fn section() -> AnyElement {
                 Err(e) => (false, e),
             };
             batch(|| {
-                if request_id.get_untracked() == id {
+                if request_id.with(|cur| *cur == id) {
                     test_result.set(Some(outcome));
                 }
                 testing.set(false);
@@ -100,28 +104,32 @@ pub fn section() -> AnyElement {
     };
 
     let handle_save = move || {
-        let Some(id) = begin() else { return };
-        saving.set(true);
+        let Some(id) = begin(saving) else { return };
         let current = config.get_untracked();
         let result = backend.call(move |lib| llm_config_set(lib, current));
         spawn(async move {
             let outcome = result.await;
-            if request_id.get_untracked() != id {
+            if !request_id.with(|cur| *cur == id) {
                 saving.set(false);
                 return;
             }
             match outcome {
                 Ok(()) => {
-                    saved.set(true);
+                    batch(|| {
+                        saved.set(true);
+                        saving.set(false);
+                    });
                     set_timeout(Duration::from_secs(3), move || {
-                        if request_id.get_untracked() == id {
+                        if request_id.with(|cur| *cur == id) {
                             saved.set(false);
                         }
                     });
                 }
-                Err(e) => test_result.set(Some((false, e))),
+                Err(e) => batch(|| {
+                    test_result.set(Some((false, e)));
+                    saving.set(false);
+                }),
             }
-            saving.set(false);
         });
     };
 

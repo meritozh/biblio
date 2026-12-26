@@ -30,14 +30,13 @@ struct Objects(mpsc::UnboundedSender<Fetch>);
 
 #[async_trait::async_trait]
 impl DownloadObject for Objects {
-    async fn fetch(
-        &self,
-        id: &str,
-        dest: &Path,
-        _expected_size: Option<u64>,
-        mut cancel: CancelToken,
-        on_progress: ProgressSink,
-    ) -> Result<(), FetchError> {
+    async fn fetch(&self, id: &str, request: DownloadRequest<'_>) -> Result<(), FetchError> {
+        let DownloadRequest {
+            dest,
+            expected_size: _,
+            mut cancel,
+            on_progress,
+        } = request;
         fs::write(dest, b"incomplete").unwrap();
         let (response, receiver) = oneshot::channel();
         self.0

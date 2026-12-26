@@ -54,6 +54,7 @@ fn seed(file: &FileEntry) -> MetadataFormValues {
 
 /// The dialog (`max-w-md`). Pressing outside and Escape do not close it.
 pub fn edit_file_dialog(props: EditFileDialogProps) -> impl IntoElement {
+    let owner = Owner::current();
     let backend = backend();
     let open = reader(props.open.clone());
     let file = reader(props.file.clone());
@@ -61,6 +62,7 @@ pub fn edit_file_dialog(props: EditFileDialogProps) -> impl IntoElement {
     let on_save = stored(props.on_save.clone());
     let saving = signal(false);
     let resolving_fallback = signal(false);
+    let session_seq = stored(0_u64);
     let values = signal(MetadataFormValues {
         progress: Some(String::new()),
         ..MetadataFormValues::default()
@@ -72,7 +74,13 @@ pub fn edit_file_dialog(props: EditFileDialogProps) -> impl IntoElement {
     // volume). A rerun drops the last fetch. Edits made while the fetch was
     // out stay: the details then only add the metadata.
     effect(move || {
-        let (Some(file), true) = (file.get(), open.get()) else {
+        let is_open = open.get();
+        let current = file.get();
+        let seq = session_seq.with(|n| {
+            *n += 1;
+            *n
+        });
+        let (Some(file), true) = (current, is_open) else {
             return;
         };
         let seeded = seed(&file);
@@ -81,6 +89,9 @@ pub fn edit_file_dialog(props: EditFileDialogProps) -> impl IntoElement {
         spawn(async move {
             match details.await {
                 Ok(details) => {
+                    if !session_seq.with(|n| *n == seq) {
+                        return;
+                    }
                     let metadata: Vec<MetadataValue> = details
                         .metadata
                         .into_iter()
@@ -120,17 +131,24 @@ pub fn edit_file_dialog(props: EditFileDialogProps) -> impl IntoElement {
         if saving.get_untracked() || values.with_untracked(|v| v.author_ids.is_empty()) {
             return;
         }
+        let seq = session_seq.with(|n| *n);
         saving.set(true);
         let saved = on_save.with(|f| f((file.id, values.get_untracked())));
-        spawn(async move {
-            match saved.await {
-                Ok(()) => set_open.call(false),
-                Err(error) => {
-                    log::error!("Failed to save: {error}");
-                    ui::alert(format!("Failed to save: {error}"));
+        owner.run(|| {
+            spawn(async move {
+                match saved.await {
+                    Ok(()) => {
+                        if session_seq.with(|n| *n == seq) {
+                            set_open.call(false);
+                        }
+                    }
+                    Err(error) => {
+                        log::error!("Failed to save: {error}");
+                        ui::alert(format!("Failed to save: {error}"));
+                    }
                 }
-            }
-            saving.set(false);
+                saving.set(false);
+            })
         });
     };
     let close = move || set_open.call(false);
@@ -153,21 +171,28 @@ pub fn edit_file_dialog(props: EditFileDialogProps) -> impl IntoElement {
         if resolving_fallback.get_untracked() {
             return;
         }
+        let seq = session_seq.with(|n| *n);
         resolving_fallback.set(true);
         let call = backend.call(|lib| author_get_or_create(lib, FALLBACK_AUTHOR_NAME.to_owned()));
-        spawn(async move {
-            match call.await {
-                Ok(author) => values.update(|v| {
-                    if !v.author_ids.contains(&author.id) {
-                        v.author_ids.push(author.id);
+        owner.run(|| {
+            spawn(async move {
+                match call.await {
+                    Ok(author) => {
+                        if session_seq.with(|n| *n == seq) {
+                            values.update(|v| {
+                                if !v.author_ids.contains(&author.id) {
+                                    v.author_ids.push(author.id);
+                                }
+                            });
+                        }
                     }
-                }),
-                Err(error) => {
-                    log::error!("Failed to resolve fallback author: {error}");
-                    ui::alert(format!("Failed to resolve fallback author: {error}"));
+                    Err(error) => {
+                        log::error!("Failed to resolve fallback author: {error}");
+                        ui::alert(format!("Failed to resolve fallback author: {error}"));
+                    }
                 }
-            }
-            resolving_fallback.set(false);
+                resolving_fallback.set(false);
+            })
         });
     };
 

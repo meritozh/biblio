@@ -87,6 +87,40 @@ pub(super) async fn get_download_dlink_with_base(
         .ok_or_else(|| BaiduError::new(BaiduErrorKind::NotFound, "Baidu filemetas returned no dlink"))
 }
 
+/// Destination, expected size, cancellation, and progress sink for a Baidu download.
+pub struct DownloadRequest<'a> {
+    pub dest: &'a Path,
+    pub expected_size: Option<u64>,
+    pub cancel: CancelToken,
+    pub on_progress: Arc<dyn Fn(u64, u64) + Send + Sync>,
+}
+
+impl<'a> DownloadRequest<'a> {
+    pub fn new(
+        dest: &'a Path,
+        expected_size: Option<u64>,
+        cancel: CancelToken,
+        on_progress: Arc<dyn Fn(u64, u64) + Send + Sync>,
+    ) -> Self {
+        Self {
+            dest,
+            expected_size,
+            cancel,
+            on_progress,
+        }
+    }
+
+    pub fn quiet(dest: &'a Path, expected_size: Option<u64>, cancel: CancelToken) -> Self {
+        Self::new(dest, expected_size, cancel, Arc::new(|_, _| {}))
+    }
+}
+
+struct FetchSource<'a> {
+    access_token: &'a str,
+    fetcher: DlinkFetcher,
+    can_refresh: bool,
+}
+
 /// Stream the file at `dlink` to `dest` without buffering the whole file in RAM.
 #[cfg(test)]
 pub(super) async fn download_to(access_token: &str, dlink: &str, dest: &Path) -> Result<u64, BaiduError> {
@@ -96,14 +130,13 @@ pub(super) async fn download_to(access_token: &str, dlink: &str, dest: &Path) ->
         Box::pin(async move { Ok(link) })
     });
     download_with_fetcher(
-        access_token,
-        fetcher,
-        false,
-        dest,
-        None,
-        CancelToken::never(),
+        FetchSource {
+            access_token,
+            fetcher,
+            can_refresh: false,
+        },
+        DownloadRequest::quiet(dest, None, CancelToken::never()),
         DownloadTuning::default(),
-        |_, _| {},
     )
     .await
 }
@@ -115,10 +148,7 @@ pub(super) async fn download_to(access_token: &str, dlink: &str, dest: &Path) ->
 pub async fn download_file_to(
     access_token: &str,
     fs_id: &str,
-    dest: &Path,
-    expected_size: Option<u64>,
-    cancel: CancelToken,
-    on_progress: impl Fn(u64, u64) + Send + Sync + 'static,
+    request: DownloadRequest<'_>,
 ) -> Result<u64, BaiduError> {
     let base = pan_api_base();
     let token = access_token.to_string();
@@ -130,14 +160,13 @@ pub async fn download_file_to(
         Box::pin(async move { get_download_dlink_with_base(&token, &id, &base, cancel_tok).await })
     });
     download_with_fetcher(
-        access_token,
-        fetcher,
-        true,
-        dest,
-        expected_size,
-        cancel,
+        FetchSource {
+            access_token,
+            fetcher,
+            can_refresh: true,
+        },
+        request,
         DownloadTuning::default(),
-        on_progress,
     )
     .await
 }
@@ -270,17 +299,23 @@ fn part_path_for(dest: &Path) -> PathBuf {
     dest.with_extension(format!("{ext}.part"))
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn download_with_fetcher(
-    access_token: &str,
-    fetcher: DlinkFetcher,
-    can_refresh: bool,
-    dest: &Path,
-    expected_size: Option<u64>,
-    mut cancel: CancelToken,
+    source: FetchSource<'_>,
+    request: DownloadRequest<'_>,
     tuning: DownloadTuning,
-    on_progress: impl Fn(u64, u64) + Send + Sync + 'static,
 ) -> Result<u64, BaiduError> {
+    let FetchSource {
+        access_token,
+        fetcher,
+        can_refresh,
+    } = source;
+    let DownloadRequest {
+        dest,
+        expected_size,
+        mut cancel,
+        on_progress: progress_cb,
+    } = request;
+
     if cancel.is_cancelled() {
         return Err(BaiduError::cancelled());
     }
@@ -292,7 +327,6 @@ async fn download_with_fetcher(
     let shared_dlink = Arc::new(SharedDlink::init(fetcher, can_refresh, &mut cancel).await?);
     let part_path = part_path_for(dest);
     let mut part_guard = PartGuard::new(part_path.clone());
-    let progress_cb: Arc<dyn Fn(u64, u64) + Send + Sync> = Arc::new(on_progress);
 
     // Probe attempt loop: negotiates Range support, total length, and
     // handles early 403/5xx/stall errors before committing to single vs multi-range.
@@ -1041,17 +1075,21 @@ mod tests {
         let last_progress = Arc::new(AtomicU64::new(0));
         let lp = last_progress.clone();
         let got = download_with_fetcher(
-            "tok",
-            fetcher,
-            true,
-            &dest,
-            Some(payload.len() as u64),
-            CancelToken::never(),
-            fast_tuning(),
-            move |done, total| {
-                assert!(done <= total);
-                lp.fetch_max(done, Ordering::SeqCst);
+            FetchSource {
+                access_token: "tok",
+                fetcher,
+                can_refresh: true,
             },
+            DownloadRequest::new(
+                &dest,
+                Some(payload.len() as u64),
+                CancelToken::never(),
+                Arc::new(move |done, total| {
+                    assert!(done <= total);
+                    lp.fetch_max(done, Ordering::SeqCst);
+                }),
+            ),
+            fast_tuning(),
         )
         .await
         .unwrap();
@@ -1121,14 +1159,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let dest = dir.path().join("resumed.bin");
         let got = download_with_fetcher(
-            "tok",
-            fetcher,
-            true,
-            &dest,
-            None,
-            CancelToken::never(),
+            FetchSource {
+                access_token: "tok",
+                fetcher,
+                can_refresh: true,
+            },
+            DownloadRequest::quiet(&dest, None, CancelToken::never()),
             fast_tuning(),
-            |_, _| {},
         )
         .await
         .unwrap();
@@ -1167,14 +1204,13 @@ mod tests {
         });
 
         let err = download_with_fetcher(
-            "tok",
-            fetcher,
-            false,
-            &dest,
-            Some(1_000_000),
-            token,
+            FetchSource {
+                access_token: "tok",
+                fetcher,
+                can_refresh: false,
+            },
+            DownloadRequest::quiet(&dest, Some(1_000_000), token),
             fast_tuning(),
-            |_, _| {},
         )
         .await
         .unwrap_err();
@@ -1215,14 +1251,13 @@ mod tests {
         let err = tokio::time::timeout(
             Duration::from_secs(1),
             download_with_fetcher(
-                "tok",
-                fetcher,
-                true,
-                &dest,
-                None,
-                token,
+                FetchSource {
+                    access_token: "tok",
+                    fetcher,
+                    can_refresh: true,
+                },
+                DownloadRequest::quiet(&dest, None, token),
                 fast_tuning(),
-                |_, _| {},
             ),
         )
         .await
@@ -1273,14 +1308,13 @@ mod tests {
         let err = tokio::time::timeout(
             Duration::from_secs(1),
             download_with_fetcher(
-                "tok",
-                fetcher,
-                true,
-                &dest,
-                None,
-                token,
+                FetchSource {
+                    access_token: "tok",
+                    fetcher,
+                    can_refresh: true,
+                },
+                DownloadRequest::quiet(&dest, None, token),
                 fast_tuning(),
-                |_, _| {},
             ),
         )
         .await

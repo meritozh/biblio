@@ -83,6 +83,7 @@ fn thumb(url: Option<String>) -> View {
 
 /// `GalgameVndbPanel` for the item at `path`.
 pub(super) fn vndb_panel(ctrl: ImportController, path: String, item: ReadSignal<FileItem>) -> View {
+    let owner = Owner::current();
     let backend = backend();
     let initial = item.with_untracked(|i| {
         if i.form_values.display_name.is_empty() {
@@ -99,48 +100,59 @@ pub(super) fn vndb_panel(ctrl: ImportController, path: String, item: ReadSignal<
     let searching = signal(false);
     let error = signal(None::<String>);
     let applying = signal(None::<String>);
+    let apply_seq = stored(0_u64);
 
     let run_search = move |q: String| {
+        apply_seq.with(|n| *n += 1);
+        applying.set(None);
         let trimmed = q.trim().to_owned();
         if trimmed.is_empty() {
             candidates.set(Some(Vec::new()));
             return;
         }
-        searching.set(true);
-        error.set(None);
-        backend.run(
-            move |_| vndb_search(trimmed),
-            move |found| {
-                let list = found
-                    .into_iter()
-                    .map(|c| Candidate {
-                        id: c.id,
-                        title: c.title,
-                        alttitle: c.alttitle,
-                        image_url: c.image_url,
-                        thumbnail: c.thumbnail,
-                        released: c.released,
-                        developers: c.developers,
-                    })
-                    .collect();
-                batch(|| {
-                    candidates.set(Some(list));
-                    searching.set(false);
-                });
-            },
-            move |e| {
-                batch(|| {
-                    error.set(Some(e));
-                    candidates.set(Some(Vec::new()));
-                    searching.set(false);
-                });
-            },
-        );
+        batch(|| {
+            searching.set(true);
+            error.set(None);
+        });
+        owner.run(|| {
+            backend.run(
+                move |_| vndb_search(trimmed),
+                move |found| {
+                    let list = found
+                        .into_iter()
+                        .map(|c| Candidate {
+                            id: c.id,
+                            title: c.title,
+                            alttitle: c.alttitle,
+                            image_url: c.image_url,
+                            thumbnail: c.thumbnail,
+                            released: c.released,
+                            developers: c.developers,
+                        })
+                        .collect();
+                    batch(|| {
+                        candidates.set(Some(list));
+                        searching.set(false);
+                    });
+                },
+                move |e| {
+                    batch(|| {
+                        error.set(Some(e));
+                        candidates.set(Some(Vec::new()));
+                        searching.set(false);
+                    });
+                },
+            )
+        });
     };
     // Once, on mount.
     run_search(query.get_untracked());
 
     let apply = move |c: Candidate| {
+        let seq = apply_seq.with(|n| {
+            *n += 1;
+            *n
+        });
         applying.set(Some(c.id.clone()));
         let mut next: MetadataFormValues = item.with_untracked(|i| i.form_values.clone());
         apply_candidate_fields(&mut next, &c);
@@ -150,23 +162,28 @@ pub(super) fn vndb_panel(ctrl: ImportController, path: String, item: ReadSignal<
             .map(|url| backend.call(move |_| vndb_fetch_cover(url)));
         let developer = c.developers.first().map(|d| d.trim().to_owned());
         let path = path.clone();
-        spawn(async move {
-            if let Some(cover) = cover {
-                match cover.await {
-                    Ok(cover) => {
-                        next.cover_data = Some(cover.data);
-                        next.cover_mime_type = Some(cover.mime_type);
-                        next.cover_removed = false;
-                        next.staged_cover_path = None;
+        owner.run(|| {
+            spawn(async move {
+                if let Some(cover) = cover {
+                    match cover.await {
+                        Ok(cover) => {
+                            next.cover_data = Some(cover.data);
+                            next.cover_mime_type = Some(cover.mime_type);
+                            next.cover_removed = false;
+                            next.staged_cover_path = None;
+                        }
+                        Err(e) => log::error!("VNDB cover fetch failed: {e}"),
                     }
-                    Err(e) => log::error!("VNDB cover fetch failed: {e}"),
                 }
-            }
-            ctrl.form_change(&path, next);
-            if let Some(dev) = developer.filter(|d| !d.is_empty()) {
-                ctrl.approve_suggested_author(path, dev);
-            }
-            applying.set(None);
+                if !apply_seq.with(|n| *n == seq) {
+                    return;
+                }
+                ctrl.form_change(&path, next);
+                if let Some(dev) = developer.filter(|d| !d.is_empty()) {
+                    ctrl.approve_suggested_author(path, dev);
+                }
+                applying.set(None);
+            })
         });
     };
 
