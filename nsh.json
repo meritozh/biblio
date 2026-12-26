@@ -1,4 +1,7 @@
 {
+  "application": {
+    "quitMode": "lastWindowClosed"
+  },
   "build": 1,
   "icon": "assets/app-icon.png",
   "id": "io.augite.biblio",

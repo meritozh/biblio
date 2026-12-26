@@ -17,10 +17,12 @@ pub mod ui;
 
 use nsh_base::theme;
 use nsh_core::{
-    desktop::{TitleBarOptions, TitleBarStyle, WindowAttributes},
+    desktop::{QuitMode, TitleBarOptions, TitleBarStyle, WindowAttributes},
     element::{
         Root,
-        desktop::{on_app_quit, window as app_window},
+        desktop::{
+            WindowRef, current_window, on_app_quit, on_reopen, set_quit_mode, window as app_window,
+        },
     },
     prelude::*,
 };
@@ -53,6 +55,11 @@ pub fn assets() -> &'static [nsh_core::element::AssetFile] {
     assets!()
 }
 
+#[derive(Debug, Clone, PartialEq, Props)]
+struct AppInProps {
+    directory: Prop<SharedString>,
+}
+
 /// The app's root (`nsh.json` `"root"`): the main window over the library
 /// in `BIBLIO_CONFIG_DIR`, or else in the app's data directory
 /// (`~/Library/Application Support/io.augite.biblio` on macOS).
@@ -61,6 +68,29 @@ pub fn App() -> impl IntoElement {
     let directory = std::env::var_os("BIBLIO_CONFIG_DIR")
         .map(std::path::PathBuf::from)
         .or_else(data_dir);
+    app_shell(directory)
+}
+
+#[component]
+fn AppIn(props: AppInProps) -> impl IntoElement {
+    let directory = std::path::PathBuf::from(props.directory.get_untracked().as_ref());
+    app_shell(Some(directory))
+}
+
+fn app_shell(directory: Option<std::path::PathBuf>) -> impl IntoElement {
+    // Quit when the last window closes instead of leaving a windowless
+    // process sitting in the macOS Dock.
+    set_quit_mode(QuitMode::LastWindowClosed);
+
+    // Keep a handle to the live main window so clicking the Dock icon while
+    // it is minimized or behind other apps restores and focuses it.
+    let main_window: Stored<Option<WindowRef>> = stored(None);
+    on_reopen(move || {
+        if let Some(window) = main_window.try_with(|w| w.clone()).flatten() {
+            window.focus();
+        }
+    });
+
     // The reader's write lane, drained as the app quits so the last reading
     // position is saved.
     let writes = reader::ReaderWrites::new();
@@ -92,14 +122,21 @@ pub fn App() -> impl IntoElement {
         .id("main")
         .default_size(Size::new(px(1280.0), px(800.0)))
         .attributes(attributes)
-        .content(move || match &directory {
-            Some(directory) => library_window(directory),
-            None => view()
-                .flex_1()
-                .items_center()
-                .justify_center()
-                .child(ui::muted("Cannot locate the application data directory"))
-                .into_element(),
+        .content(move || {
+            let window = current_window();
+            main_window.replace(Some(window));
+            cleanup(move || {
+                let _ = main_window.try_with(|w| *w = None);
+            });
+            match &directory {
+                Some(directory) => library_window(directory),
+                None => view()
+                    .flex_1()
+                    .items_center()
+                    .justify_center()
+                    .child(ui::muted("Cannot locate the application data directory"))
+                    .into_element(),
+            }
         })
 }
 
@@ -196,6 +233,20 @@ pub fn root_with_reader_writes(
 /// fonts), given here.
 pub fn app_root() -> Result<Root, &'static str> {
     with_theme(Root::of::<App>())
+}
+
+/// [`App`] pointed at a specific library directory without mutating process
+/// environment variables. For headless lifecycle tests.
+#[doc(hidden)]
+pub fn app_root_in(directory: &std::path::Path) -> Result<Root, &'static str> {
+    let path: SharedString = directory
+        .to_str()
+        .ok_or("The configuration path is not valid UTF-8")?
+        .to_owned()
+        .into();
+    with_theme(Root::new::<AppIn>(move || AppInProps {
+        directory: path.clone().into(),
+    }))
 }
 
 fn build_root(directory: &std::path::Path, setup: SharedString) -> Result<Root, &'static str> {
