@@ -33,6 +33,7 @@ pub fn section() -> AnyElement {
     let test_result = signal(None::<(bool, String)>);
     let saving = signal(false);
     let saved = signal(false);
+    let request_id = signal(0_u64);
     let show_api_key = signal(false);
 
     backend.run(
@@ -54,17 +55,30 @@ pub fn section() -> AnyElement {
 
     let update = move |change: &dyn Fn(&mut LlmConfig)| {
         batch(|| {
+            request_id.update(|id| *id += 1);
+            saved.set(false);
             config.update(|c| change(c));
             test_result.set(None);
         })
     };
     let disabled = move || !config.with(|c| c.enabled);
 
+    // Both actions persist the form. Keep one in flight even when edits
+    // invalidate its feedback, so an older write cannot finish last.
+    let begin = move || {
+        if testing.get_untracked() || saving.get_untracked() {
+            return None;
+        }
+        let id = request_id.get_untracked() + 1;
+        request_id.set(id);
+        saved.set(false);
+        test_result.set(None);
+        Some(id)
+    };
+
     let handle_test = move || {
-        batch(|| {
-            testing.set(true);
-            test_result.set(None);
-        });
+        let Some(id) = begin() else { return };
+        testing.set(true);
         // Test the config currently on screen, not the last-saved one.
         let current = config.get_untracked();
         let result = backend.call(move |lib| async move {
@@ -77,25 +91,33 @@ pub fn section() -> AnyElement {
                 Err(e) => (false, e),
             };
             batch(|| {
-                test_result.set(Some(outcome));
+                if request_id.get_untracked() == id {
+                    test_result.set(Some(outcome));
+                }
                 testing.set(false);
             });
         });
     };
 
     let handle_save = move || {
-        batch(|| {
-            saving.set(true);
-            saved.set(false);
-            test_result.set(None);
-        });
+        let Some(id) = begin() else { return };
+        saving.set(true);
         let current = config.get_untracked();
         let result = backend.call(move |lib| llm_config_set(lib, current));
         spawn(async move {
-            match result.await {
+            let outcome = result.await;
+            if request_id.get_untracked() != id {
+                saving.set(false);
+                return;
+            }
+            match outcome {
                 Ok(()) => {
                     saved.set(true);
-                    set_timeout(Duration::from_secs(3), move || saved.set(false));
+                    set_timeout(Duration::from_secs(3), move || {
+                        if request_id.get_untracked() == id {
+                            saved.set(false);
+                        }
+                    });
                 }
                 Err(e) => test_result.set(Some((false, e))),
             }
@@ -236,7 +258,7 @@ pub fn section() -> AnyElement {
                                 .child(
                                     ui::btn(Variant::Outline, BtnSize::Sm)
                                         .accessibility_label("Test Connection")
-                                        .disabled(move || disabled() || testing.get())
+                                        .disabled(move || disabled() || testing.get() || saving.get())
                                         .on_press(handle_test)
                                         .child(dynamic(move || {
                                             if testing.get() {
@@ -273,7 +295,7 @@ pub fn section() -> AnyElement {
                                 .child(
                                     ui::btn(Variant::Default, BtnSize::Sm)
                                         .accessibility_label("Save")
-                                        .disabled(saving)
+                                        .disabled(move || saving.get() || testing.get())
                                         .on_press(handle_save)
                                         .child(dynamic(move || {
                                             if saving.get() {

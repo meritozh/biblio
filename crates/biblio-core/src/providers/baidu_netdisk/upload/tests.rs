@@ -243,7 +243,11 @@ async fn prehashed_upload_uses_locateupload_host_and_reports_uploadid() {
         &base,
         CancelToken::never(),
         move |uid| {
-            *seen_uid_cb.lock().unwrap() = Some(uid.to_string());
+            let seen = seen_uid_cb.clone();
+            async move {
+                tokio::task::yield_now().await;
+                *seen.lock().unwrap() = Some(uid);
+            }
         },
         |_, _, _| {},
     )
@@ -271,7 +275,7 @@ async fn prehashed_upload_honors_cancellation() {
         "http://127.0.0.1:1",
         "http://127.0.0.1:1",
         token,
-        |_| {},
+        async |_| {},
         |_, _, _| {},
     )
     .await

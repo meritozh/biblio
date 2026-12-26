@@ -224,11 +224,11 @@ pub struct RemoteUploadProgressEvent {
     pub phase: Option<String>,
 }
 
-pub(crate) fn spawn(app: Services) -> UploadQueue {
+pub(crate) fn spawn(app: Services, workers: &tokio_util::task::TaskTracker) -> UploadQueue {
     let (tx, rx) = unbounded_channel::<UploadJob>();
     let flights: InFlightUploads = Arc::new(Mutex::new(HashMap::new()));
     let next_id = Arc::new(AtomicU64::new(1));
-    tokio::spawn(run(app, rx));
+    workers.spawn(run(app, rx));
     UploadQueue {
         jobs: tx,
         flights,
@@ -238,6 +238,9 @@ pub(crate) fn spawn(app: Services) -> UploadQueue {
 
 async fn run(app: Services, mut rx: UnboundedReceiver<UploadJob>) {
     while let Some(job) = rx.recv().await {
+        if rx.is_closed() {
+            break;
+        }
         let should_run = {
             let mut flights = job.flights.lock().unwrap();
             if job.cancel.is_cancelled() {
@@ -816,7 +819,6 @@ async fn wrap_and_upload_inner(
 
     let tmp = transfer_dir.join(&temp_name);
     let remote_path = format!("{app_root}/{relative_path}");
-    let pool_uid = pool.clone();
     let result = upload_prehashed_to_remote(
         services,
         &tmp,
@@ -825,19 +827,9 @@ async fn wrap_and_upload_inner(
         block_list,
         ciphertext_size,
         cancel.clone(),
-        move |uid| {
+        |uid| async move {
             if use_checkpoint {
-                let p = pool_uid.clone();
-                let u = uid.to_string();
-                tokio::spawn(async move {
-                    let _ = sqlx::query(
-                        "UPDATE remote_upload_checkpoints SET current_upload_id = ?, updated_at = datetime('now') WHERE file_id = ?",
-                    )
-                    .bind(u)
-                    .bind(exclude_file_id)
-                    .execute(&p)
-                    .await;
-                });
+                record_upload_id(pool, exclude_file_id, &uid).await;
             }
         },
         |phase, done, total| {
@@ -868,6 +860,19 @@ async fn wrap_and_upload_inner(
                 Err(UploadError::Failed(e.to_command_error()))
             }
         }
+    }
+}
+
+async fn record_upload_id(pool: &sqlx::SqlitePool, file_id: i64, uid: &str) {
+    if let Err(error) = sqlx::query(
+        "UPDATE remote_upload_checkpoints SET current_upload_id = ?, updated_at = datetime('now') WHERE file_id = ?",
+    )
+    .bind(uid)
+    .bind(file_id)
+    .execute(pool)
+    .await
+    {
+        eprintln!("Failed to checkpoint upload for file {file_id}: {error}");
     }
 }
 
@@ -1113,7 +1118,6 @@ async fn wrap_and_upload_split(
         let remote_path = format!("{app_root}/{object_name}");
         let part_len = len as i64;
         let base = completed_plaintext;
-        let pool_uid = pool.clone();
 
         let result = upload_prehashed_to_remote(
             services,
@@ -1123,19 +1127,9 @@ async fn wrap_and_upload_split(
             block_list,
             ciphertext_size,
             cancel.clone(),
-            move |uid| {
+            |uid| async move {
                 if use_checkpoint {
-                    let p = pool_uid.clone();
-                    let u = uid.to_string();
-                    tokio::spawn(async move {
-                        let _ = sqlx::query(
-                            "UPDATE remote_upload_checkpoints SET current_upload_id = ?, updated_at = datetime('now') WHERE file_id = ?",
-                        )
-                        .bind(u)
-                        .bind(exclude_file_id)
-                        .execute(&p)
-                        .await;
-                    });
+                    record_upload_id(pool, exclude_file_id, &uid).await;
                 }
             },
             |phase, done, ph_total| {

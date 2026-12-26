@@ -7,10 +7,7 @@
 //! as the manual `oob` token fallback.
 
 use serde::{Deserialize, Serialize};
-use std::sync::{
-    Arc,
-    atomic::{AtomicU64, Ordering},
-};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use tokio::sync::Mutex as AsyncMutex;
 
@@ -350,11 +347,10 @@ pub async fn remote_get_oob_authorize_url(
 
 #[allow(clippy::too_many_arguments)]
 async fn verify_and_save_login(
-    pool: &sqlx::SqlitePool,
-    auth_lock: Option<(&AsyncMutex<()>, &AtomicU64)>,
+    app: &crate::Services,
+    mut cancel: CancelToken,
     app_key: String,
     secret_key: Option<String>,
-    redirect_uri: Option<String>,
     access_token: String,
     refresh_token: Option<String>,
     expires_in_secs: i64,
@@ -369,28 +365,26 @@ async fn verify_and_save_login(
         return Err("Access token is required".into());
     }
 
-    // Verify token online before persisting `enabled = true`.
-    let info = get_account_info(&access_token)
-        .await
-        .map_err(|e| e.to_command_error())?;
-    let quota = get_quota(&access_token).await.ok();
-
-    let _cfg_guard = match auth_lock {
-        Some((lock, _)) => Some(lock.lock().await),
-        None => None,
+    // Cancellation can interrupt HTTP and lock contention. Once the write
+    // starts, finish it and report its actual outcome to the caller.
+    let (info, quota, _cfg_guard) = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Err(BaiduError::cancelled().message),
+        result = async {
+            let info = get_account_info(&access_token)
+                .await
+                .map_err(|e| e.to_command_error())?;
+            let quota = get_quota(&access_token).await.ok();
+            Ok::<_, String>((info, quota, app.auth_config_lock.lock().await))
+        } => result?,
     };
-    if let Some((_, auth_gen)) = auth_lock {
-        auth_gen.fetch_add(1, Ordering::SeqCst);
-    }
-
+    app.auth_generation.fetch_add(1, Ordering::SeqCst);
+    let pool = &app.pool;
     let mut cfg = load_config(pool).await;
     cfg.enabled = true;
     cfg.app_key = app_key;
     if let Some(sk) = secret_key {
         cfg.secret_key = sk.trim().to_string();
-    }
-    if let Some(uri) = redirect_uri.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
-        cfg.redirect_uri = uri;
     }
     cfg.access_token = access_token;
     cfg.refresh_token = refresh_token.unwrap_or_default();
@@ -420,10 +414,9 @@ pub async fn remote_login(
     app_root: Option<String>,
 ) -> Result<RemoteConfig, String> {
     verify_and_save_login(
-        &app.pool,
-        Some((&app.auth_config_lock, &app.auth_generation)),
+        &app,
+        CancelToken::never(),
         app_key,
-        None,
         None,
         access_token,
         None,
@@ -475,11 +468,10 @@ pub async fn remote_login_with_code(
     let expires_in = resp.expires_in.filter(|&v| v > 0).unwrap_or(2_592_000);
 
     verify_and_save_login(
-        &app.pool,
-        Some((&app.auth_config_lock, &app.auth_generation)),
+        &app,
+        CancelToken::never(),
         app_key,
         Some(secret_key),
-        None,
         access_token,
         refresh_token,
         expires_in,
@@ -499,57 +491,37 @@ pub async fn remote_oauth_start(
     redirect_uri: Option<String>,
     app_root: Option<String>,
 ) -> Result<OAuthStartResult, String> {
-    if let Some(prev) = app.oauth_cancel.lock().await.take() {
-        prev.cancel.cancel();
-    }
-
-    let pool = app.pool.clone();
-    let (effective_app_key, effective_secret, configured_redirect, effective_root) = {
+    // Serialize replacement through listener release, bind and registration.
+    let mut pending = app.oauth_cancel.lock().await;
+    stop_oauth(&mut pending).await;
+    let pool = &app.pool;
+    let uri = match redirect_uri.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(uri) => uri.to_owned(),
+        None => load_config(pool).await.redirect_uri,
+    };
+    let server = BoundCallbackServer::bind(&uri)
+        .await
+        .map_err(|e| e.to_command_error())?;
+    let (effective_app_key, effective_secret, effective_root) = {
         let _cfg_guard = app.auth_config_lock.lock().await;
-        let cfg = load_config(&pool).await;
-        let effective_app_key = if app_key.trim().is_empty() {
-            cfg.app_key.trim().to_string()
-        } else {
-            app_key.trim().to_string()
-        };
+        let mut cfg = load_config(pool).await;
+        if !app_key.trim().is_empty() {
+            cfg.app_key = app_key.trim().to_owned();
+        }
+        let effective_app_key = cfg.app_key.trim().to_owned();
         if effective_app_key.is_empty() {
             return Err("AppKey is required".into());
         }
-
-        let effective_secret = match secret_key {
-            Some(sk) => sk.trim().to_string(),
-            None => cfg.secret_key.clone(),
-        };
-        let configured_redirect = redirect_uri
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| cfg.redirect_uri.clone());
-        let effective_root = app_root
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| cfg.app_root.clone());
-
-        (
-            effective_app_key,
-            effective_secret,
-            configured_redirect,
-            effective_root,
-        )
+        if let Some(secret) = secret_key {
+            cfg.secret_key = secret.trim().to_owned();
+        }
+        cfg.redirect_uri = uri;
+        if let Some(root) = app_root.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            cfg.app_root = root.to_owned();
+        }
+        save_config(pool, &cfg).await?;
+        (effective_app_key, cfg.secret_key, cfg.app_root)
     };
-
-    let server = BoundCallbackServer::bind(&configured_redirect)
-        .await
-        .map_err(|e| e.to_command_error())?;
-
-    {
-        let _cfg_guard = app.auth_config_lock.lock().await;
-        let mut cfg = load_config(&pool).await;
-        cfg.app_key = effective_app_key.clone();
-        cfg.secret_key = effective_secret.clone();
-        cfg.redirect_uri = configured_redirect;
-        cfg.app_root = effective_root.clone();
-        save_config(&pool, &cfg).await?;
-    }
     let bound_redirect_uri = server.redirect_uri.clone();
     let use_code_flow = !effective_secret.is_empty();
     let state = crate::services::container::random_token();
@@ -563,19 +535,18 @@ pub async fn remote_oauth_start(
 
     let (cancel_tx, cancel_rx) = CancelSender::new();
     let oauth_id = app.oauth_seq.fetch_add(1, Ordering::Relaxed);
-    *app.oauth_cancel.lock().await = Some(PendingOAuth {
+    let (released_tx, released) = tokio::sync::oneshot::channel();
+    *pending = Some(PendingOAuth {
+        released,
         id: oauth_id,
         cancel: cancel_tx,
     });
 
     let services = (*app).clone();
-    let bound_for_task = bound_redirect_uri.clone();
+    let bound_for_cb = bound_redirect_uri.clone();
     tokio::spawn(async move {
-        let saved_holder: Arc<AsyncMutex<Option<RemoteConfig>>> = Arc::new(AsyncMutex::new(None));
-        let saved_for_cb = saved_holder.clone();
+        let mut cancel = cancel_rx.clone();
         let services_cb = services.clone();
-        let bound_for_cb = bound_for_task.clone();
-
         let wait_res = server
             .wait(
                 state,
@@ -586,14 +557,16 @@ pub async fn remote_oauth_start(
                     Box::pin(async move {
                         let (access_token, refresh_token, expires_in) = match outcome {
                             CallbackOutcome::Code(code) => {
-                                let resp = exchange_authorization_code(
-                                    &effective_app_key,
-                                    &effective_secret,
-                                    &code,
-                                    &bound_for_cb,
-                                )
-                                .await
-                                .map_err(|e| e.message)?;
+                                let resp = tokio::select! {
+                                    biased;
+                                    _ = cancel.cancelled() => return Err(BaiduError::cancelled().message),
+                                    result = exchange_authorization_code(
+                                        &effective_app_key,
+                                        &effective_secret,
+                                        &code,
+                                        &bound_for_cb,
+                                    ) => result.map_err(|e| e.message)?,
+                                };
                                 (
                                     resp.access_token.unwrap_or_default(),
                                     resp.refresh_token.filter(|s| !s.trim().is_empty()),
@@ -607,24 +580,27 @@ pub async fn remote_oauth_start(
                         };
 
                         let updated = verify_and_save_login(
-                            &services_cb.pool,
-                            Some((&services_cb.auth_config_lock, &services_cb.auth_generation)),
+                            &services_cb,
+                            cancel,
                             effective_app_key,
                             Some(effective_secret),
-                            None,
                             access_token,
                             refresh_token,
                             expires_in,
                             Some(effective_root),
                         )
                         .await?;
-                        *saved_for_cb.lock().await = Some(updated);
+                        let _ = services_cb.emit(
+                            "remote-auth-status",
+                            serde_json::json!({ "status": "connected", "config": updated }),
+                        );
                         Ok(())
                     })
                 },
             )
             .await;
 
+        let _ = released_tx.send(wait_res.is_ok());
         let is_current = {
             let mut guard = services.oauth_cancel.lock().await;
             if guard.as_ref().is_some_and(|p| p.id == oauth_id) {
@@ -640,16 +616,7 @@ pub async fn remote_oauth_start(
         }
 
         match wait_res {
-            Ok(()) => {
-                let cfg = saved_holder.lock().await.clone();
-                let _ = services.emit(
-                    "remote-auth-status",
-                    serde_json::json!({
-                        "status": "connected",
-                        "config": cfg,
-                    }),
-                );
-            }
+            Ok(()) => {}
             Err(e) if e.is_cancelled() => {
                 let _ = services.emit(
                     "remote-auth-status",
@@ -674,9 +641,20 @@ pub async fn remote_oauth_start(
     })
 }
 
+async fn stop_oauth(slot: &mut Option<PendingOAuth>) -> bool {
+    let Some(pending) = slot.as_mut() else {
+        return false;
+    };
+    pending.cancel.cancel();
+    // A completed save has already emitted connected, even if cancellation
+    // arrived while SQLite was writing or the listener was shutting down.
+    let connected = (&mut pending.released).await.unwrap_or(false);
+    *slot = None;
+    !connected
+}
+
 pub async fn remote_oauth_cancel(app: crate::Library) -> Result<(), String> {
-    if let Some(pending) = app.oauth_cancel.lock().await.take() {
-        pending.cancel.cancel();
+    if stop_oauth(&mut *app.oauth_cancel.lock().await).await {
         let _ = app.emit(
             "remote-auth-status",
             serde_json::json!({ "status": "cancelled" }),
@@ -714,9 +692,7 @@ pub async fn remote_refresh_account(app: crate::Library) -> Result<RemoteConfig,
 }
 
 pub async fn remote_logout(app: crate::Library) -> Result<(), String> {
-    if let Some(pending) = app.oauth_cancel.lock().await.take() {
-        pending.cancel.cancel();
-    }
+    stop_oauth(&mut *app.oauth_cancel.lock().await).await;
     let _cfg_guard = app.auth_config_lock.lock().await;
     app.auth_generation.fetch_add(1, Ordering::SeqCst);
 
@@ -747,7 +723,7 @@ pub async fn upload_to_remote(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn upload_prehashed_to_remote(
+pub(crate) async fn upload_prehashed_to_remote<F: Future<Output = ()> + Send>(
     services: &crate::Services,
     local_path: &std::path::Path,
     remote_path: &str,
@@ -755,7 +731,7 @@ pub(crate) async fn upload_prehashed_to_remote(
     block_list: Vec<String>,
     total_size: i64,
     cancel: CancelToken,
-    on_upload_id: impl FnMut(&str),
+    on_upload_id: impl FnMut(String) -> F,
     on_progress: impl FnMut(crate::providers::baidu_netdisk::UploadPhase, i64, i64),
 ) -> Result<UploadResult, BaiduError> {
     let access_token = ensure_access_token_for_service(services)
@@ -976,6 +952,82 @@ mod tests {
             }
         });
         (format!("http://{addr}"), hit_rx, release_tx)
+    }
+
+    #[tokio::test]
+    async fn cancel_interrupts_in_flight_code_exchange_and_releases_listener() {
+        let dir = tempfile::tempdir().unwrap();
+        let (tx, mut events) = tokio::sync::mpsc::unbounded_channel();
+        let lib = Library::open(dir.path().to_owned(), move |name, payload| {
+            if name == "remote-auth-status" {
+                let _ = tx.send(payload);
+            }
+        })
+        .await
+        .unwrap();
+        let flow = remote_oauth_start(
+            lib.clone(),
+            "key".into(),
+            Some("secret".into()),
+            Some("http://localhost:0/callback".into()),
+            None,
+        )
+        .await
+        .unwrap();
+        let url = reqwest::Url::parse(&flow.authorize_url).unwrap();
+        let (_, state) = url.query_pairs().find(|(key, _)| key == "state").unwrap();
+        let (base, hit, _release) = spawn_paused_oauth_server().await;
+        set_api_base_override(Some(base));
+        let callback = format!("{}?code=test&state={state}", flow.redirect_uri);
+        let browser = tokio::spawn(reqwest::get(callback));
+        let started = tokio::time::timeout(Duration::from_secs(5), hit).await;
+        set_api_base_override(None);
+        started.unwrap().unwrap();
+        tokio::time::timeout(Duration::from_secs(2), remote_oauth_cancel(lib.clone()))
+            .await
+            .unwrap()
+            .unwrap();
+        browser.await.unwrap().unwrap();
+        assert_eq!(events.try_recv().unwrap()["status"], "cancelled");
+        assert!(events.try_recv().is_err());
+        assert!(!load_config(&lib.pool).await.enabled);
+        BoundCallbackServer::bind(&flow.redirect_uri).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn concurrent_oauth_starts_replace_listener_and_preserve_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = Library::open(dir.path().to_owned(), |_, _| {})
+            .await
+            .unwrap();
+        let first = remote_oauth_start(
+            lib.clone(),
+            "key".into(),
+            None,
+            Some("http://localhost:0/callback".into()),
+            None,
+        )
+        .await
+        .unwrap();
+        let uri = first.redirect_uri;
+        let (a, b) = tokio::join!(
+            remote_oauth_start(lib.clone(), "new".into(), None, Some(uri.clone()), None),
+            remote_oauth_start(
+                lib.clone(),
+                String::new(),
+                None,
+                Some(uri.clone()),
+                Some("/apps/edited".into())
+            ),
+        );
+        assert_eq!(a.unwrap().redirect_uri, uri);
+        assert_eq!(b.unwrap().redirect_uri, uri);
+        let cfg = load_config(&lib.pool).await;
+        assert_eq!(cfg.app_key, "new");
+        assert_eq!(cfg.app_root, "/apps/edited");
+        assert_eq!(lib.oauth_cancel.lock().await.as_ref().unwrap().id, 3);
+        remote_oauth_cancel(lib.clone()).await.unwrap();
+        BoundCallbackServer::bind(&uri).await.unwrap();
     }
 
     #[tokio::test]

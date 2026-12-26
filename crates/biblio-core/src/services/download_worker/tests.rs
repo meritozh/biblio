@@ -78,7 +78,7 @@ impl Fixture {
         .await
         .unwrap();
         let (sender, fetches) = mpsc::unbounded_channel();
-        let queue = spawn_with((*app).clone(), Objects(sender));
+        let queue = spawn_with((*app).clone(), Objects(sender), &app.queues.workers);
         Arc::get_mut(&mut app.queues).unwrap().download = queue;
         let storage = profile.path().join("library");
         fs::create_dir(&storage).unwrap();

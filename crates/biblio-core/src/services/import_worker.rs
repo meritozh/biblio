@@ -35,14 +35,17 @@ pub struct ImportJob {
     pub generation: u64,
 }
 
-pub fn spawn(app: Services) -> UnboundedSender<ImportJob> {
+pub fn spawn(app: Services, workers: &tokio_util::task::TaskTracker) -> UnboundedSender<ImportJob> {
     let (tx, rx) = unbounded_channel::<ImportJob>();
-    tokio::spawn(run(app, rx));
+    workers.spawn(run(app, rx));
     tx
 }
 
 async fn run(app: Services, mut rx: UnboundedReceiver<ImportJob>) {
     while let Some(job) = rx.recv().await {
+        if rx.is_closed() {
+            break;
+        }
         // Honor cancel by draining without processing — but only for the
         // generation that was actually cancelled. A batch enqueued after a
         // cancel claims a higher generation and runs normally.

@@ -77,7 +77,7 @@ pub async fn upload_file(
         slice_md5s,
         total_size,
         CancelToken::never(),
-        |_| {},
+        async |_| {},
         on_progress,
     )
     .await
@@ -87,7 +87,7 @@ pub async fn upload_file(
 /// in a single pass during container encryption), with cooperative cancellation
 /// and a callback emitting each newly-issued `uploadid` for checkpointing.
 #[allow(clippy::too_many_arguments)]
-pub async fn upload_file_prehashed(
+pub async fn upload_file_prehashed<F: Future<Output = ()> + Send>(
     access_token: &str,
     local_path: &Path,
     remote_path: &str,
@@ -95,7 +95,7 @@ pub async fn upload_file_prehashed(
     block_list: Vec<String>,
     total_size: i64,
     cancel: CancelToken,
-    on_upload_id: impl FnMut(&str),
+    on_upload_id: impl FnMut(String) -> F,
     on_progress: impl FnMut(UploadPhase, i64, i64),
 ) -> Result<UploadResult, BaiduError> {
     upload_file_prehashed_with_bases(
@@ -115,7 +115,7 @@ pub async fn upload_file_prehashed(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) async fn upload_file_prehashed_with_bases(
+pub(super) async fn upload_file_prehashed_with_bases<F: Future<Output = ()> + Send>(
     access_token: &str,
     local_path: &Path,
     remote_path: &str,
@@ -125,7 +125,7 @@ pub(super) async fn upload_file_prehashed_with_bases(
     pan_base: &str,
     pcs_base: &str,
     cancel: CancelToken,
-    mut on_upload_id: impl FnMut(&str),
+    mut on_upload_id: impl FnMut(String) -> F,
     mut on_progress: impl FnMut(UploadPhase, i64, i64),
 ) -> Result<UploadResult, BaiduError> {
     if cancel.is_cancelled() {
@@ -188,7 +188,7 @@ pub(super) async fn upload_file_prehashed_with_bases(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn run_upload_session(
+async fn run_upload_session<F: Future<Output = ()> + Send>(
     client: &reqwest::Client,
     access_token: &str,
     local_path: &Path,
@@ -200,7 +200,7 @@ async fn run_upload_session(
     pan_base: &str,
     pcs_base: &str,
     cancel: CancelToken,
-    on_upload_id: &mut impl FnMut(&str),
+    on_upload_id: &mut impl FnMut(String) -> F,
     on_progress: &mut impl FnMut(i64, i64),
 ) -> Result<UploadResult, SessionError> {
     let pan_base = pan_base.trim_end_matches('/');
@@ -242,7 +242,7 @@ async fn run_upload_session(
             "Baidu precreate returned no uploadid",
         ))
     })?;
-    on_upload_id(&uploadid);
+    on_upload_id(uploadid.clone()).await;
 
     let needed = needed_indices(&precreate.block_list, total_slices);
 

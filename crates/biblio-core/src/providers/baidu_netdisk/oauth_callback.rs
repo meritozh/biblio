@@ -153,11 +153,11 @@ impl BoundCallbackServer {
     /// Wait for the browser callback, verify CSRF `state`, run `on_exchange` to
     /// validate/persist the credentials, and send the browser response.
     pub async fn wait<F>(
-        self,
+        mut self,
         expected_state: String,
         use_code_flow: bool,
         timeout: Duration,
-        mut cancel: CancelToken,
+        cancel: CancelToken,
         on_exchange: F,
     ) -> Result<(), BaiduError>
     where
@@ -167,24 +167,49 @@ impl BoundCallbackServer {
             return Err(BaiduError::cancelled());
         }
 
-        let (req_tx, mut req_rx) =
-            mpsc::channel::<(ParsedRequest, oneshot::Sender<HttpResponse>)>(16);
+        let (req_tx, req_rx) = mpsc::channel::<(ParsedRequest, oneshot::Sender<HttpResponse>)>(16);
 
-        let mut accept_tasks = Vec::with_capacity(self.listeners.len());
-        for listener in self.listeners {
+        let mut accept_tasks = tokio::task::JoinSet::new();
+        for listener in self.listeners.drain(..) {
             let tx = req_tx.clone();
-            accept_tasks.push(tokio::spawn(async move {
+            accept_tasks.spawn(async move {
                 while let Ok((stream, _)) = listener.accept().await {
                     let tx = tx.clone();
                     tokio::spawn(async move {
                         handle_connection(stream, tx).await;
                     });
                 }
-            }));
+            });
         }
         drop(req_tx);
 
-        let _abort_guard = AbortOnDrop(accept_tasks);
+        let result = self
+            .serve(
+                req_rx,
+                expected_state,
+                use_code_flow,
+                timeout,
+                cancel,
+                on_exchange,
+            )
+            .await;
+        // Replacement flows may immediately bind this same port.
+        accept_tasks.shutdown().await;
+        result
+    }
+
+    async fn serve<F>(
+        self,
+        mut req_rx: mpsc::Receiver<(ParsedRequest, oneshot::Sender<HttpResponse>)>,
+        expected_state: String,
+        use_code_flow: bool,
+        timeout: Duration,
+        mut cancel: CancelToken,
+        on_exchange: F,
+    ) -> Result<(), BaiduError>
+    where
+        F: FnOnce(CallbackOutcome) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send>>,
+    {
         let deadline = tokio::time::sleep(timeout);
         tokio::pin!(deadline);
 
@@ -370,15 +395,6 @@ impl BoundCallbackServer {
     }
 }
 
-struct AbortOnDrop(Vec<tokio::task::JoinHandle<()>>);
-
-impl Drop for AbortOnDrop {
-    fn drop(&mut self) {
-        for h in &self.0 {
-            h.abort();
-        }
-    }
-}
 
 async fn handle_connection(
     mut stream: TcpStream,

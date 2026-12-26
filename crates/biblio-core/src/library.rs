@@ -11,6 +11,7 @@ type EventSink = dyn Fn(&'static str, serde_json::Value) + Send + Sync;
 pub(crate) struct PendingOAuth {
     pub id: u64,
     pub cancel: CancelSender,
+    pub released: tokio::sync::oneshot::Receiver<bool>,
 }
 
 pub struct ServiceState {
@@ -43,11 +44,20 @@ impl ServiceState {
 }
 
 pub(crate) struct Queues {
+    pub(crate) workers: tokio_util::task::TaskTracker,
     pub upload: upload_worker::UploadQueue,
     pub download: download_worker::DownloadQueue,
     pub delete: UnboundedSender<delete_worker::DeleteJob>,
     pub reencrypt: UnboundedSender<reencrypt_worker::ReencryptJob>,
     pub import: UnboundedSender<import_worker::ImportJob>,
+}
+
+// Stop accepting work on last drop. Workers finish the current job before
+// exiting, including draining already downloaded re-encryption temps.
+impl Drop for Queues {
+    fn drop(&mut self) {
+        self.workers.close();
+    }
 }
 
 /// Both desktop shells call these services. Workers retain only ServiceState so
@@ -102,13 +112,60 @@ impl Library {
             auth_config_lock: AsyncMutex::new(()),
             auth_generation: std::sync::atomic::AtomicU64::new(0),
         });
+        let workers = tokio_util::task::TaskTracker::new();
         let queues = Arc::new(Queues {
-            import: import_worker::spawn(services.clone()),
-            upload: upload_worker::spawn(services.clone()),
-            download: download_worker::spawn(services.clone()),
-            delete: delete_worker::spawn(services.clone()),
-            reencrypt: reencrypt_worker::spawn(services.clone()),
+            import: import_worker::spawn(services.clone(), &workers),
+            upload: upload_worker::spawn(services.clone(), &workers),
+            download: download_worker::spawn(services.clone(), &workers),
+            delete: delete_worker::spawn(services.clone(), &workers),
+            reencrypt: reencrypt_worker::spawn(services.clone(), &workers),
+            workers,
         });
         Ok(Self { services, queues })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn last_library_drop_stops_all_workers() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = Library::open(dir.path().to_owned(), |_, _| {})
+            .await
+            .unwrap();
+        let workers = lib.queues.workers.clone();
+        assert_eq!(workers.len(), 6);
+        // On this single-thread runtime no worker can drain until we yield.
+        let enqueue = async {
+            use crate::commands::{
+                processing::enqueue_import,
+                remote::{file_delete_via_worker, file_reencrypt_remote},
+            };
+            let paths = (0..300).map(|i| format!("book-{i}.txt")).collect();
+            enqueue_import(lib.clone(), paths, None, None).await.unwrap();
+            file_delete_via_worker(lib.clone(), (1..=300).collect())
+                .await
+                .unwrap();
+            file_reencrypt_remote(lib.clone(), (1..=300).collect())
+                .await
+                .unwrap();
+        };
+        tokio::select! {
+            biased;
+            () = enqueue => {}
+            () = std::future::ready(()) => panic!("batch enqueue waited for a worker"),
+        }
+        let other = lib.clone();
+        drop(lib);
+        assert!(!workers.is_closed());
+        drop(other);
+        tokio::time::timeout(std::time::Duration::from_secs(5), workers.wait())
+            .await
+            .unwrap();
+        Library::open(dir.path().to_owned(), |_, _| {})
+            .await
+            .unwrap();
     }
 }

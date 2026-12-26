@@ -215,18 +215,25 @@ pub struct RemoteDownloadProgressEvent {
     pub phase: Option<String>,
 }
 
-pub(crate) fn spawn(app: Services) -> DownloadQueue {
+pub(crate) fn spawn(app: Services, workers: &tokio_util::task::TaskTracker) -> DownloadQueue {
     let objects = BaiduDownload(app.clone());
-    spawn_with(app, objects)
+    spawn_with(app, objects, workers)
 }
 
-fn spawn_with(app: Services, objects: impl DownloadObject + 'static) -> DownloadQueue {
+fn spawn_with(
+    app: Services,
+    objects: impl DownloadObject + 'static,
+    workers: &tokio_util::task::TaskTracker,
+) -> DownloadQueue {
     let (jobs, mut inbox) = mpsc::unbounded_channel::<DownloadJob>();
     let flights: InFlightDownloads = Arc::new(Mutex::new(HashMap::new()));
     let next_id = Arc::new(AtomicU64::new(1));
     let worker_flights = flights.clone();
-    tokio::spawn(async move {
+    workers.spawn(async move {
         while let Some(job) = inbox.recv().await {
+            if inbox.is_closed() {
+                break;
+            }
             let should_run = {
                 let mut f = worker_flights.lock().unwrap();
                 if job.cancel.is_cancelled() {

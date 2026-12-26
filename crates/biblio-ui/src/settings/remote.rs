@@ -1332,7 +1332,7 @@ fn collapsible_help() -> View {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Progress {
     done: i64,
-    total: i64,
+    total: Option<i64>,
     failed: i64,
 }
 
@@ -1342,7 +1342,7 @@ fn encryption_tools() -> View {
     let backend = backend();
     let legacy_count = signal(None::<i64>);
     let progress = signal(None::<Progress>);
-    let running = signal(false);
+    let running = move || progress.with(Option::is_some);
     let recovery_key = signal(None::<String>);
     let show_key = signal(false);
     let copied = signal(false);
@@ -1356,6 +1356,15 @@ fn encryption_tools() -> View {
         );
     };
     refresh_count();
+
+    let update_progress = move |p: Progress| {
+        if p.total.is_some_and(|total| p.done >= total) {
+            progress.set(None);
+            refresh_count();
+        } else {
+            progress.set(Some(p));
+        }
+    };
 
     // The worker emits an event per file; count terminal states against the
     // total queued, and stop when every queued file has reached one. Core
@@ -1375,33 +1384,33 @@ fn encryption_tools() -> View {
             if status == "error" {
                 p.failed += 1;
             }
-            progress.set(Some(p));
-            if running.get_untracked() && p.done >= p.total {
-                running.set(false);
-                refresh_count();
-            }
+            update_progress(p);
         })
     });
 
     let encrypt_all = move || {
+        if progress.get_untracked().is_some() {
+            return;
+        }
+        // Worker events can arrive before the enqueue result supplies the total.
+        progress.set(Some(Progress {
+            done: 0,
+            total: None,
+            failed: 0,
+        }));
         err.set(None);
         backend.run(
             file_reencrypt_legacy,
             move |total| {
-                if total == 0 {
-                    refresh_count();
-                    return;
+                if let Some(mut p) = progress.get_untracked() {
+                    p.total = Some(total);
+                    update_progress(p);
                 }
-                batch(|| {
-                    progress.set(Some(Progress {
-                        done: 0,
-                        total,
-                        failed: 0,
-                    }));
-                    running.set(true);
-                });
             },
-            move |e| err.set(Some(e)),
+            move |e| {
+                progress.set(None);
+                err.set(Some(e));
+            },
         );
     };
 
@@ -1438,15 +1447,15 @@ fn encryption_tools() -> View {
     };
 
     let count_line = move || {
-        if running.get()
-            && let Some(p) = progress.get()
+        if let Some(p) = progress.get()
+            && let Some(total) = p.total
         {
             let failed = if p.failed > 0 {
                 format!(" ({} failed)", p.failed)
             } else {
                 String::new()
             };
-            return format!("Encrypting {} / {}{failed}…", p.done, p.total);
+            return format!("Encrypting {} / {}{failed}…", p.done, total);
         }
         let n = legacy_count.get().unwrap_or(0);
         format!(
@@ -1554,7 +1563,7 @@ fn encryption_tools() -> View {
                     // Shape only: nothing, all encrypted, or the backfill.
                     let shape = match legacy_count.get() {
                         None => 0,
-                        Some(0) if !running.get() => 1,
+                        Some(0) if !running() => 1,
                         Some(_) => 2,
                     };
                     untracked(move || match shape {
@@ -1576,7 +1585,7 @@ fn encryption_tools() -> View {
                                         .disabled(running)
                                         .on_press(encrypt_all)
                                         .child(dynamic(move || {
-                                            if running.get() {
+                                            if running() {
                                                 ui::spinner().into_element()
                                             } else {
                                                 icon_sized(Icon::Lock, 12.0).into_element()
@@ -1584,7 +1593,7 @@ fn encryption_tools() -> View {
                                         }))
                                         .child(ui::btn_label(
                                             move || {
-                                                if running.get() {
+                                                if running() {
                                                     "Encrypting…"
                                                 } else {
                                                     "Encrypt existing files"

@@ -30,14 +30,17 @@ pub struct RemoteDeleteProgressEvent {
     pub error: Option<String>,
 }
 
-pub fn spawn(app: Services) -> UnboundedSender<DeleteJob> {
+pub fn spawn(app: Services, workers: &tokio_util::task::TaskTracker) -> UnboundedSender<DeleteJob> {
     let (tx, rx) = unbounded_channel::<DeleteJob>();
-    tokio::spawn(run(app, rx));
+    workers.spawn(run(app, rx));
     tx
 }
 
 async fn run(app: Services, mut rx: UnboundedReceiver<DeleteJob>) {
     while let Some(job) = rx.recv().await {
+        if rx.is_closed() {
+            break;
+        }
         process_one(&app, job).await;
     }
 }

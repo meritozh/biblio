@@ -37,11 +37,11 @@ struct Downloaded {
     app_root: String,
 }
 
-pub fn spawn(app: Services) -> UnboundedSender<ReencryptJob> {
+pub fn spawn(app: Services, workers: &tokio_util::task::TaskTracker) -> UnboundedSender<ReencryptJob> {
     let (entry_tx, entry_rx) = unbounded_channel::<ReencryptJob>();
     let (mid_tx, mid_rx) = tokio::sync::mpsc::channel::<Downloaded>(PIPELINE_DEPTH);
-    tokio::spawn(download_leg(app.clone(), entry_rx, mid_tx));
-    tokio::spawn(upload_leg(app, mid_rx));
+    workers.spawn(download_leg(app.clone(), entry_rx, mid_tx));
+    workers.spawn(upload_leg(app, mid_rx));
     entry_tx
 }
 
@@ -51,6 +51,9 @@ async fn download_leg(
     mid_tx: tokio::sync::mpsc::Sender<Downloaded>,
 ) {
     while let Some(job) = entry_rx.recv().await {
+        if entry_rx.is_closed() {
+            break;
+        }
         match download_one(&app, job.file_id).await {
             Ok(Some(item)) => {
                 if mid_tx.send(item).await.is_err() {

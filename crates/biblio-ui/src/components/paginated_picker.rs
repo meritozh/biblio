@@ -196,6 +196,7 @@ pub fn paginated_picker(props: PaginatedPickerProps) -> AnyElement {
     let loading = signal(false);
     let loading_more = signal(false);
     let creating = signal(false);
+    let query_version = signal(0_u64);
 
     let fetch = move |q: PickerQuery| fetcher.with(|f| f(q));
 
@@ -296,18 +297,25 @@ pub fn paginated_picker(props: PaginatedPickerProps) -> AnyElement {
     let create = move || {
         let Some(on_create) = on_create else { return };
         let name = query.get_untracked();
-        if name.is_empty() || creating.get_untracked() {
+        if name.is_empty() || creating.get_untracked() || raw_query.get_untracked().trim() != name {
             return;
         }
+        let version = query_version.get_untracked();
+        let selection = selected.get_untracked();
         creating.set(true);
         let created = on_create.with(|f| f(name));
         spawn(async move {
             match created.await {
-                Ok(item) => {
-                    batch(|| {
-                        items.update(|all| all.insert(0, item.clone()));
-                        total.update(|t| *t += 1);
-                    });
+                Ok(item)
+                    if query_version.get_untracked() == version
+                        && selected.get_untracked() == selection =>
+                {
+                    if !items.with_untracked(|all| all.iter().any(|it| it.id == item.id)) {
+                        batch(|| {
+                            items.update(|all| all.insert(0, item.clone()));
+                            total.update(|t| *t += 1);
+                        });
+                    }
                     match mode {
                         PickerMode::Single => {
                             if let Some(on_select) = on_select {
@@ -324,6 +332,7 @@ pub fn paginated_picker(props: PaginatedPickerProps) -> AnyElement {
                     }
                     raw_query.set(String::new());
                 }
+                Ok(_) => {}
                 Err(error) => log::error!("Picker create failed: {error}"),
             }
             creating.set(false);
@@ -428,7 +437,10 @@ pub fn paginated_picker(props: PaginatedPickerProps) -> AnyElement {
                     ui::field_style(input())
                         .h_8()
                         .value(move || raw_query.get())
-                        .on_change(move |next: &str| raw_query.set(next.to_owned()))
+                        .on_change(move |next: &str| {
+                            query_version.update(|v| *v += 1);
+                            raw_query.set(next.to_owned());
+                        })
                         .placeholder(props.search_placeholder.to_string())
                         .auto_focus(true),
                 ),

@@ -134,7 +134,7 @@ fn picks_and_saves_the_storage_path() -> Result<(), String> {
 }
 
 /// Answers one OpenAI-style chat completion with "OK", on a free port.
-fn fake_llm() -> String {
+fn fake_llm(mut gate: Option<std::sync::mpsc::Receiver<()>>) -> String {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     std::thread::spawn(move || {
@@ -164,6 +164,9 @@ fn fake_llm() -> String {
                     }
                 }
             }
+            if let Some(gate) = gate.take() {
+                let _ = gate.recv_timeout(Duration::from_secs(30));
+            }
             let body = r#"{"id":"c1","object":"chat.completion","created":0,"model":"test-model","choices":[{"index":0,"message":{"role":"assistant","content":"OK"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}"#;
             let _ = write!(
                 stream,
@@ -178,7 +181,7 @@ fn fake_llm() -> String {
 #[test]
 fn edits_tests_and_saves_the_ai_config() -> Result<(), String> {
     let dir = tempfile::tempdir().unwrap();
-    let base_url = fake_llm();
+    let base_url = fake_llm(None);
     let mut app = open_settings(dir.path(), "AI")?;
     app.wait_for("text:AI Assistant")?;
 
@@ -218,6 +221,29 @@ fn edits_tests_and_saves_the_ai_config() -> Result<(), String> {
             analyze_content: false,
         }
     );
+    Ok(())
+}
+
+#[test]
+fn editing_during_a_connection_test_discards_its_feedback() -> Result<(), String> {
+    let dir = tempfile::tempdir().unwrap();
+    let (release, gate) = std::sync::mpsc::channel();
+    let base_url = fake_llm(Some(gate));
+    let mut app = open_settings(dir.path(), "AI")?;
+    app.wait_for("text:AI Assistant")?;
+    app.press("label:AI Assistant")?;
+    app.clear("label:Base URL")?;
+    app.type_text("label:Base URL", &base_url)?;
+    app.press("label:Test Connection")?;
+    app.type_text("label:Model Name", "-edited")?;
+    assert!(!app.screen().enabled("label:Save")?);
+    assert!(!app.screen().enabled("label:Test Connection")?);
+    release.send(()).unwrap();
+    app.wait_until("test finished", Duration::from_secs(30), |screen| {
+        screen.enabled("label:Test Connection").unwrap_or(false)
+    })?;
+    assert!(app.screen().enabled("label:Save")?);
+    assert!(!app.screen().shows("Connected"));
     Ok(())
 }
 
