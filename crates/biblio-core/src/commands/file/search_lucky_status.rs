@@ -268,16 +268,10 @@ pub async fn file_check_status(
     let pool = app.pool.clone();
 
     let files: Vec<FileEntry> = match file_ids {
-        Some(ids) => {
-            let placeholders = ids.iter().map(|_| "?").collect::<Vec<_>>().join(",");
-            let query = format!(
-                "SELECT id, path, display_name, category_id, file_status, in_storage, original_path, progress, storage_kind, remote_provider, local_cache_path, is_favorite, created_at, updated_at FROM files WHERE id IN ({})",
-                placeholders
-            );
-            sqlx::query_as(sqlx::AssertSqlSafe(query))
-                .fetch_all(&pool)
-                .await
-                .map_err(|e| e.to_string())?
+        Some(mut ids) => {
+            ids.sort_unstable();
+            ids.dedup();
+            listing::file_entries_by_ids(&pool, &ids).await?
         }
         None => {
             sqlx::query_as("SELECT id, path, display_name, category_id, file_status, in_storage, original_path, progress, storage_kind, remote_provider, local_cache_path, is_favorite, created_at, updated_at FROM files")
@@ -325,18 +319,24 @@ pub async fn file_check_status(
         let new_status = if exists { "available" } else { "missing" };
 
         if file.file_status != new_status {
-            sqlx::query("UPDATE files SET file_status = ? WHERE id = ?")
-                .bind(new_status)
-                .bind(file.id)
-                .execute(&pool)
-                .await
-                .map_err(|e| e.to_string())?;
-
             updated.push(FileStatusUpdate {
                 id: file.id,
                 status: new_status.to_string(),
             });
         }
+    }
+
+    if !updated.is_empty() {
+        let mut tx = pool.begin().await.map_err(|e| e.to_string())?;
+        for update in &updated {
+            sqlx::query("UPDATE files SET file_status = ? WHERE id = ?")
+                .bind(&update.status)
+                .bind(update.id)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+        tx.commit().await.map_err(|e| e.to_string())?;
     }
 
     Ok(FileCheckStatusResponse { updated })

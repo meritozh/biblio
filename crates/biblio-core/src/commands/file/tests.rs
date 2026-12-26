@@ -290,6 +290,92 @@ mod unified_list_tests {
         (dir, lib)
     }
 
+    #[tokio::test]
+    async fn list_hydrates_empty_single_and_multiple_relations_across_chunks() {
+        let (_dir, lib) = library_with(&[]).await;
+        sqlx::raw_sql(
+            "WITH RECURSIVE ids(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM ids WHERE i<501)
+             INSERT INTO files(id, path, display_name) SELECT i, i || '.txt', 'book' FROM ids;
+             INSERT INTO tags(id, name) VALUES (1, 'Z'), (2, 'A');
+             INSERT INTO authors(id, name) VALUES (1, 'Y'), (2, 'B');
+             INSERT INTO file_tags(file_id, tag_id) VALUES (500, 2), (501, 2), (501, 1);
+             INSERT INTO file_authors(file_id, author_id) VALUES (500, 1), (501, 2), (501, 1);",
+        )
+        .execute(&lib.pool)
+        .await
+        .unwrap();
+        let files = super::listing::file_list_by_ids(lib, (1..=501).collect())
+            .await
+            .unwrap();
+        assert_eq!(files.len(), 501);
+        for file in files {
+            let (tags, authors) = match file.id {
+                500 => (vec!["A"], vec!["Y"]),
+                501 => (vec!["Z", "A"], vec!["Y", "B"]),
+                _ => (vec![], vec![]),
+            };
+            assert_eq!(
+                file.tags
+                    .iter()
+                    .map(|t| t.name.as_str())
+                    .collect::<Vec<_>>(),
+                tags
+            );
+            assert_eq!(
+                file.authors
+                    .iter()
+                    .map(|a| a.name.as_str())
+                    .collect::<Vec<_>>(),
+                authors
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn status_checks_commit_only_selected_changes_and_roll_back_on_error() {
+        use super::search_lucky_status::file_check_status;
+
+        let (_dir, lib) = library_with(&["gone", "remote", "excluded"]).await;
+        sqlx::raw_sql(
+            "UPDATE files SET storage_kind = 'remote', file_status = 'missing' WHERE id = 2;
+             CREATE TRIGGER fail_second BEFORE UPDATE OF file_status ON files
+             WHEN EXISTS (SELECT 1 FROM files WHERE (id = 1 AND file_status = 'missing')
+                                               OR (id = 2 AND file_status = 'available'))
+             BEGIN SELECT RAISE(ABORT, 'second change'); END;",
+        )
+        .execute(&lib.pool)
+        .await
+        .unwrap();
+        let selected = Some(vec![1, 2]);
+        let error = file_check_status(lib.clone(), selected.clone())
+            .await
+            .err()
+            .unwrap();
+        assert!(error.contains("second change"), "{error}");
+        sqlx::query("DROP TRIGGER fail_second")
+            .execute(&lib.pool)
+            .await
+            .unwrap();
+
+        let updates = file_check_status(lib.clone(), selected.clone())
+            .await
+            .unwrap()
+            .updated;
+        assert_eq!(updates.len(), 2);
+        assert!(updates.iter().any(|u| u.id == 1 && u.status == "missing"));
+        assert!(updates.iter().any(|u| u.id == 2 && u.status == "available"));
+        assert!(
+            file_check_status(lib.clone(), selected)
+                .await
+                .unwrap()
+                .updated
+                .is_empty()
+        );
+        let remaining = file_check_status(lib, None).await.unwrap().updated;
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].id, 3);
+    }
+
     async fn names(lib: &Library, query: Option<&str>) -> Vec<String> {
         let mut names: Vec<String> = file_list(
             lib.clone(),

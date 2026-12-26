@@ -430,15 +430,17 @@ pub async fn tag_assign(
     tag_ids: Vec<i64>,
 ) -> Result<TagAssignResponse, String> {
     let pool = app.pool.clone();
+    let mut tx = pool.begin().await.map_err(|e| e.to_string())?;
 
     for tag_id in tag_ids {
         sqlx::query("INSERT OR IGNORE INTO file_tags (file_id, tag_id) VALUES (?, ?)")
             .bind(file_id)
             .bind(tag_id)
-            .execute(&pool)
+            .execute(&mut *tx)
             .await
             .map_err(|e| e.to_string())?;
     }
+    tx.commit().await.map_err(|e| e.to_string())?;
 
     Ok(TagAssignResponse { success: true })
 }
@@ -454,15 +456,17 @@ pub async fn tag_unassign(
     tag_ids: Vec<i64>,
 ) -> Result<TagUnassignResponse, String> {
     let pool = app.pool.clone();
+    let mut tx = pool.begin().await.map_err(|e| e.to_string())?;
 
     for tag_id in tag_ids {
         sqlx::query("DELETE FROM file_tags WHERE file_id = ? AND tag_id = ?")
             .bind(file_id)
             .bind(tag_id)
-            .execute(&pool)
+            .execute(&mut *tx)
             .await
             .map_err(|e| e.to_string())?;
     }
+    tx.commit().await.map_err(|e| e.to_string())?;
 
     Ok(TagUnassignResponse { success: true })
 }

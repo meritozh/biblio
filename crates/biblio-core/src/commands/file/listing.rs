@@ -1,4 +1,7 @@
 use super::*;
+use std::collections::HashMap;
+
+const FILE_CHUNK: usize = 500;
 
 /// Paginated file list with optional free-text `query`.
 ///
@@ -180,7 +183,7 @@ pub struct FileListResponse {
 }
 
 /// Hydrate a list of `FileEntry` rows into `FileListItem`s by fetching their
-/// associated tags and authors. Matches the per-file loop used inside `file_list`.
+/// associated tags and authors.
 pub(super) async fn hydrate_file_items(
     pool: &sqlx::SqlitePool,
     files: Vec<FileEntry>,
@@ -189,26 +192,55 @@ pub(super) async fn hydrate_file_items(
     // rebuild absolute paths from the stored relative values per row.
     let roots = crate::commands::settings::load_path_roots(pool).await?;
 
+    let mut ids: Vec<_> = files.iter().map(|file| file.id).collect();
+    ids.sort_unstable();
+    ids.dedup();
+    let mut tags = HashMap::<i64, Vec<Tag>>::new();
+    let mut authors = HashMap::<i64, Vec<Author>>::new();
+    for chunk in ids.chunks(FILE_CHUNK) {
+        let placeholders = vec!["?"; chunk.len()].join(",");
+        let mut tag_query = sqlx::query_as::<_, (i64, i64, String, Option<String>, String)>(
+            sqlx::AssertSqlSafe(format!(
+                "SELECT ft.file_id, t.id, t.name, t.color, t.created_at FROM file_tags ft
+             JOIN tags t ON t.id = ft.tag_id WHERE ft.file_id IN ({placeholders})
+             ORDER BY ft.file_id, ft.tag_id"
+            )),
+        );
+        let mut author_query =
+            sqlx::query_as::<_, (i64, i64, String, String)>(sqlx::AssertSqlSafe(format!(
+                "SELECT fa.file_id, a.id, a.name, a.created_at FROM file_authors fa
+             JOIN authors a ON a.id = fa.author_id WHERE fa.file_id IN ({placeholders})
+             ORDER BY fa.file_id, fa.author_id"
+            )));
+        for &id in chunk {
+            tag_query = tag_query.bind(id);
+            author_query = author_query.bind(id);
+        }
+        for (file_id, id, name, color, created_at) in
+            tag_query.fetch_all(pool).await.map_err(|e| e.to_string())?
+        {
+            tags.entry(file_id).or_default().push(Tag {
+                id,
+                name,
+                color,
+                created_at,
+            });
+        }
+        for (file_id, id, name, created_at) in author_query
+            .fetch_all(pool)
+            .await
+            .map_err(|e| e.to_string())?
+        {
+            authors.entry(file_id).or_default().push(Author {
+                id,
+                name,
+                created_at,
+            });
+        }
+    }
+
     let mut items = Vec::with_capacity(files.len());
     for file in files {
-        let tags: Vec<Tag> = sqlx::query_as(
-            "SELECT t.id, t.name, t.color, t.created_at FROM tags t
-             INNER JOIN file_tags ft ON t.id = ft.tag_id WHERE ft.file_id = ?",
-        )
-        .bind(file.id)
-        .fetch_all(pool)
-        .await
-        .map_err(|e| e.to_string())?;
-
-        let authors: Vec<Author> = sqlx::query_as(
-            "SELECT a.id, a.name, a.created_at FROM authors a
-             INNER JOIN file_authors fa ON a.id = fa.author_id WHERE fa.file_id = ?",
-        )
-        .bind(file.id)
-        .fetch_all(pool)
-        .await
-        .map_err(|e| e.to_string())?;
-
         let storage_kind_ref = file.storage_kind.as_deref().unwrap_or("local");
         let abs_path = crate::path_resolve::to_absolute(
             storage_kind_ref,
@@ -239,8 +271,8 @@ pub(super) async fn hydrate_file_items(
             is_favorite: file.is_favorite,
             created_at: file.created_at,
             updated_at: file.updated_at,
-            tags,
-            authors,
+            tags: tags.get(&file.id).cloned().unwrap_or_default(),
+            authors: authors.get(&file.id).cloned().unwrap_or_default(),
         });
     }
     Ok(items)
@@ -258,14 +290,16 @@ pub async fn file_list_by_ids(app: Library, ids: Vec<i64>) -> Result<Vec<FileLis
     if ids.is_empty() {
         return Ok(Vec::new());
     }
-    let pool = app.pool.clone();
+    let files = file_entries_by_ids(&app.pool, &ids).await?;
+    hydrate_file_items(&app.pool, files).await
+}
 
-    // SQLite has a 999-parameter limit; chunk to stay safely under it. For
-    // the comic-drill use case `ids.len()` is rarely above a few hundred,
-    // but the chunked loop keeps the command honest for larger drills.
-    const CHUNK: usize = 500;
+pub(super) async fn file_entries_by_ids(
+    pool: &sqlx::SqlitePool,
+    ids: &[i64],
+) -> Result<Vec<FileEntry>, String> {
     let mut files: Vec<FileEntry> = Vec::with_capacity(ids.len());
-    for chunk in ids.chunks(CHUNK) {
+    for chunk in ids.chunks(FILE_CHUNK) {
         let placeholders = std::iter::repeat("?")
             .take(chunk.len())
             .collect::<Vec<_>>()
@@ -280,10 +314,10 @@ pub async fn file_list_by_ids(app: Library, ids: Vec<i64>) -> Result<Vec<FileLis
             q = q.bind(id);
         }
         let mut rows: Vec<FileEntry> = q
-            .fetch_all(&pool)
+            .fetch_all(pool)
             .await
             .map_err(|e| format!("Failed to load files by ids: {e}"))?;
         files.append(&mut rows);
     }
-    hydrate_file_items(&pool, files).await
+    Ok(files)
 }
