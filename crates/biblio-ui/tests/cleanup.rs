@@ -7,7 +7,7 @@ use biblio_core::{
     commands::{
         author::author_create,
         category::category_for_slug,
-        file::create_replace::file_create,
+        file::create_replace::{FileCreateParams, file_create},
         settings::settings_set,
         tag::tag_create,
     },
@@ -51,17 +51,13 @@ fn seed() -> (tempfile::TempDir, tempfile::TempDir) {
             std::fs::write(&source, bytes).unwrap();
             file_create(
                 lib.clone(),
-                source.to_str().unwrap().into(),
-                name.into(),
-                Some(category.id),
-                None,
-                authors,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
+                FileCreateParams {
+                    path: source.to_str().unwrap().into(),
+                    display_name: name.into(),
+                    category_id: Some(category.id),
+                    author_ids: authors,
+                    ..Default::default()
+                },
             )
             .await?;
         }
@@ -224,17 +220,13 @@ fn seed_with_omnibus() -> (tempfile::TempDir, tempfile::TempDir) {
             std::fs::write(&source, bytes).unwrap();
             file_create(
                 lib.clone(),
-                source.to_str().unwrap().into(),
-                name.into(),
-                Some(category.id),
-                None,
-                Some(vec![artist.id]),
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
+                FileCreateParams {
+                    path: source.to_str().unwrap().into(),
+                    display_name: name.into(),
+                    category_id: Some(category.id),
+                    author_ids: Some(vec![artist.id]),
+                    ..Default::default()
+                },
             )
             .await?;
         }

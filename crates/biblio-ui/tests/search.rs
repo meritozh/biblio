@@ -7,8 +7,11 @@
 use biblio_core::{
     Library,
     commands::{
-        author::author_create, category::category_for_slug, file::create_replace::file_create,
-        settings::settings_set, tag::tag_create,
+        author::author_create,
+        category::category_for_slug,
+        file::create_replace::{FileCreateParams, file_create},
+        settings::settings_set,
+        tag::tag_create,
     },
 };
 use nsh_core::prelude::px;
@@ -67,17 +70,14 @@ fn seed() -> Profile {
             std::fs::write(&source, name).unwrap();
             file_create(
                 lib.clone(),
-                source.to_str().unwrap().into(),
-                name.into(),
-                Some(books),
-                Some(vec![tag]),
-                None,
-                None,
-                None,
-                Some(favorite),
-                None,
-                None,
-                None,
+                FileCreateParams {
+                    path: source.to_str().unwrap().into(),
+                    display_name: name.into(),
+                    category_id: Some(books),
+                    tag_ids: Some(vec![tag]),
+                    is_favorite: Some(favorite),
+                    ..Default::default()
+                },
             )
             .await
             .unwrap();
@@ -409,17 +409,14 @@ fn seed_many_tokens() -> Profile {
             std::fs::write(&source, name).unwrap();
             file_create(
                 lib.clone(),
-                source.to_str().unwrap().into(),
-                name.into(),
-                Some(books),
-                Some(vec![tag_id]),
-                Some(vec![author_id]),
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
+                FileCreateParams {
+                    path: source.to_str().unwrap().into(),
+                    display_name: name.into(),
+                    category_id: Some(books),
+                    tag_ids: Some(vec![tag_id]),
+                    author_ids: Some(vec![author_id]),
+                    ..Default::default()
+                },
             )
             .await
             .unwrap();
@@ -525,17 +522,14 @@ fn seed_long_chip() -> Profile {
         std::fs::write(&source, "Sample Novel").unwrap();
         file_create(
             lib.clone(),
-            source.to_str().unwrap().into(),
-            "Sample Novel".into(),
-            Some(books),
-            Some(vec![sci_fi]),
-            Some(vec![author]),
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
+            FileCreateParams {
+                path: source.to_str().unwrap().into(),
+                display_name: "Sample Novel".into(),
+                category_id: Some(books),
+                tag_ids: Some(vec![sci_fi]),
+                author_ids: Some(vec![author]),
+                ..Default::default()
+            },
         )
         .await
         .unwrap();

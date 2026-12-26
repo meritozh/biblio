@@ -9,7 +9,7 @@ use biblio_core::{
     commands::{
         author::author_create,
         category::{category_for_slug, category_view_config_set},
-        file::create_replace::file_create,
+        file::create_replace::{FileCreateParams, file_create},
         settings::settings_set,
     },
 };
@@ -119,17 +119,13 @@ async fn seed_categories(lib: &Library, sources: &Path) {
         std::fs::write(&source, b"PK").unwrap();
         file_create(
             lib.clone(),
-            source.to_str().unwrap().into(),
-            name.into(),
-            Some(category),
-            None,
-            author.map(|a| vec![a]),
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
+            FileCreateParams {
+                path: source.to_str().unwrap().into(),
+                display_name: name.into(),
+                category_id: Some(category),
+                author_ids: author.map(|a| vec![a]),
+                ..Default::default()
+            },
         )
         .await
         .unwrap();
@@ -586,17 +582,12 @@ fn library_command_bar_grid_alignment_and_shortcut_keycap() -> Result<(), String
             std::fs::write(&source, b"PK").unwrap();
             file_create(
                 lib.clone(),
-                source.to_str().unwrap().into(),
-                name,
-                Some(comics),
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
+                FileCreateParams {
+                    path: source.to_str().unwrap().into(),
+                    display_name: name,
+                    category_id: Some(comics),
+                    ..Default::default()
+                },
             )
             .await
             .unwrap();

@@ -663,6 +663,7 @@ pub struct AuthorSetResponse {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::commands::file::create_replace::{FileCreateParams, file_create};
 
     /// Minimal authors + file_authors schema for merge tests.
     async fn seeded_pool() -> sqlx::SqlitePool {
@@ -829,36 +830,28 @@ mod tests {
             .await
             .unwrap()
             .id;
-        let file_a = crate::commands::file::create_replace::file_create(
+        let file_a = file_create(
             lib.clone(),
-            source_a.to_string_lossy().into_owned(),
-            "Book A".into(),
-            Some(novel.id),
-            None,
-            Some(vec![a_id]),
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
+            FileCreateParams {
+                path: source_a.to_string_lossy().into_owned(),
+                display_name: "Book A".into(),
+                category_id: Some(novel.id),
+                author_ids: Some(vec![a_id]),
+                ..Default::default()
+            },
         )
         .await
         .unwrap()
         .id;
-        let file_b = crate::commands::file::create_replace::file_create(
+        let file_b = file_create(
             lib.clone(),
-            source_b.to_string_lossy().into_owned(),
-            "Book B".into(),
-            Some(novel.id),
-            None,
-            Some(vec![b_id]),
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
+            FileCreateParams {
+                path: source_b.to_string_lossy().into_owned(),
+                display_name: "Book B".into(),
+                category_id: Some(novel.id),
+                author_ids: Some(vec![b_id]),
+                ..Default::default()
+            },
         )
         .await
         .unwrap()
@@ -933,36 +926,28 @@ mod tests {
             .unwrap()
             .id;
 
-        let file_1 = crate::commands::file::create_replace::file_create(
+        let file_1 = file_create(
             lib.clone(),
-            source_1.to_string_lossy().into_owned(),
-            "Part One".into(),
-            Some(novel.id),
-            None,
-            Some(vec![author_id]),
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
+            FileCreateParams {
+                path: source_1.to_string_lossy().into_owned(),
+                display_name: "Part One".into(),
+                category_id: Some(novel.id),
+                author_ids: Some(vec![author_id]),
+                ..Default::default()
+            },
         )
         .await
         .unwrap()
         .id;
-        let file_2 = crate::commands::file::create_replace::file_create(
+        let file_2 = file_create(
             lib.clone(),
-            source_2.to_string_lossy().into_owned(),
-            "Part Two".into(),
-            Some(novel.id),
-            None,
-            Some(vec![author_id]),
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
+            FileCreateParams {
+                path: source_2.to_string_lossy().into_owned(),
+                display_name: "Part Two".into(),
+                category_id: Some(novel.id),
+                author_ids: Some(vec![author_id]),
+                ..Default::default()
+            },
         )
         .await
         .unwrap()

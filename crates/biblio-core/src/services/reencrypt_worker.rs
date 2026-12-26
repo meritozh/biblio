@@ -2,10 +2,10 @@
 //! raw, hash-matchable form (rows with `remote_container IS NULL`, uploaded
 //! before the container feature existed).
 
+use super::transfer_events::Transfer::Reencrypt;
 use crate::Services;
 use std::path::PathBuf;
 
-use serde::Serialize;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
 use crate::commands::remote::{delete_on_remote, ensure_access_token_for_service, load_config};
@@ -19,14 +19,6 @@ const PIPELINE_DEPTH: usize = 5;
 #[derive(Debug, Clone)]
 pub struct ReencryptJob {
     pub file_id: i64,
-}
-
-#[derive(PartialEq, Debug, Clone, Serialize)]
-pub struct RemoteReencryptProgressEvent {
-    pub file_id: i64,
-    pub file_name: String,
-    pub status: String,
-    pub error: Option<String>,
 }
 
 struct Downloaded {
@@ -60,8 +52,10 @@ async fn download_leg(
                     break;
                 }
             }
-            Ok(None) => emit(&app, job.file_id, "", "skipped", None),
-            Err((name, err)) => emit(&app, job.file_id, &name, "error", Some(err)),
+            Ok(None) => Reencrypt
+                .for_file(&app, job.file_id, String::new())
+                .status("skipped"),
+            Err((name, err)) => Reencrypt.for_file(&app, job.file_id, name).error(&err),
         }
     }
 }
@@ -101,7 +95,9 @@ async fn download_one(
         .to_string_lossy()
         .to_string();
 
-    emit(app, file_id, &display_name, "downloading", None);
+    Reencrypt
+        .for_file(app, file_id, display_name.clone())
+        .status("downloading");
 
     let access_token = ensure_access_token_for_service(app)
         .await
@@ -148,13 +144,14 @@ async fn reencrypt_one(app: &Services, item: Downloaded) {
 
     let pool = app.pool.clone();
 
-    emit(app, file_id, &display_name, "uploading", None);
+    let events = Reencrypt.for_file(app, file_id, display_name);
+    events.status("uploading");
 
     let outcome = match wrap_and_upload(app, &app_root, &raw_temp, file_id, |_, _, _| {}).await {
         Ok(v) => v,
         Err(e) => {
             let _ = std::fs::remove_file(&raw_temp);
-            emit(app, file_id, &display_name, "error", Some(e));
+            events.error(&e);
             return;
         }
     };
@@ -199,15 +196,9 @@ async fn reencrypt_one(app: &Services, item: Downloaded) {
         },
     };
     if let Err(e) = commit {
-        emit(
-            app,
-            file_id,
-            &display_name,
-            "error",
-            Some(format!(
-                "DB update failed (raw original kept; will retry): {e}"
-            )),
-        );
+        events.error(&format!(
+            "DB update failed (raw original kept; will retry): {e}"
+        ));
         return;
     }
 
@@ -218,17 +209,5 @@ async fn reencrypt_one(app: &Services, item: Downloaded) {
         );
     }
 
-    emit(app, file_id, &display_name, "success", None);
-}
-
-fn emit(app: &Services, file_id: i64, file_name: &str, status: &str, error: Option<String>) {
-    let _ = app.emit(
-        "remote-reencrypt-progress",
-        &RemoteReencryptProgressEvent {
-            file_id,
-            file_name: file_name.to_string(),
-            status: status.to_string(),
-            error,
-        },
-    );
+    events.status("success");
 }

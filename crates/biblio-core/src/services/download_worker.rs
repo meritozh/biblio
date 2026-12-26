@@ -4,13 +4,13 @@
 //! concurrent `Range` requests with stall detection, `dlink` refresh on 403,
 //! live progress events, and cooperative cancellation.
 
+use super::transfer_events::Transfer::Download;
 use crate::{
     Services,
     commands::{remote::ensure_access_token_for_service, settings::load_path_roots},
     providers::baidu_netdisk::{CancelSender, CancelToken, download_file_to},
     services::container,
 };
-use serde::Serialize;
 use std::{
     collections::HashMap,
     fs,
@@ -107,7 +107,7 @@ impl DownloadQueue {
                 .ok()
                 .flatten()
                 .unwrap_or_default();
-            emit(services, file_id, &name, "cancelled", None, None);
+            Download.for_file(services, file_id, name).status("cancelled");
         }
         true
     }
@@ -198,23 +198,6 @@ impl DownloadObject for BaiduDownload {
     }
 }
 
-#[derive(PartialEq, Debug, Clone, Serialize)]
-pub struct RemoteDownloadProgressEvent {
-    pub file_id: i64,
-    pub file_name: String,
-    pub status: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub error: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub local_cache_path: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub downloaded_bytes: Option<i64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub total_bytes: Option<i64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub phase: Option<String>,
-}
-
 pub(crate) fn spawn(app: Services, workers: &tokio_util::task::TaskTracker) -> DownloadQueue {
     let objects = BaiduDownload(app.clone());
     spawn_with(app, objects, workers)
@@ -268,19 +251,20 @@ fn spawn_with(
                 Ok(None) => (String::new(), Err(FetchError::Failed("File not found".into()))),
                 Err(e) => (String::new(), Err(FetchError::Failed(e.to_string()))),
             };
+            let events = Download.for_file(&app, job.file_id, name);
             match result {
                 Ok(path) => {
                     let absolute = path.to_string_lossy().into_owned();
                     job.settle(CopyState::Ready(path));
-                    emit(&app, job.file_id, &name, "success", None, Some(absolute));
+                    events.downloaded(&absolute);
                 }
                 Err(FetchError::Cancelled) => {
                     job.settle(CopyState::Failed("Download cancelled".into()));
-                    emit(&app, job.file_id, &name, "cancelled", None, None);
+                    events.status("cancelled");
                 }
                 Err(FetchError::Failed(e)) => {
                     job.settle(CopyState::Failed(e.clone()));
-                    emit(&app, job.file_id, &name, "error", Some(e), None);
+                    events.error(&e);
                 }
             }
         }
@@ -375,16 +359,20 @@ async fn download(
         .into_temp_path();
 
     job.state.send_replace(CopyState::Downloading);
-    emit(
-        app,
-        job.file_id,
-        &file.display_name,
-        "downloading",
-        None,
-        None,
-    );
-
-    let progress_throttle = Arc::new(Mutex::new(Instant::now() - Duration::from_secs(1)));
+    let events = Download.for_file(app, job.file_id, file.display_name.clone());
+    events.status("downloading");
+    let throttle = Mutex::new(Instant::now() - Duration::from_secs(1));
+    let on_progress: ProgressSink = Arc::new(move |done, total| {
+        if total == 0 {
+            return;
+        }
+        let mut last = throttle.lock().unwrap();
+        let now = Instant::now();
+        if done >= total || now.duration_since(*last) >= Duration::from_millis(250) {
+            *last = now;
+            events.download_progress(done as i64, total as i64);
+        }
+    });
 
     match source {
         Source::Single {
@@ -392,22 +380,6 @@ async fn download(
             wrapped,
             expected_wire_size,
         } => {
-            let app_cb = app.clone();
-            let file_id = job.file_id;
-            let name_cb = file.display_name.clone();
-            let throttle = progress_throttle.clone();
-            let on_progress: ProgressSink = Arc::new(move |done, total| {
-                if total == 0 {
-                    return;
-                }
-                let mut last = throttle.lock().unwrap();
-                let now = Instant::now();
-                if done >= total || now.duration_since(*last) >= Duration::from_millis(250) {
-                    *last = now;
-                    emit_progress(&app_cb, file_id, &name_cb, done as i64, total as i64);
-                }
-            });
-
             objects
                 .fetch(
                     id,
@@ -434,16 +406,13 @@ async fn download(
                 .await
                 .map_err(FetchError::Failed)?;
             download_split(
-                app,
-                job.file_id,
-                &file.display_name,
                 objects,
                 parts,
                 &object,
                 &staged,
                 &key,
                 &job.cancel,
-                &progress_throttle,
+                on_progress,
             )
             .await?;
             check_size(&staged, file.remote_size).map_err(FetchError::Failed)?;
@@ -476,18 +445,14 @@ fn check_size(path: &Path, expected: Option<i64>) -> Result<(), String> {
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn download_split(
-    app: &Services,
-    file_id: i64,
-    display_name: &str,
     objects: &dyn DownloadObject,
     parts: Vec<(i64, String, Option<String>, Option<i64>)>,
     object: &Path,
     staged: &Path,
     key: &[u8; 32],
     cancel: &CancelToken,
-    throttle: &Arc<Mutex<Instant>>,
+    report_progress: ProgressSink,
 ) -> Result<(), FetchError> {
     let mut output = fs::File::create(staged).map_err(|e| FetchError::Failed(e.to_string()))?;
     let total_wire: u64 = parts
@@ -504,27 +469,15 @@ async fn download_split(
             .filter(|s| !s.is_empty())
             .ok_or_else(|| FetchError::Failed(format!("Part {index} ({name}) missing fs_id")))?;
         let part_expected = part_wire_size.and_then(|v| u64::try_from(v).ok());
-        let app_cb = app.clone();
-        let name_cb = display_name.to_string();
-        let throttle_cb = throttle.clone();
+        let report = report_progress.clone();
         let base_wire = completed_wire;
         let known_total = total_wire;
 
         let on_progress: ProgressSink = Arc::new(move |done, part_total| {
-            let denom = if known_total > 0 { known_total } else { part_total };
-            if denom == 0 {
-                return;
-            }
-            let overall = if known_total > 0 {
-                (base_wire + done).min(known_total)
+            if known_total > 0 {
+                report((base_wire + done).min(known_total), known_total);
             } else {
-                done
-            };
-            let mut last = throttle_cb.lock().unwrap();
-            let now = Instant::now();
-            if overall >= denom || now.duration_since(*last) >= Duration::from_millis(250) {
-                *last = now;
-                emit_progress(&app_cb, file_id, &name_cb, overall as i64, denom as i64);
+                report(done, part_total);
             }
         });
 
@@ -647,45 +600,6 @@ fn derive_basename(remote_path: &str, original_path: Option<&str>, display_name:
         Some(e) if !e.is_empty() => format!("{cleaned}.{e}"),
         _ => cleaned,
     }
-}
-
-fn emit(
-    app: &Services,
-    file_id: i64,
-    file_name: &str,
-    status: &str,
-    error: Option<String>,
-    local_cache_path: Option<String>,
-) {
-    let _ = app.emit(
-        "remote-download-progress",
-        &RemoteDownloadProgressEvent {
-            file_id,
-            file_name: file_name.to_string(),
-            status: status.to_string(),
-            error,
-            local_cache_path,
-            downloaded_bytes: None,
-            total_bytes: None,
-            phase: None,
-        },
-    );
-}
-
-fn emit_progress(app: &Services, file_id: i64, file_name: &str, done: i64, total: i64) {
-    let _ = app.emit(
-        "remote-download-progress",
-        &RemoteDownloadProgressEvent {
-            file_id,
-            file_name: file_name.to_string(),
-            status: "downloading".to_string(),
-            error: None,
-            local_cache_path: None,
-            downloaded_bytes: Some(done),
-            total_bytes: Some(total),
-            phase: Some("downloading".to_string()),
-        },
-    );
 }
 
 #[cfg(test)]

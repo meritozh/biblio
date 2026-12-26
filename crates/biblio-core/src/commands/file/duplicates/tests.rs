@@ -4,7 +4,9 @@ use crate::commands::{
     author::author_create,
     category::category_for_slug,
     file::{
-        create_replace::file_create, delete_move::file_delete, search_lucky_status::file_replace,
+        create_replace::{FileCreateParams, file_create},
+        delete_move::file_delete,
+        search_lucky_status::file_replace,
     },
     metadata::metadata_set,
     settings::settings_set,
@@ -45,21 +47,14 @@ async fn create_local_file(
     std::fs::write(&src, bytes).unwrap();
     file_create(
         lib.clone(),
-        src.to_string_lossy().into_owned(),
-        display_name.to_owned(),
-        category_id,
-        None,
-        if author_ids.is_empty() {
-            None
-        } else {
-            Some(author_ids)
+        FileCreateParams {
+            path: src.to_string_lossy().into_owned(),
+            display_name: display_name.to_owned(),
+            category_id,
+            author_ids: (!author_ids.is_empty()).then_some(author_ids),
+            progress: progress.map(str::to_owned),
+            ..Default::default()
         },
-        None,
-        progress.map(str::to_owned),
-        None,
-        None,
-        None,
-        None,
     )
     .await
     .unwrap()

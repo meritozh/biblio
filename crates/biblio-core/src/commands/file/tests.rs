@@ -270,7 +270,7 @@ mod filter_sql_tests {
 
 #[cfg(test)]
 mod unified_list_tests {
-    use super::listing::file_list;
+    use super::listing::{FileListParams, file_list};
     use super::search_lucky_status::file_search;
     use crate::Library;
 
@@ -379,15 +379,10 @@ mod unified_list_tests {
     async fn names(lib: &Library, query: Option<&str>) -> Vec<String> {
         let mut names: Vec<String> = file_list(
             lib.clone(),
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            query.map(str::to_owned),
-            None,
-            None,
+            FileListParams {
+                query: query.map(str::to_owned),
+                ..Default::default()
+            },
         )
         .await
         .unwrap()

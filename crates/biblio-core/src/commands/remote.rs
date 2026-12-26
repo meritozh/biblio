@@ -12,14 +12,15 @@ use std::time::Duration;
 use tokio::sync::Mutex as AsyncMutex;
 
 use crate::library::PendingOAuth;
-pub use crate::providers::baidu_netdisk::{
-    DEFAULT_REDIRECT_URI, is_ip_callback_url, set_api_base_override,
-};
 use crate::providers::baidu_netdisk::{
     BaiduError, BoundCallbackServer, CallbackOutcome, CancelSender, CancelToken,
-    LEGACY_IP_REDIRECT_URI, UploadResult, build_authorize_url, build_callback_authorize_url,
-    build_oob_authorize_url, delete_files, exchange_authorization_code, get_account_info,
-    get_quota, refresh_access_token, upload_file, upload_file_prehashed,
+    LEGACY_IP_REDIRECT_URI, PrehashedUpload, UploadResult, build_authorize_url,
+    build_callback_authorize_url, build_oob_authorize_url, delete_files,
+    exchange_authorization_code, get_account_info, get_quota, refresh_access_token, upload_file,
+    upload_file_prehashed,
+};
+pub use crate::providers::baidu_netdisk::{
+    DEFAULT_REDIRECT_URI, is_ip_callback_url, set_api_base_override,
 };
 
 const OAUTH_TIMEOUT: Duration = Duration::from_secs(300);
@@ -345,22 +346,25 @@ pub async fn remote_get_oob_authorize_url(
     build_oob_authorize_url(&app_key, use_code_flow).map_err(|e: BaiduError| e.to_command_error())
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn verify_and_save_login(
-    app: &crate::Services,
-    mut cancel: CancelToken,
+struct LoginParams {
     app_key: String,
     secret_key: Option<String>,
     access_token: String,
     refresh_token: Option<String>,
     expires_in_secs: i64,
     app_root: Option<String>,
+}
+
+async fn verify_and_save_login(
+    app: &crate::Services,
+    mut cancel: CancelToken,
+    login: LoginParams,
 ) -> Result<RemoteConfig, String> {
-    let app_key = app_key.trim().to_string();
+    let app_key = login.app_key.trim().to_string();
     if app_key.is_empty() {
         return Err("AppKey is required".into());
     }
-    let access_token = access_token.trim().to_string();
+    let access_token = login.access_token.trim().to_string();
     if access_token.is_empty() {
         return Err("Access token is required".into());
     }
@@ -383,14 +387,19 @@ async fn verify_and_save_login(
     let mut cfg = load_config(pool).await;
     cfg.enabled = true;
     cfg.app_key = app_key;
-    if let Some(sk) = secret_key {
+    if let Some(sk) = login.secret_key {
         cfg.secret_key = sk.trim().to_string();
     }
     cfg.access_token = access_token;
-    cfg.refresh_token = refresh_token.unwrap_or_default();
-    cfg.access_token_expires_at = chrono::Utc::now().timestamp() + expires_in_secs.max(1);
-    if let Some(root) = app_root.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
-        cfg.app_root = root;
+    cfg.refresh_token = login.refresh_token.unwrap_or_default();
+    cfg.access_token_expires_at = chrono::Utc::now().timestamp() + login.expires_in_secs.max(1);
+    if let Some(root) = login
+        .app_root
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        cfg.app_root = root.to_owned();
     }
     cfg.account_name = info.display_name().to_string();
     cfg.vip_type = Some(info.vip_type);
@@ -416,12 +425,14 @@ pub async fn remote_login(
     verify_and_save_login(
         &app,
         CancelToken::never(),
-        app_key,
-        None,
-        access_token,
-        None,
-        expires_in_secs,
-        app_root,
+        LoginParams {
+            app_key,
+            secret_key: None,
+            access_token,
+            refresh_token: None,
+            expires_in_secs,
+            app_root,
+        },
     )
     .await
 }
@@ -470,12 +481,14 @@ pub async fn remote_login_with_code(
     verify_and_save_login(
         &app,
         CancelToken::never(),
-        app_key,
-        Some(secret_key),
-        access_token,
-        refresh_token,
-        expires_in,
-        app_root,
+        LoginParams {
+            app_key,
+            secret_key: Some(secret_key),
+            access_token,
+            refresh_token,
+            expires_in_secs: expires_in,
+            app_root,
+        },
     )
     .await
 }
@@ -582,12 +595,14 @@ pub async fn remote_oauth_start(
                         let updated = verify_and_save_login(
                             &services_cb,
                             cancel,
-                            effective_app_key,
-                            Some(effective_secret),
-                            access_token,
-                            refresh_token,
-                            expires_in,
-                            Some(effective_root),
+                            LoginParams {
+                                app_key: effective_app_key,
+                                secret_key: Some(effective_secret),
+                                access_token,
+                                refresh_token,
+                                expires_in_secs: expires_in,
+                                app_root: Some(effective_root),
+                            },
                         )
                         .await?;
                         let _ = services_cb.emit(
@@ -722,14 +737,9 @@ pub async fn upload_to_remote(
         .map_err(|e: BaiduError| e.to_command_error())
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn upload_prehashed_to_remote<F: Future<Output = ()> + Send>(
     services: &crate::Services,
-    local_path: &std::path::Path,
-    remote_path: &str,
-    slice_size: usize,
-    block_list: Vec<String>,
-    total_size: i64,
+    file: PrehashedUpload<'_>,
     cancel: CancelToken,
     on_upload_id: impl FnMut(String) -> F,
     on_progress: impl FnMut(crate::providers::baidu_netdisk::UploadPhase, i64, i64),
@@ -743,18 +753,7 @@ pub(crate) async fn upload_prehashed_to_remote<F: Future<Output = ()> + Send>(
                 BaiduError::from(e)
             }
         })?;
-    upload_file_prehashed(
-        &access_token,
-        local_path,
-        remote_path,
-        slice_size,
-        block_list,
-        total_size,
-        cancel,
-        on_upload_id,
-        on_progress,
-    )
-    .await
+    upload_file_prehashed(&access_token, file, cancel, on_upload_id, on_progress).await
 }
 
 pub async fn delete_on_remote(pool: &sqlx::SqlitePool, remote_path: &str) -> Result<(), String> {

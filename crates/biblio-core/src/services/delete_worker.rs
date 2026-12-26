@@ -11,8 +11,8 @@
 //! leave the DB row in place. Either way: only after every external side
 //! effect succeeds do we actually drop the row.
 
+use super::transfer_events::Transfer::Delete;
 use crate::Services;
-use serde::Serialize;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
 use crate::commands::remote::delete_on_remote_for_file;
@@ -20,14 +20,6 @@ use crate::commands::remote::delete_on_remote_for_file;
 #[derive(Debug, Clone)]
 pub struct DeleteJob {
     pub file_id: i64,
-}
-
-#[derive(PartialEq, Debug, Clone, Serialize)]
-pub struct RemoteDeleteProgressEvent {
-    pub file_id: i64,
-    pub file_name: String,
-    pub status: String,
-    pub error: Option<String>,
 }
 
 pub fn spawn(app: Services, workers: &tokio_util::task::TaskTracker) -> UnboundedSender<DeleteJob> {
@@ -47,6 +39,7 @@ async fn run(app: Services, mut rx: UnboundedReceiver<DeleteJob>) {
 
 async fn process_one(app: &Services, job: DeleteJob) {
     let DeleteJob { file_id } = job;
+    let mut events = Delete.for_file(app, file_id, String::new());
 
     let pool = app.pool.clone();
 
@@ -61,7 +54,7 @@ async fn process_one(app: &Services, job: DeleteJob) {
     {
         Ok(r) => r,
         Err(e) => {
-            emit(app, file_id, "", "error", Some(e.to_string()));
+            events.error(&e.to_string());
             return;
         }
     };
@@ -69,16 +62,17 @@ async fn process_one(app: &Services, job: DeleteJob) {
     let Some((stored_path, display_name, in_storage, local_cache_path, storage_kind)) = row else {
         // Row already gone — treat as success so a duplicate-enqueue
         // doesn't surface a confusing error.
-        emit(app, file_id, "", "success", None);
+        events.status("success");
         return;
     };
+    events.file_name = display_name;
 
     // Resolve stored relative paths → absolute for the external op
     // (Baidu API for remote, fs::remove_file for local).
     let roots = match crate::commands::settings::load_path_roots(&pool).await {
         Ok(r) => r,
         Err(e) => {
-            emit(app, file_id, &display_name, "error", Some(e));
+            events.error(&e);
             return;
         }
     };
@@ -91,11 +85,11 @@ async fn process_one(app: &Services, job: DeleteJob) {
     .to_string_lossy()
     .to_string();
 
-    emit(app, file_id, &display_name, "deleting", None);
+    events.status("deleting");
 
     if storage_kind == "remote" {
         if let Err(e) = delete_on_remote_for_file(&pool, file_id, &path).await {
-            emit(app, file_id, &display_name, "error", Some(e));
+            events.error(&e);
             return;
         }
     } else if in_storage {
@@ -105,13 +99,7 @@ async fn process_one(app: &Services, job: DeleteJob) {
             // DELETE. Anything else (permission denied, file locked, IO
             // error) surfaces and leaves the row so the user can retry.
             if e.kind() != std::io::ErrorKind::NotFound {
-                emit(
-                    app,
-                    file_id,
-                    &display_name,
-                    "error",
-                    Some(format!("Failed to remove local file: {e}")),
-                );
+                events.error(&format!("Failed to remove local file: {e}"));
                 return;
             }
         }
@@ -134,27 +122,9 @@ async fn process_one(app: &Services, job: DeleteJob) {
         .execute(&pool)
         .await
     {
-        emit(
-            app,
-            file_id,
-            &display_name,
-            "error",
-            Some(format!("DB delete failed: {e}")),
-        );
+        events.error(&format!("DB delete failed: {e}"));
         return;
     }
 
-    emit(app, file_id, &display_name, "success", None);
-}
-
-fn emit(app: &Services, file_id: i64, file_name: &str, status: &str, error: Option<String>) {
-    let _ = app.emit(
-        "remote-delete-progress",
-        &RemoteDeleteProgressEvent {
-            file_id,
-            file_name: file_name.to_string(),
-            status: status.to_string(),
-            error,
-        },
-    );
+    events.status("success");
 }

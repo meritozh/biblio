@@ -7,8 +7,11 @@
 use biblio_core::{
     Library,
     commands::{
-        Tag, category::category_for_slug, file::collections::Collection,
-        file::create_replace::file_create, settings::settings_set,
+        Tag,
+        category::category_for_slug,
+        file::collections::Collection,
+        file::create_replace::{FileCreateParams, file_create},
+        settings::settings_set,
     },
 };
 use biblio_ui::{
@@ -58,17 +61,12 @@ fn seed(count: usize) -> (tempfile::TempDir, tempfile::TempDir) {
             std::fs::write(&source, b"PK").unwrap();
             file_create(
                 lib.clone(),
-                source.to_str().unwrap().into(),
-                name.as_str().into(),
-                Some(category.id),
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
+                FileCreateParams {
+                    path: source.to_str().unwrap().into(),
+                    display_name: name.as_str().into(),
+                    category_id: Some(category.id),
+                    ..Default::default()
+                },
             )
             .await
             .unwrap();

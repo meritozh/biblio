@@ -11,4 +11,5 @@ pub mod delete_worker;
 pub mod download_worker;
 pub mod import_worker;
 pub mod reencrypt_worker;
+mod transfer_events;
 pub mod upload_worker;

@@ -7,7 +7,10 @@ use biblio_core::{
     commands::{
         author::{author_assign, author_create, author_list},
         category::category_for_slug,
-        file::{create_replace::file_create, listing::file_list},
+        file::{
+            create_replace::{FileCreateParams, file_create},
+            listing::{FileListParams, file_list},
+        },
         settings::settings_set,
         tag::{tag_assign, tag_create, tag_list},
     },
@@ -56,17 +59,12 @@ fn seed() -> Seeded {
             std::fs::write(&source, b"PK").unwrap();
             let file = file_create(
                 lib.clone(),
-                source.to_str().unwrap().into(),
-                name.into(),
-                Some(category.id),
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
+                FileCreateParams {
+                    path: source.to_str().unwrap().into(),
+                    display_name: name.into(),
+                    category_id: Some(category.id),
+                    ..Default::default()
+                },
             )
             .await
             .unwrap();
@@ -383,19 +381,7 @@ fn tags_merge_batch_delete_and_clean_unused() -> Result<(), String> {
     let seeded = seed();
     let dir = seeded.profile.path();
     with_library(dir, |lib| async move {
-        let files = file_list(
-            lib.clone(),
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-        )
-        .await?;
+        let files = file_list(lib.clone(), FileListParams::default()).await?;
         let bravo_id = files
             .files
             .iter()
@@ -481,19 +467,7 @@ fn authors_merge_multi_filter_and_clean_unused() -> Result<(), String> {
     let seeded = seed();
     let dir = seeded.profile.path();
     with_library(dir, |lib| async move {
-        let files = file_list(
-            lib.clone(),
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-        )
-        .await?;
+        let files = file_list(lib.clone(), FileListParams::default()).await?;
         let bravo_id = files
             .files
             .iter()
@@ -568,19 +542,7 @@ fn deleting_used_author_can_merge_to_fallback_or_delete_with_files() -> Result<(
     let seeded = seed();
     let dir = seeded.profile.path();
     with_library(dir, |lib| async move {
-        let files = file_list(
-            lib.clone(),
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-        )
-        .await?;
+        let files = file_list(lib.clone(), FileListParams::default()).await?;
         let bravo_id = files
             .files
             .iter()
@@ -616,7 +578,7 @@ fn deleting_used_author_can_merge_to_fallback_or_delete_with_files() -> Result<(
 
     let (authors, files) = with_library(dir, |lib| async move {
         let authors = author_list(lib.clone(), Some(true), None, None, None).await?;
-        let files = file_list(lib, None, None, None, None, None, None, None, None, None).await?;
+        let files = file_list(lib, FileListParams::default()).await?;
         Ok((authors, files))
     });
     let author_summary: Vec<(&str, i64)> = authors

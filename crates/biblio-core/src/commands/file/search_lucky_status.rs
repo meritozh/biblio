@@ -1,4 +1,6 @@
 use super::*;
+use super::{create_replace::FileCreateParams, listing::FileListParams};
+
 /// Minimum query length, in Unicode characters, for an FTS5 trigram lookup.
 /// Trigram only indexes 3-character windows, so anything shorter has no
 /// indexed term to match.
@@ -164,7 +166,7 @@ pub async fn file_search(
     app: Library,
     query: String,
     category_id: Option<i64>,
-    tag_ids: Option<Vec<i64>>,
+    _tag_ids: Option<Vec<i64>>,
     _metadata_filters: Option<Vec<MetadataFilter>>,
     sort_by: Option<String>,
     sort_desc: Option<bool>,
@@ -174,15 +176,16 @@ pub async fn file_search(
 ) -> Result<FileListResponse, String> {
     super::listing::file_list(
         app,
-        category_id,
-        tag_ids,
-        None,
-        sort_by,
-        sort_desc,
-        conditions,
-        Some(query),
-        limit,
-        offset,
+        FileListParams {
+            category_id,
+            sort_by,
+            sort_desc,
+            conditions,
+            query: Some(query),
+            limit,
+            offset,
+            ..Default::default()
+        },
     )
     .await
 }
@@ -372,17 +375,19 @@ pub async fn file_replace(
     // cover or database error must leave the curated library entry intact.
     let mut created = file_create(
         app.clone(),
-        path,
-        display_name,
-        category_id,
-        tag_ids,
-        author_ids,
-        metadata,
-        progress,
-        is_favorite,
-        cover_data,
-        cover_mime_type,
-        staged_cover_path,
+        FileCreateParams {
+            path,
+            display_name,
+            category_id,
+            tag_ids,
+            author_ids,
+            metadata,
+            progress,
+            is_favorite,
+            cover_data,
+            cover_mime_type,
+            staged_cover_path,
+        },
     )
     .await?;
     if let Err(error) = super::delete_move::file_delete(app, existing_file_id).await {

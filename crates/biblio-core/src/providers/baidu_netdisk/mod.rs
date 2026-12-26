@@ -35,7 +35,7 @@ pub use download::download_file_to;
 pub use http::{CancelSender, CancelToken, set_api_base_override};
 pub use oauth_callback::{BoundCallbackServer, CallbackOutcome, is_ip_callback_url};
 pub use types::{BaiduError, BaiduErrorKind, UploadResult};
-pub use upload::{UploadPhase, upload_file, upload_file_prehashed};
+pub use upload::{PrehashedUpload, UploadPhase, upload_file, upload_file_prehashed};
 
 use std::time::Duration;
 

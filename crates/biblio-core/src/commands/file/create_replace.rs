@@ -80,20 +80,39 @@ pub async fn file_get(app: Library, id: i64) -> Result<FileWithDetails, String> 
     })
 }
 
+/// Supply the source path, display name and category for every import.
+#[derive(Default)]
+pub struct FileCreateParams {
+    pub path: String,
+    pub display_name: String,
+    pub category_id: Option<i64>,
+    pub tag_ids: Option<Vec<i64>>,
+    pub author_ids: Option<Vec<i64>>,
+    pub metadata: Option<Vec<MetadataInput>>,
+    pub progress: Option<String>,
+    pub is_favorite: Option<bool>,
+    pub cover_data: Option<Vec<u8>>,
+    pub cover_mime_type: Option<String>,
+    pub staged_cover_path: Option<String>,
+}
+
 pub async fn file_create(
     app: Library,
-    path: String,
-    display_name: String,
-    category_id: Option<i64>,
-    tag_ids: Option<Vec<i64>>,
-    author_ids: Option<Vec<i64>>,
-    metadata: Option<Vec<MetadataInput>>,
-    progress: Option<String>,
-    is_favorite: Option<bool>,
-    cover_data: Option<Vec<u8>>,
-    cover_mime_type: Option<String>,
-    staged_cover_path: Option<String>,
+    params: FileCreateParams,
 ) -> Result<FileCreateResponse, String> {
+    let FileCreateParams {
+        path,
+        display_name,
+        category_id,
+        tag_ids,
+        author_ids,
+        metadata,
+        progress,
+        is_favorite,
+        cover_data,
+        cover_mime_type,
+        staged_cover_path,
+    } = params;
     let pool = app.pool.clone();
 
     // Inline `cover_data` (user uploaded one in the form) wins. When absent,

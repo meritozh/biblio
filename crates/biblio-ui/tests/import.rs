@@ -9,7 +9,10 @@ use biblio_core::{
     Library,
     commands::{
         category::category_for_slug,
-        file::{create_replace::file_create, listing::file_list},
+        file::{
+            create_replace::{FileCreateParams, file_create},
+            listing::{FileListParams, file_list},
+        },
         settings::settings_set,
     },
 };
@@ -59,17 +62,12 @@ async fn seed(lib: Library, root: PathBuf, with_dune: bool) -> Result<Seeded, St
         std::fs::write(&source, "First edition.").map_err(|e| e.to_string())?;
         file_create(
             lib,
-            source.to_string_lossy().into_owned(),
-            "Dune.txt".into(),
-            Some(novel),
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
+            FileCreateParams {
+                path: source.to_string_lossy().into_owned(),
+                display_name: "Dune.txt".into(),
+                category_id: Some(novel),
+                ..Default::default()
+            },
         )
         .await?;
     }
@@ -131,15 +129,10 @@ fn page(seeded: Seeded) -> View {
             move |lib| {
                 file_list(
                     lib,
-                    Some(novel),
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
+                    FileListParams {
+                        category_id: Some(novel),
+                        ..Default::default()
+                    },
                 )
             },
             move |r| {
@@ -296,7 +289,7 @@ fn picked_files_are_analyzed_and_imported_into_the_catalog() -> Result<(), Strin
     drop(app);
 
     let files = with_library_test(dir.path(), |lib| async move {
-        file_list(lib, None, None, None, None, None, None, None, None, None).await
+        file_list(lib, FileListParams::default()).await
     });
     assert_eq!(files.files.len(), 2);
     for file in &files.files {
@@ -327,7 +320,7 @@ fn assign_fallback_author_button_moves_missing_items_to_ready() -> Result<(), St
     drop(app);
 
     let files = with_library_test(dir.path(), |lib| async move {
-        file_list(lib, None, None, None, None, None, None, None, None, None).await
+        file_list(lib, FileListParams::default()).await
     });
     assert_eq!(files.files.len(), 2);
     for file in &files.files {

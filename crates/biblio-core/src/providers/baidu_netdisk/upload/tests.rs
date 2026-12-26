@@ -232,13 +232,16 @@ async fn prehashed_upload_uses_locateupload_host_and_reports_uploadid() {
     let seen_uid = Arc::new(Mutex::new(None::<String>));
     let seen_uid_cb = seen_uid.clone();
     let base = format!("http://{main_addr}");
+    let mut progress = Vec::new();
     let res = upload_file_prehashed_with_bases(
         "tok",
-        &tmp,
-        "/apps/biblio/obj",
-        6,
-        vec!["h0".into(), "h1".into()],
-        10,
+        PrehashedUpload {
+            local_path: &tmp,
+            remote_path: "/apps/biblio/obj",
+            slice_size: 6,
+            block_list: vec!["h0".into(), "h1".into()],
+            total_size: 10,
+        },
         &base,
         &base,
         CancelToken::never(),
@@ -249,13 +252,17 @@ async fn prehashed_upload_uses_locateupload_host_and_reports_uploadid() {
                 *seen.lock().unwrap() = Some(uid);
             }
         },
-        |_, _, _| {},
+        |phase, done, total| progress.push((phase, done, total)),
     )
     .await
     .unwrap();
 
     assert_eq!(seen_uid.lock().unwrap().as_deref(), Some("uid-123"));
     assert_eq!(edge_hits.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        progress,
+        [0, 6, 10].map(|done| (UploadPhase::Uploading, done, 10))
+    );
     assert_eq!(res.fs_id, "999");
     let _ = std::fs::remove_file(&tmp);
 }
@@ -267,11 +274,13 @@ async fn prehashed_upload_honors_cancellation() {
     tx.cancel();
     let err = upload_file_prehashed_with_bases(
         "tok",
-        &tmp,
-        "/apps/biblio/obj",
-        1024,
-        vec!["h0".into()],
-        3,
+        PrehashedUpload {
+            local_path: &tmp,
+            remote_path: "/apps/biblio/obj",
+            slice_size: 1024,
+            block_list: vec!["h0".into()],
+            total_size: 3,
+        },
         "http://127.0.0.1:1",
         "http://127.0.0.1:1",
         token,

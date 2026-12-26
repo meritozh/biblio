@@ -3,23 +3,35 @@ use std::collections::HashMap;
 
 const FILE_CHUNK: usize = 500;
 
+/// Tag predicates, like the other editor filters, belong in `conditions`.
+#[derive(Default)]
+pub struct FileListParams {
+    pub category_id: Option<i64>,
+    pub status: Option<String>,
+    pub sort_by: Option<String>,
+    pub sort_desc: Option<bool>,
+    pub conditions: Option<Vec<FilterCondition>>,
+    pub query: Option<String>,
+    pub limit: Option<i32>,
+    pub offset: Option<i32>,
+}
+
 /// Paginated file list with optional free-text `query`.
 ///
 /// Blank / absent `query` → plain list. Non-blank applies the FTS5 / LIKE
 /// filter from [`prepare_search_filter`]. A non-blank query that sanitizes
 /// to nothing (all punctuation) returns an empty page.
-pub async fn file_list(
-    app: Library,
-    category_id: Option<i64>,
-    _tag_ids: Option<Vec<i64>>,
-    status: Option<String>,
-    sort_by: Option<String>,
-    sort_desc: Option<bool>,
-    conditions: Option<Vec<FilterCondition>>,
-    query: Option<String>,
-    limit: Option<i32>,
-    offset: Option<i32>,
-) -> Result<FileListResponse, String> {
+pub async fn file_list(app: Library, params: FileListParams) -> Result<FileListResponse, String> {
+    let FileListParams {
+        category_id,
+        status,
+        sort_by,
+        sort_desc,
+        conditions,
+        query,
+        limit,
+        offset,
+    } = params;
     let pool = app.pool.clone();
     let limit = limit.unwrap_or(50);
     let offset = offset.unwrap_or(0);

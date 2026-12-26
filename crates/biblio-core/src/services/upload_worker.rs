@@ -4,14 +4,15 @@
 //! cancellation, single-pass encrypt+hash, tier-adaptive slice sizing,
 //! pre-flight quota checking, and SQLite-backed resume checkpoints.
 
+use super::transfer_events::Transfer::Upload;
 use crate::Services;
 use crate::commands::remote::{
     delete_many_on_remote, delete_on_remote, ensure_access_token_for_service, load_config,
     upload_prehashed_to_remote, write_setting,
 };
 use crate::providers::baidu_netdisk::{
-    CancelSender, CancelToken, UploadPhase, UploadResult, UploadTierLimits, get_account_info,
-    get_quota,
+    CancelSender, CancelToken, PrehashedUpload, UploadPhase, UploadResult, UploadTierLimits,
+    get_account_info, get_quota,
 };
 use crate::services::container;
 use serde::{Deserialize, Serialize};
@@ -143,7 +144,7 @@ impl UploadQueue {
                 .ok()
                 .flatten()
                 .unwrap_or_default();
-            emit(services, file_id, &name, "cancelled", None);
+            Upload.for_file(services, file_id, name).status("cancelled");
         }
         true
     }
@@ -210,20 +211,6 @@ fn sweep_dir_preserving(dir: &std::path::Path, keep_names: &HashSet<String>) -> 
     removed
 }
 
-#[derive(PartialEq, Debug, Clone, Serialize)]
-pub struct RemoteUploadProgressEvent {
-    pub file_id: i64,
-    pub file_name: String,
-    pub status: String,
-    pub error: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub uploaded_bytes: Option<i64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub total_bytes: Option<i64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub phase: Option<String>,
-}
-
 pub(crate) fn spawn(app: Services, workers: &tokio_util::task::TaskTracker) -> UploadQueue {
     let (tx, rx) = unbounded_channel::<UploadJob>();
     let flights: InFlightUploads = Arc::new(Mutex::new(HashMap::new()));
@@ -268,21 +255,16 @@ async fn run(app: Services, mut rx: UnboundedReceiver<UploadJob>) {
 }
 
 async fn process_one(app: &Services, file_id: i64, cancel: CancelToken) {
+    let mut events = Upload.for_file(app, file_id, String::new());
     if cancel.is_cancelled() {
-        emit(app, file_id, "", "cancelled", None);
+        events.status("cancelled");
         return;
     }
 
     let pool = app.pool.clone();
     let remote_cfg = load_config(&pool).await;
     if !remote_cfg.enabled {
-        emit(
-            app,
-            file_id,
-            "",
-            "error",
-            Some("REMOTE_STORAGE_NOT_CONFIGURED".to_string()),
-        );
+        events.error("REMOTE_STORAGE_NOT_CONFIGURED");
         return;
     }
 
@@ -295,31 +277,26 @@ async fn process_one(app: &Services, file_id: i64, cancel: CancelToken) {
     {
         Ok(r) => r,
         Err(e) => {
-            emit(app, file_id, "", "error", Some(e.to_string()));
+            events.error(&e.to_string());
             return;
         }
     };
 
     let Some((local_path, display_name, _progress, storage_kind)) = row else {
-        emit(app, file_id, "", "error", Some("File not found".into()));
+        events.error("File not found");
         return;
     };
+    events.file_name = display_name;
 
     if storage_kind != "local" {
-        emit(
-            app,
-            file_id,
-            &display_name,
-            "error",
-            Some("File is not local storage".into()),
-        );
+        events.error("File is not local storage");
         return;
     }
 
     let roots = match crate::commands::settings::load_path_roots(&pool).await {
         Ok(r) => r,
         Err(e) => {
-            emit(app, file_id, &display_name, "error", Some(e));
+            events.error(&e);
             return;
         }
     };
@@ -330,29 +307,21 @@ async fn process_one(app: &Services, file_id: i64, cancel: CancelToken) {
         &roots.app_root,
     );
     if !source_path.exists() {
-        emit(
-            app,
-            file_id,
-            &display_name,
-            "error",
-            Some("Local file not found".into()),
-        );
+        events.error("Local file not found");
         return;
     }
 
-    emit(app, file_id, &display_name, "uploading", None);
+    events.status("uploading");
 
-    let progress_app = app.clone();
-    let progress_name = display_name.clone();
     let mut last_emit = std::time::Instant::now() - std::time::Duration::from_secs(1);
     let mut last_phase: Option<Phase> = None;
-    let on_progress = move |phase: Phase, done: i64, total: i64| {
+    let on_progress = |phase: Phase, done: i64, total: i64| {
         let now = std::time::Instant::now();
         let phase_changed = last_phase != Some(phase);
         if phase_changed || now.duration_since(last_emit) >= std::time::Duration::from_millis(250) {
             last_emit = now;
             last_phase = Some(phase);
-            emit_progress(&progress_app, file_id, &progress_name, phase, done, total);
+            events.upload_progress(phase, done, total);
         }
     };
 
@@ -369,11 +338,11 @@ async fn process_one(app: &Services, file_id: i64, cancel: CancelToken) {
     {
         Ok(v) => v,
         Err(UploadError::Cancelled) => {
-            emit(app, file_id, &display_name, "cancelled", None);
+            events.status("cancelled");
             return;
         }
         Err(UploadError::Failed(e)) => {
-            emit(app, file_id, &display_name, "error", Some(e));
+            events.error(&e);
             return;
         }
     };
@@ -383,13 +352,7 @@ async fn process_one(app: &Services, file_id: i64, cancel: CancelToken) {
         delete_checkpoint(&pool, file_id).await;
         eprintln!("Remote upload orphaned (status update failed) for file {file_id}");
 
-        emit(
-            app,
-            file_id,
-            &display_name,
-            "error",
-            Some(format!("DB update failed: {e}")),
-        );
+        events.error(&format!("DB update failed: {e}"));
         return;
     }
 
@@ -402,7 +365,7 @@ async fn process_one(app: &Services, file_id: i64, cancel: CancelToken) {
         );
     }
 
-    emit(app, file_id, &display_name, "success", None);
+    events.status("success");
 }
 
 async fn commit_upload_outcome(
@@ -724,16 +687,18 @@ async fn wrap_and_upload_inner(
     if is_split {
         return wrap_and_upload_split(
             services,
-            app_root,
-            source_path,
-            exclude_file_id,
-            total,
-            source_mtime,
-            &key,
-            limits,
-            resumed_cp,
+            SplitUpload {
+                app_root,
+                source_path,
+                exclude_file_id,
+                total,
+                source_mtime,
+                key: &key,
+                limits,
+                resumed_cp,
+                use_checkpoint,
+            },
             cancel,
-            use_checkpoint,
             on_progress,
         )
         .await;
@@ -821,11 +786,13 @@ async fn wrap_and_upload_inner(
     let remote_path = format!("{app_root}/{relative_path}");
     let result = upload_prehashed_to_remote(
         services,
-        &tmp,
-        &remote_path,
-        limits.slice_size,
-        block_list,
-        ciphertext_size,
+        PrehashedUpload {
+            local_path: &tmp,
+            remote_path: &remote_path,
+            slice_size: limits.slice_size,
+            block_list,
+            total_size: ciphertext_size,
+        },
         cancel.clone(),
         |uid| async move {
             if use_checkpoint {
@@ -961,21 +928,35 @@ async fn unique_token(pool: &sqlx::SqlitePool, exclude_file_id: i64) -> Result<S
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn wrap_and_upload_split(
-    services: &Services,
-    app_root: &str,
-    source_path: &std::path::Path,
+struct SplitUpload<'a> {
+    app_root: &'a str,
+    source_path: &'a std::path::Path,
     exclude_file_id: i64,
     total: u64,
     source_mtime: i64,
-    key: &[u8; 32],
+    key: &'a [u8; 32],
     limits: UploadTierLimits,
     resumed_cp: Option<UploadCheckpoint>,
-    cancel: CancelToken,
     use_checkpoint: bool,
+}
+
+async fn wrap_and_upload_split(
+    services: &Services,
+    upload: SplitUpload<'_>,
+    cancel: CancelToken,
     mut on_progress: impl FnMut(Phase, i64, i64),
 ) -> Result<WrapUploadOutcome, UploadError> {
+    let SplitUpload {
+        app_root,
+        source_path,
+        exclude_file_id,
+        total,
+        source_mtime,
+        key,
+        limits,
+        resumed_cp,
+        use_checkpoint,
+    } = upload;
     let pool = &services.pool;
     let transfer_dir = &services.transfer_dir;
     let n_parts = total.div_ceil(limits.part_size);
@@ -1121,11 +1102,13 @@ async fn wrap_and_upload_split(
 
         let result = upload_prehashed_to_remote(
             services,
-            &tmp,
-            &remote_path,
-            limits.slice_size,
-            block_list,
-            ciphertext_size,
+            PrehashedUpload {
+                local_path: &tmp,
+                remote_path: &remote_path,
+                slice_size: limits.slice_size,
+                block_list,
+                total_size: ciphertext_size,
+            },
             cancel.clone(),
             |uid| async move {
                 if use_checkpoint {
@@ -1246,48 +1229,6 @@ pub(crate) async fn persist_remote_parts(
         .map_err(|e| e.to_string())?;
     }
     Ok(())
-}
-
-fn emit(app: &Services, file_id: i64, file_name: &str, status: &str, error: Option<String>) {
-    let _ = app.emit(
-        "remote-upload-progress",
-        &RemoteUploadProgressEvent {
-            file_id,
-            file_name: file_name.to_string(),
-            status: status.to_string(),
-            error,
-            uploaded_bytes: None,
-            total_bytes: None,
-            phase: None,
-        },
-    );
-}
-
-fn emit_progress(
-    app: &Services,
-    file_id: i64,
-    file_name: &str,
-    phase: Phase,
-    done: i64,
-    total: i64,
-) {
-    let phase_str = match phase {
-        Phase::Encrypting => "encrypting",
-        Phase::Hashing => "hashing",
-        Phase::Uploading => "uploading",
-    };
-    let _ = app.emit(
-        "remote-upload-progress",
-        &RemoteUploadProgressEvent {
-            file_id,
-            file_name: file_name.to_string(),
-            status: "uploading".to_string(),
-            error: None,
-            uploaded_bytes: Some(done),
-            total_bytes: Some(total),
-            phase: Some(phase_str.to_string()),
-        },
-    );
 }
 
 #[cfg(test)]

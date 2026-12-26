@@ -11,7 +11,10 @@
 use super::filters::{Condition, apply_conditions, parse_conditions, serialize_conditions};
 use super::types::{FileEntry, SortKey};
 use crate::runtime::{Backend, listen};
-use biblio_core::commands::file::{listing::file_list, search_lucky_status::file_lucky};
+use biblio_core::commands::file::{
+    listing::{FileListParams, file_list},
+    search_lucky_status::file_lucky,
+};
 use nsh_core::prelude::*;
 use std::collections::HashMap;
 use std::future::Future;
@@ -452,15 +455,16 @@ pub fn fetch_files(
     let request = backend.call(move |lib| {
         file_list(
             lib,
-            params.category_id,
-            None,
-            None,
-            sort_by,
-            params.sort_desc,
-            conditions,
-            query,
-            params.limit,
-            params.offset,
+            FileListParams {
+                category_id: params.category_id,
+                sort_by,
+                sort_desc: params.sort_desc,
+                conditions,
+                query,
+                limit: params.limit,
+                offset: params.offset,
+                ..Default::default()
+            },
         )
     });
     async move {

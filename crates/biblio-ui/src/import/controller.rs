@@ -21,7 +21,7 @@ use biblio_core::{
         author::{FALLBACK_AUTHOR_NAME, author_get_or_create, author_list},
         cover::cover_get,
         file::{
-            create_replace::{file_create, file_get},
+            create_replace::{FileCreateParams, file_create, file_get},
             delete_move::file_delete_source,
             folder_import::import_finalize,
             search_lucky_status::file_replace,
@@ -180,17 +180,19 @@ impl CreateParams {
         let (cover_data, cover_mime_type) = self.cover()?;
         core(file_create(
             lib,
-            self.path,
-            self.display_name,
-            self.category_id,
-            Some(self.tag_ids),
-            Some(self.author_ids),
-            Some(self.metadata),
-            self.progress,
-            self.is_favorite,
-            cover_data,
-            cover_mime_type,
-            self.staged_cover_path,
+            FileCreateParams {
+                path: self.path,
+                display_name: self.display_name,
+                category_id: self.category_id,
+                tag_ids: Some(self.tag_ids),
+                author_ids: Some(self.author_ids),
+                metadata: Some(self.metadata),
+                progress: self.progress,
+                is_favorite: self.is_favorite,
+                cover_data,
+                cover_mime_type,
+                staged_cover_path: self.staged_cover_path,
+            },
         ))
         .await
         .map(|_| ())

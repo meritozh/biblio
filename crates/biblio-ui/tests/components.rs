@@ -9,7 +9,7 @@ use biblio_core::{
     commands::{
         author::author_create,
         category::{category_for_slug, category_list},
-        file::create_replace::file_create,
+        file::create_replace::{FileCreateParams, file_create},
         settings::settings_set,
         tag::tag_create,
     },
@@ -72,17 +72,14 @@ async fn seed(lib: Library, root: PathBuf) -> Result<Seeded, String> {
         .id;
     let created = file_create(
         lib,
-        source.to_string_lossy().into_owned(),
-        "Dune".into(),
-        Some(novel),
-        first.map(|id| vec![id]),
-        Some(vec![frank]),
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
+        FileCreateParams {
+            path: source.to_string_lossy().into_owned(),
+            display_name: "Dune".into(),
+            category_id: Some(novel),
+            tag_ids: first.map(|id| vec![id]),
+            author_ids: Some(vec![frank]),
+            ..Default::default()
+        },
     )
     .await?;
     Ok(Seeded {

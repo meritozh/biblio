@@ -55,6 +55,15 @@ pub enum UploadPhase {
     Uploading,
 }
 
+/// One object and the slice hashes computed for its local bytes.
+pub struct PrehashedUpload<'a> {
+    pub local_path: &'a Path,
+    pub remote_path: &'a str,
+    pub slice_size: usize,
+    pub block_list: Vec<String>,
+    pub total_size: i64,
+}
+
 /// Upload a local file to Baidu Netdisk under `remote_path` (hashing slices
 /// first with SVIP 32 MiB slice size).
 pub async fn upload_file(
@@ -71,11 +80,13 @@ pub async fn upload_file(
 
     upload_file_prehashed(
         access_token,
-        local_path,
-        remote_path,
-        slice_size,
-        slice_md5s,
-        total_size,
+        PrehashedUpload {
+            local_path,
+            remote_path,
+            slice_size,
+            block_list: slice_md5s,
+            total_size,
+        },
         CancelToken::never(),
         async |_| {},
         on_progress,
@@ -86,25 +97,16 @@ pub async fn upload_file(
 /// Upload a local file using precomputed `block_list` MD5s (typically produced
 /// in a single pass during container encryption), with cooperative cancellation
 /// and a callback emitting each newly-issued `uploadid` for checkpointing.
-#[allow(clippy::too_many_arguments)]
 pub async fn upload_file_prehashed<F: Future<Output = ()> + Send>(
     access_token: &str,
-    local_path: &Path,
-    remote_path: &str,
-    slice_size: usize,
-    block_list: Vec<String>,
-    total_size: i64,
+    file: PrehashedUpload<'_>,
     cancel: CancelToken,
     on_upload_id: impl FnMut(String) -> F,
     on_progress: impl FnMut(UploadPhase, i64, i64),
 ) -> Result<UploadResult, BaiduError> {
     upload_file_prehashed_with_bases(
         access_token,
-        local_path,
-        remote_path,
-        slice_size,
-        block_list,
-        total_size,
+        file,
         &pan_api_base(),
         &pcs_api_base(),
         cancel,
@@ -114,14 +116,17 @@ pub async fn upload_file_prehashed<F: Future<Output = ()> + Send>(
     .await
 }
 
-#[allow(clippy::too_many_arguments)]
+struct UploadContext<'a> {
+    client: reqwest::Client,
+    access_token: &'a str,
+    pan_base: &'a str,
+    pcs_base: &'a str,
+    cancel: CancelToken,
+}
+
 pub(super) async fn upload_file_prehashed_with_bases<F: Future<Output = ()> + Send>(
     access_token: &str,
-    local_path: &Path,
-    remote_path: &str,
-    slice_size: usize,
-    block_list: Vec<String>,
-    total_size: i64,
+    file: PrehashedUpload<'_>,
     pan_base: &str,
     pcs_base: &str,
     cancel: CancelToken,
@@ -131,36 +136,33 @@ pub(super) async fn upload_file_prehashed_with_bases<F: Future<Output = ()> + Se
     if cancel.is_cancelled() {
         return Err(BaiduError::cancelled());
     }
-    let total_slices = block_list.len();
-    let block_list_json = serde_json::to_string(&block_list).map_err(|e| {
+    let block_list_json = serde_json::to_string(&file.block_list).map_err(|e| {
         BaiduError::new(
             BaiduErrorKind::Other,
             format!("Failed to serialize block_list: {e}"),
         )
     })?;
 
-    let client = super::http_client()?;
+    let ctx = UploadContext {
+        client: super::http_client()?,
+        access_token,
+        pan_base,
+        pcs_base,
+        cancel,
+    };
     let mut on_slice_progress = |done: i64, total: i64| {
         on_progress(UploadPhase::Uploading, done, total);
     };
 
     let mut last_expired: Option<String> = None;
     for session in 1..=MAX_SESSION_ATTEMPTS {
-        if cancel.is_cancelled() {
+        if ctx.cancel.is_cancelled() {
             return Err(BaiduError::cancelled());
         }
         match run_upload_session(
-            &client,
-            access_token,
-            local_path,
-            remote_path,
-            total_size,
-            total_slices,
-            slice_size,
+            &ctx,
+            &file,
             &block_list_json,
-            pan_base,
-            pcs_base,
-            cancel.clone(),
             &mut on_upload_id,
             &mut on_slice_progress,
         )
@@ -187,24 +189,18 @@ pub(super) async fn upload_file_prehashed_with_bases<F: Future<Output = ()> + Se
     ))
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn run_upload_session<F: Future<Output = ()> + Send>(
-    client: &reqwest::Client,
-    access_token: &str,
-    local_path: &Path,
-    remote_path: &str,
-    total_size: i64,
-    total_slices: usize,
-    slice_size: usize,
+    ctx: &UploadContext<'_>,
+    file: &PrehashedUpload<'_>,
     block_list_json: &str,
-    pan_base: &str,
-    pcs_base: &str,
-    cancel: CancelToken,
     on_upload_id: &mut impl FnMut(String) -> F,
     on_progress: &mut impl FnMut(i64, i64),
 ) -> Result<UploadResult, SessionError> {
-    let pan_base = pan_base.trim_end_matches('/');
-    let encoded_token = urlencoding::encode(access_token);
+    let client = &ctx.client;
+    let pan_base = ctx.pan_base.trim_end_matches('/');
+    let encoded_token = urlencoding::encode(ctx.access_token);
+    let remote_path = file.remote_path;
+    let total_size = file.total_size;
 
     // ── 1. Precreate ────────────────────────────────────────────────
     let precreate_url =
@@ -220,7 +216,7 @@ async fn run_upload_session<F: Future<Output = ()> + Send>(
     ];
 
     let precreate: PrecreateResponse =
-        with_retry_cancellable("precreate", cancel.clone(), || {
+        with_retry_cancellable("precreate", ctx.cancel.clone(), || {
             client
                 .post(&precreate_url)
                 .timeout(REQUEST_TIMEOUT)
@@ -244,33 +240,24 @@ async fn run_upload_session<F: Future<Output = ()> + Send>(
     })?;
     on_upload_id(uploadid.clone()).await;
 
-    let needed = needed_indices(&precreate.block_list, total_slices);
+    let needed = needed_indices(&precreate.block_list, file.block_list.len());
 
     // ── 2. Locate optimal PCS upload hosts (best-effort) ────────────
     let hosts = if needed.is_empty() {
-        vec![pcs_base.trim_end_matches('/').to_string()]
+        vec![ctx.pcs_base.trim_end_matches('/').to_string()]
     } else {
-        locate_upload_hosts_with_base(client, access_token, remote_path, &uploadid, pcs_base).await
+        locate_upload_hosts_with_base(
+            client,
+            ctx.access_token,
+            remote_path,
+            &uploadid,
+            ctx.pcs_base,
+        )
+        .await
     };
 
     // ── 3. Upload needed slices ─────────────────────────────────────
-    let already_present = total_slices.saturating_sub(needed.len());
-    upload_slices(
-        client,
-        access_token,
-        local_path,
-        remote_path,
-        &uploadid,
-        &hosts,
-        &needed,
-        total_size,
-        total_slices,
-        slice_size,
-        already_present,
-        cancel.clone(),
-        on_progress,
-    )
-    .await?;
+    upload_slices(ctx, file, &uploadid, &hosts, &needed, on_progress).await?;
 
     // ── 4. Create ───────────────────────────────────────────────────
     let create_url =
@@ -284,7 +271,7 @@ async fn run_upload_session<F: Future<Output = ()> + Send>(
         ("block_list", block_list_json),
     ];
 
-    let create: CreateResponse = with_retry_cancellable("create", cancel, || {
+    let create: CreateResponse = with_retry_cancellable("create", ctx.cancel.clone(), || {
         client
             .post(&create_url)
             .timeout(REQUEST_TIMEOUT)
@@ -398,49 +385,42 @@ fn needed_indices(block_list: &[u32], total_slices: usize) -> Vec<usize> {
     idx
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn upload_slices(
-    client: &reqwest::Client,
-    access_token: &str,
-    local_path: &Path,
-    remote_path: &str,
+    ctx: &UploadContext<'_>,
+    upload: &PrehashedUpload<'_>,
     uploadid: &str,
     hosts: &[String],
     needed: &[usize],
-    total_size: i64,
-    total_slices: usize,
-    slice_size: usize,
-    already_present: usize,
-    cancel: CancelToken,
     on_progress: &mut impl FnMut(i64, i64),
 ) -> Result<(), SessionError> {
     use tokio::task::JoinSet;
 
+    let already_present = upload.block_list.len().saturating_sub(needed.len());
+    let slice_size = upload.slice_size;
+    let total_size = upload.total_size;
     let report = |completed: usize, on_progress: &mut dyn FnMut(i64, i64)| {
         let done_slices = (already_present + completed) as i64;
         let uploaded = (done_slices * slice_size as i64).min(total_size);
         on_progress(uploaded, total_size);
     };
 
+    report(0, on_progress);
     if needed.is_empty() {
-        report(0, on_progress);
         return Ok(());
     }
-    report(0, on_progress);
-    let _ = total_slices;
 
-    let mut file = std::fs::File::open(local_path)
+    let mut file = std::fs::File::open(upload.local_path)
         .map_err(|e| SessionError::Fatal(BaiduError::from(e)))?;
     let mut buf = vec![0u8; slice_size];
     let mut join_set: JoinSet<Result<(), SessionError>> = JoinSet::new();
     let mut iter = needed.iter().copied().enumerate();
     let mut next = iter.next();
     let mut completed = 0usize;
-    let encoded_token = urlencoding::encode(access_token).into_owned();
-    let encoded_path = urlencoding::encode(remote_path).into_owned();
+    let encoded_token = urlencoding::encode(ctx.access_token).into_owned();
+    let encoded_path = urlencoding::encode(upload.remote_path).into_owned();
 
     loop {
-        if cancel.is_cancelled() {
+        if ctx.cancel.is_cancelled() {
             join_set.abort_all();
             return Err(SessionError::Fatal(BaiduError::cancelled()));
         }
@@ -466,14 +446,14 @@ async fn upload_slices(
             }
             let slice_bytes = buf[..read_total].to_vec();
 
-            let client = client.clone();
+            let client = ctx.client.clone();
             let base_host_idx = (slice_pos / HOST_ROTATE_PERIOD) % hosts.len();
             let hosts = hosts.to_vec();
             let query = format!(
                 "/rest/2.0/pcs/superfile2?method=upload&access_token={encoded_token}\
                  &type=tmpfile&path={encoded_path}&uploadid={uploadid}&partseq={partseq}"
             );
-            let task_cancel = cancel.clone();
+            let task_cancel = ctx.cancel.clone();
             join_set.spawn(async move {
                 upload_one_slice(
                     &client,

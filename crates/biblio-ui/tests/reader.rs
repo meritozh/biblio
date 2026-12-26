@@ -7,7 +7,7 @@ use biblio_core::{
     commands::{
         cache::CopyState,
         category::category_for_slug,
-        file::create_replace::{file_create, file_get},
+        file::create_replace::{FileCreateParams, file_create, file_get},
         settings::settings_set,
     },
     text_reader::{
@@ -71,17 +71,12 @@ impl Books {
                 std::fs::write(&p, content).unwrap();
                 let id = file_create(
                     db.clone(),
-                    p.display().to_string(),
-                    name.to_string(),
-                    Some(category),
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
+                    FileCreateParams {
+                        path: p.display().to_string(),
+                        display_name: name.to_string(),
+                        category_id: Some(category),
+                        ..Default::default()
+                    },
                 )
                 .await
                 .unwrap()
